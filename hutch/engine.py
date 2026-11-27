@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import logging
 import time
 import urllib.parse
 from dataclasses import asdict, dataclass
@@ -29,6 +30,7 @@ _FORBIDDEN_INJECTED_HEADERS = {
     "trailer", "transfer-encoding", "upgrade", "via", "forwarded",
     "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
 }
+_log = logging.getLogger(__name__)
 
 
 class EngineError(RuntimeError):
@@ -68,7 +70,7 @@ class SessionSpec:
     session_id: str
     lease_expires_at: float
     program_id: str
-    policy_generation: int
+    policy_generation: str
     policy_digest: str
     account_label: str
     credential_handle: str
@@ -120,8 +122,6 @@ class SessionSpec:
             raise EngineValidationError("engine lease expired")
         if not self.session_id or not self.program_id or not self.profile_binding:
             raise EngineValidationError("session identity is incomplete")
-        if self.policy_generation < 0:
-            raise EngineValidationError("invalid policy generation")
         if len(self.allowed_origins) == 0 or len(self.allowed_origins) > 32:
             raise EngineValidationError("invalid allowed origins")
         origins = tuple(sorted({_origin(item) for item in self.allowed_origins}))
@@ -131,9 +131,12 @@ class SessionSpec:
             raise EngineValidationError("base origin is not allowed")
         if _origin(self.credential_origin) not in origins:
             raise EngineValidationError("credential origin is not allowed")
-        for digest in (self.build_digest, self.policy_digest,
+        if not self.policy_generation:
+            raise EngineValidationError("policy generation is missing")
+        for digest in (self.build_digest, self.policy_generation, self.policy_digest,
                        self.resolver_digest, self.credential_digest):
-            if digest and (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+            if not isinstance(digest, str) or digest and (
+                    len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
                 raise EngineValidationError("invalid digest")
         if self.controller_uid < 0 or len(self.nonce) < 24 or not self.signature:
             raise EngineValidationError("session authority binding is incomplete")
@@ -268,6 +271,8 @@ class FencedEngine:
         self._blocked: list[dict] = []
         self._next_correlation = 1
         self._command_trace: list[str] = []
+        self._gate_tasks: set[asyncio.Task] = set()
+        self._gate_error: str | None = None
 
     @property
     def command_trace(self) -> tuple[str, ...]:
@@ -294,10 +299,7 @@ class FencedEngine:
                 env=dict(self.launch_config.environment or {}),
             )
             self._cdp = await self._browser.new_browser_cdp_session()
-            self._cdp.on(
-                "Fetch.requestPaused",
-                lambda event: asyncio.create_task(self._handle_paused(event)),
-            )
+            self._cdp.on("Fetch.requestPaused", self._schedule_paused)
             await self._send_cdp("Fetch.enable", {
                 "patterns": [{"urlPattern": "http*", "requestStage": "Request"}],
             })
@@ -318,6 +320,35 @@ class FencedEngine:
             raise EngineValidationError(f"forbidden CDP command: {method}")
         self._command_trace.append(method)
         return await self._cdp.send(method, dict(params or {}))
+
+    def _schedule_paused(self, event: Mapping):
+        task = asyncio.create_task(self._handle_paused(event))
+        self._gate_tasks.add(task)
+        task.add_done_callback(self._gate_finished)
+        return task
+
+    def _gate_finished(self, task: asyncio.Task) -> None:
+        self._gate_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is None:
+            return
+        self._gate_error = f"request gate failed: {type(error).__name__}"
+        _log.error("fenced browser request gate failed",
+                   exc_info=(type(error), error, error.__traceback__))
+        if self._browser is not None:
+            asyncio.create_task(self._close_terminal_browser())
+
+    async def _close_terminal_browser(self) -> None:
+        try:
+            await self._browser.close()
+        except Exception:
+            _log.exception("terminal fenced browser close failed")
+
+    def _check_gate(self) -> None:
+        if self._gate_error:
+            raise EngineError(self._gate_error)
 
     async def _handle_paused(self, event: Mapping) -> None:
         request = dict(event.get("request") or {})
@@ -373,6 +404,7 @@ class FencedEngine:
                 "requestId": request_id, "errorReason": "BlockedByClient"})
 
     async def ping(self) -> dict:
+        self._check_gate()
         if self._page is None:
             raise EngineError("engine is not running")
         if self._page.url == "about:blank":
@@ -380,6 +412,7 @@ class FencedEngine:
         return {"ready": True, **_safe_url(self._page.url)}
 
     async def goto(self, url: str, *, timeout_ms: int = 30_000) -> dict:
+        self._check_gate()
         if _origin(url) not in self.spec.allowed_origins:
             raise EnginePolicyDenied("navigation origin is not allowed")
         await self._page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
@@ -388,6 +421,7 @@ class FencedEngine:
         return await self.ping()
 
     async def observe_digest(self) -> dict:
+        self._check_gate()
         content = await self._page.content()
         encoded = content.encode()
         if len(encoded) > 2_000_000:
@@ -399,9 +433,11 @@ class FencedEngine:
         }
 
     async def network(self) -> dict:
+        self._check_gate()
         return {"requests": list(self._network), "blocked": list(self._blocked)}
 
     async def tabs(self) -> dict:
+        self._check_gate()
         return {"tabs": [
             {"index": index, **({"origin": None, "path_sha256": None}
                                 if page.url == "about:blank" else _safe_url(page.url))}
@@ -409,6 +445,13 @@ class FencedEngine:
         ]}
 
     async def close(self) -> None:
+        current = asyncio.current_task()
+        pending = [task for task in self._gate_tasks
+                   if task is not current and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         for item in (self._context, self._browser):
             if item is not None:
                 try:
@@ -422,6 +465,7 @@ class FencedEngine:
                 pass
         self._context = self._browser = self._page = self._cdp = None
         self._runtime = None
+        self._gate_tasks.clear()
 
 
 def protocol_fixture() -> str:

@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from hutch.engine import (
+    EngineError,
     EnginePolicyDenied,
     EngineValidationError,
     FencedEngine,
@@ -23,7 +24,7 @@ def _spec(**changes):
         "session_id": "fixture-session",
         "lease_expires_at": time.time() + 300,
         "program_id": "self:fixture",
-        "policy_generation": 3,
+        "policy_generation": "5" * 64,
         "policy_digest": "2" * 64,
         "account_label": "a",
         "credential_handle": "fixture-credential",
@@ -209,6 +210,8 @@ def test_session_spec_is_strict_immutable_and_canonical():
         _spec(lease_expires_at=time.time() - 1)
     with pytest.raises(EngineValidationError, match="arrays"):
         _spec(allowed_origins="http://a.test:8080")
+    with pytest.raises(EngineValidationError, match="generation"):
+        _spec(policy_generation="")
 
 
 def test_launch_rejects_tcp_debugging_and_missing_proxy():
@@ -295,6 +298,46 @@ async def test_malformed_paused_url_fails_closed():
     await engine.start()
     await runtime.chromium.browser.cdp.emit_request("file:///etc/passwd")
     assert runtime.chromium.browser.cdp.commands[-1][0] == "Fetch.failRequest"
+
+
+@pytest.mark.asyncio
+async def test_gate_task_crash_is_observed_and_terminal(monkeypatch):
+    engine, runtime, _ = _engine(Authority())
+    await engine.start()
+
+    async def crashed(_event):
+        raise RuntimeError("fixture gate crash")
+
+    monkeypatch.setattr(engine, "_handle_paused", crashed)
+    task = engine._schedule_paused({})
+    with pytest.raises(RuntimeError, match="fixture gate crash"):
+        await task
+    await __import__("asyncio").sleep(0)
+    with pytest.raises(EngineError, match="request gate failed"):
+        await engine.ping()
+    assert "browser.close" in runtime.order
+
+
+@pytest.mark.asyncio
+async def test_gate_terminal_state_survives_browser_close_failure(monkeypatch, caplog):
+    engine, runtime, _ = _engine(Authority())
+    await engine.start()
+
+    async def crashed(_event):
+        raise RuntimeError("fixture gate crash")
+
+    async def close_failed():
+        raise RuntimeError("fixture survivor")
+
+    monkeypatch.setattr(engine, "_handle_paused", crashed)
+    monkeypatch.setattr(runtime.chromium.browser, "close", close_failed)
+    task = engine._schedule_paused({})
+    with pytest.raises(RuntimeError, match="fixture gate crash"):
+        await task
+    await __import__("asyncio").sleep(0)
+    with pytest.raises(EngineError, match="request gate failed"):
+        await engine.ping()
+    assert "terminal fenced browser close failed" in caplog.text
 
 
 @pytest.mark.asyncio
