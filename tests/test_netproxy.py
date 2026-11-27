@@ -1,6 +1,7 @@
 """The private-network proxy: refusals, DNS pinning, and what it adds to a session's block."""
 
 import asyncio
+import base64
 import os
 import shutil
 import tempfile
@@ -144,6 +145,71 @@ async def test_unresolvable_names_are_a_bad_gateway_not_a_block(proxy):
     reply = await _through(proxy, "CONNECT nowhere.test:443 HTTP/1.1\r\n\r\n")
     assert reply.startswith("HTTP/1.1 502")
     assert proxy.blocked == []
+
+
+@pytest.mark.asyncio
+async def test_authenticated_proxy_rejects_other_local_callers_before_resolution():
+    dns = _resolver({"public.test": [["127.0.0.2"]]})
+    p = await PrivateNetworkProxy(
+        resolver=dns, allow_ip=lambda ip: ip == "127.0.0.2",
+        username="hutch", password="p" * 32).start()
+    try:
+        missing = await _through(p, "CONNECT public.test:443 HTTP/1.1\r\n\r\n")
+        wrong = base64.b64encode(b"hutch:wrong").decode()
+        refused = await _through(
+            p, f"CONNECT public.test:443 HTTP/1.1\r\n"
+               f"Proxy-Authorization: Basic {wrong}\r\n\r\n")
+        assert missing.startswith("HTTP/1.1 407")
+        assert refused.startswith("HTTP/1.1 407")
+        assert dns.calls == []
+    finally:
+        await p.stop()
+
+
+@pytest.mark.asyncio
+async def test_authenticated_proxy_strips_credential_before_forwarding():
+    async with _Server("127.0.0.2") as server:
+        p = await PrivateNetworkProxy(
+            resolver=_resolver({"public.test": [["127.0.0.2"]]}),
+            allow_ip=lambda ip: ip == "127.0.0.2",
+            username="hutch", password="p" * 32).start()
+        token = base64.b64encode(("hutch:" + "p" * 32).encode()).decode()
+        try:
+            reply = await _through(
+                p, f"GET http://public.test:{server.port}/ HTTP/1.1\r\n"
+                   f"Host: public.test\r\nProxy-Authorization: Basic {token}\r\n\r\n")
+        finally:
+            await p.stop()
+        assert reply.startswith("HTTP/1.1 200")
+        assert "Proxy-Authorization" not in server.heads[0]
+
+
+@pytest.mark.asyncio
+async def test_second_local_client_cannot_borrow_an_active_authenticated_proxy():
+    async with _Server("127.0.0.2") as server:
+        dns = _resolver({"public.test": [["127.0.0.2"]]})
+        p = await PrivateNetworkProxy(
+            resolver=dns, allow_ip=lambda ip: ip == "127.0.0.2",
+            username="hutch", password="p" * 32).start()
+        token = base64.b64encode(("hutch:" + "p" * 32).encode()).decode()
+        reader = writer = None
+        try:
+            reader, writer = await asyncio.open_connection(p.host, p.port)
+            writer.write(
+                f"CONNECT public.test:{server.port} HTTP/1.1\r\n"
+                f"Proxy-Authorization: Basic {token}\r\n\r\n".encode())
+            await writer.drain()
+            accepted = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+            assert accepted.startswith(b"HTTP/1.1 200")
+            resolved = list(dns.calls)
+            borrowed = await _through(
+                p, f"CONNECT public.test:{server.port} HTTP/1.1\r\n\r\n")
+            assert borrowed.startswith("HTTP/1.1 407")
+            assert dns.calls == resolved
+        finally:
+            if writer is not None:
+                writer.close()
+            await p.stop()
 
 
 # --- in a session -------------------------------------------------------------------------------

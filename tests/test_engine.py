@@ -176,6 +176,8 @@ def _engine(authority, *, verifier=None):
         LaunchConfig(
             executable_path="/opt/google/chrome/chrome",
             proxy_server="http://127.0.0.1:18888",
+            proxy_username="hutch",
+            proxy_password="p" * 32,
             browser_args=("--no-first-run",),
             environment={"LANG": "C.UTF-8", "HOME": "/tmp/hutch-home",
                          "XDG_CONFIG_HOME": "/tmp/hutch-config",
@@ -218,16 +220,23 @@ def test_launch_rejects_tcp_debugging_and_missing_proxy():
     with pytest.raises(EngineValidationError, match="TCP"):
         LaunchConfig(
             executable_path="/chrome", proxy_server="http://127.0.0.1:1",
+            proxy_username="hutch", proxy_password="p" * 32,
             browser_args=("--remote-debugging-port=9222",)).validate()
     with pytest.raises(EngineValidationError, match="proxy"):
-        LaunchConfig(executable_path="/chrome", proxy_server="").validate()
+        LaunchConfig(executable_path="/chrome", proxy_server="",
+                     proxy_username="hutch", proxy_password="p" * 32).validate()
+    with pytest.raises(EngineValidationError, match="authenticated"):
+        LaunchConfig(executable_path="/chrome", proxy_server="http://127.0.0.1:1",
+                     proxy_username="", proxy_password="").validate()
     with pytest.raises(EngineValidationError, match="confined"):
         LaunchConfig(
             executable_path="/chrome", proxy_server="http://127.0.0.1:1",
+            proxy_username="hutch", proxy_password="p" * 32,
             environment={}).validate()
     with pytest.raises(EngineValidationError, match="desktop"):
         LaunchConfig(
             executable_path="/chrome", proxy_server="http://127.0.0.1:1",
+            proxy_username="hutch", proxy_password="p" * 32,
             environment={"HOME": "/tmp/a", "XDG_CONFIG_HOME": "/tmp/b",
                          "XDG_CACHE_HOME": "/tmp/c", "TMPDIR": "/tmp/d",
                          "WAYLAND_DISPLAY": "wayland-0"}).validate()
@@ -244,6 +253,10 @@ async def test_gate_is_installed_before_context_or_page():
     assert order.index("Fetch.enable") < order.index("new_page")
     args = runtime.chromium.kwargs["args"]
     assert "--proxy-bypass-list=<-loopback>" in args
+    assert runtime.chromium.kwargs["proxy"] == {
+        "server": "http://127.0.0.1:18888", "username": "hutch",
+        "password": "p" * 32, "bypass": ""}
+    assert not any(item.startswith("--proxy-server") for item in args)
     assert not any(item.startswith("--remote-debugging-port") for item in args)
     assert "Runtime.enable" not in engine.command_trace
     assert "Console.enable" not in engine.command_trace

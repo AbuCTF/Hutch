@@ -174,6 +174,8 @@ DecisionVerifier = Callable[[RequestIntent, RequestDecision], Awaitable[None] | 
 class LaunchConfig:
     executable_path: str
     proxy_server: str
+    proxy_username: str
+    proxy_password: str
     headless: bool = True
     browser_args: tuple[str, ...] = ()
     environment: Mapping[str, str] | None = None
@@ -184,6 +186,11 @@ class LaunchConfig:
         parsed = urllib.parse.urlsplit(self.proxy_server)
         if parsed.scheme not in ("http", "socks5") or not parsed.hostname or not parsed.port:
             raise EngineValidationError("a concrete connection proxy is required")
+        if not self.proxy_username or len(self.proxy_username) > 128 \
+                or len(self.proxy_password) < 24 or len(self.proxy_password) > 512 \
+                or ":" in self.proxy_username \
+                or any(char in self.proxy_username + self.proxy_password for char in "\r\n"):
+            raise EngineValidationError("authenticated connection proxy credentials are required")
         if any(arg.startswith("--remote-debugging-port") for arg in self.browser_args):
             raise EngineValidationError("TCP browser debugging is forbidden")
         environment = dict(self.environment or {})
@@ -287,7 +294,6 @@ class FencedEngine:
             args = [
                 "--disable-quic",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                f"--proxy-server={self.launch_config.proxy_server}",
                 "--proxy-bypass-list=<-loopback>",
                 *self.launch_config.browser_args,
             ]
@@ -297,6 +303,10 @@ class FencedEngine:
                 chromium_sandbox=True,
                 args=args,
                 env=dict(self.launch_config.environment or {}),
+                proxy={"server": self.launch_config.proxy_server,
+                       "username": self.launch_config.proxy_username,
+                       "password": self.launch_config.proxy_password,
+                       "bypass": ""},
             )
             self._cdp = await self._browser.new_browser_cdp_session()
             self._cdp.on("Fetch.requestPaused", self._schedule_paused)

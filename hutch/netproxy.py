@@ -20,7 +20,9 @@ the browser that was started with it.
 """
 
 import asyncio
+import base64
 import contextlib
+import hmac
 import ipaddress
 import logging
 
@@ -52,10 +54,15 @@ def _split_host_port(authority, default_port):
 
 
 class PrivateNetworkProxy:
-    def __init__(self, *, resolver=None, allow_ip=None, host="127.0.0.1", connect_timeout=15):
+    def __init__(self, *, resolver=None, allow_ip=None, host="127.0.0.1", connect_timeout=15,
+                 username=None, password=None):
         self._resolve = resolver or _system_resolve
         self._allow_ip = allow_ip or is_public_ip
         self._connect_timeout = connect_timeout
+        if (username is None) != (password is None):
+            raise ValueError("proxy username and password must be supplied together")
+        self._username = str(username) if username is not None else None
+        self._password = str(password) if password is not None else None
         self.host = host
         self.port = None
         self.blocked = []  # refused host:port, newest last, at most 100
@@ -110,6 +117,9 @@ class PrivateNetworkProxy:
                 return
             request_line, _, rest = head.decode("latin-1").partition("\r\n")
             method, target, version = request_line.split(" ", 2)
+            if not self._authorized(rest):
+                await self._proxy_auth_required(writer)
+                return
             if method.upper() == "CONNECT":
                 host, port = _split_host_port(target, 443)
                 address = await self._connect_vetted(writer, host, port)
@@ -133,6 +143,29 @@ class PrivateNetworkProxy:
                 if w is not None:
                     with contextlib.suppress(Exception):
                         w.close()
+
+    def _authorized(self, raw_headers):
+        if self._username is None:
+            return True
+        supplied = ""
+        for line in raw_headers.split("\r\n"):
+            name, separator, value = line.partition(":")
+            if separator and name.strip().lower() == "proxy-authorization":
+                supplied = value.strip()
+                break
+        expected = base64.b64encode(
+            f"{self._username}:{self._password}".encode()).decode()
+        return hmac.compare_digest(supplied, f"Basic {expected}")
+
+    async def _proxy_auth_required(self, writer):
+        body = b"proxy authentication required"
+        writer.write(
+            b'HTTP/1.1 407 Proxy Authentication Required\r\n'
+            b'Proxy-Authenticate: Basic realm="hutch-fenced"\r\n'
+            b'Content-Type: text/plain\r\nContent-Length: ' + str(len(body)).encode() +
+            b"\r\nConnection: close\r\n\r\n" + body)
+        with contextlib.suppress(Exception):
+            await writer.drain()
 
     async def _connect_vetted(self, writer, host, port):
         try:

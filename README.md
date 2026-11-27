@@ -19,7 +19,7 @@ at the same time.
 ### Fenced engine SPI (experimental)
 
 `hutch.engine` is a policy-blind engine boundary for security harnesses. It launches branded Chrome over
-the Patchright pipe, requires a mandatory connection proxy, installs browser-wide Fetch interception before
+the Patchright pipe, requires a mandatory per-session authenticated connection proxy, installs browser-wide Fetch interception before
 creating any context or page, and asks an injected authority for every HTTP request. The immutable session
 descriptor and canonical `EngineHello` manifest use `hutch-engine/1`; the frozen manifest fixture is kept in
 `tests/fixtures/engine_hello_v1.json`.
@@ -28,7 +28,8 @@ The SPI does not make an approved target, scope, credential or mutation decision
 ceiling is deliberately small: health, GET/HEAD navigation, digest-only observation, bounded network metadata
 and tab listing. It rejects TCP debugging, ambient desktop access, routing-header overrides and unsupported
 drivers. Chrome process-level background traffic may not create a page Fetch event, so fenced deployments
-must enforce the mandatory proxy independently and fail closed there. Ordinary Hutch remains `local/unfenced`;
+must enforce the mandatory proxy independently and fail closed there. Proxy credentials are supplied through
+the driver API, never Chrome's command line, and stripped before forwarding. Ordinary Hutch remains `local/unfenced`;
 there is no fallback from a fenced session to local mode.
 
 ### Install
