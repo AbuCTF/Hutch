@@ -66,6 +66,15 @@ sudo apt install xvfb               # Debian, Ubuntu
 sudo dnf install xorg-x11-server-Xvfb   # Fedora
 ```
 
+Security harnesses can instead use `hutch.cage.NestedCage`: a visible nested Wayland display with real
+GPU rendering. The operator-side launcher opens the outer compositor socket itself and gives the pinned
+Hutch Cage build only a preconnected FD. The browser sees one ACL-bound nested socket and receives no
+outer display name, DBus, PipeWire, portal or Xauthority environment. Xwayland is compiled out; nested
+export-dmabuf, screencopy, virtual-keyboard and virtual-pointer globals are not published. The exact Cage
+commit, patch, toolchain, hashes and offline build recipe live in `vendor/cage/`. Fenced deployments must
+install the reviewed binary root-owned and pass its expected digest; they must never build or download it
+during a live session.
+
 On native Windows (PowerShell):
 
 ```powershell

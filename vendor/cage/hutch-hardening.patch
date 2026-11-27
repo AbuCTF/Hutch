@@ -1,0 +1,318 @@
+diff --git i/cage.c w/cage.c
+index 464f815..22062d8 100644
+--- i/cage.c
++++ w/cage.c
+@@ -26,7 +26,6 @@
+ #include <wlr/types/wlr_cursor_shape_v1.h>
+ #include <wlr/types/wlr_data_device.h>
+ #include <wlr/types/wlr_drm.h>
+-#include <wlr/types/wlr_export_dmabuf_v1.h>
+ #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
+ #include <wlr/types/wlr_gamma_control_v1.h>
+ #include <wlr/types/wlr_idle_inhibit_v1.h>
+@@ -38,13 +37,10 @@
+ #include <wlr/types/wlr_primary_selection_v1.h>
+ #include <wlr/types/wlr_relative_pointer_v1.h>
+ #include <wlr/types/wlr_scene.h>
+-#include <wlr/types/wlr_screencopy_v1.h>
+ #include <wlr/types/wlr_server_decoration.h>
+ #include <wlr/types/wlr_single_pixel_buffer_v1.h>
+ #include <wlr/types/wlr_subcompositor.h>
+ #include <wlr/types/wlr_viewporter.h>
+-#include <wlr/types/wlr_virtual_keyboard_v1.h>
+-#include <wlr/types/wlr_virtual_pointer_v1.h>
+ #include <wlr/types/wlr_xcursor_manager.h>
+ #include <wlr/types/wlr_xdg_decoration_v1.h>
+ #include <wlr/types/wlr_xdg_output_v1.h>
+@@ -547,17 +543,9 @@ main(int argc, char *argv[])
+ 		goto end;
+ 	}
+ 
+-	if (!wlr_export_dmabuf_manager_v1_create(server.wl_display)) {
+-		wlr_log(WLR_ERROR, "Unable to create the export DMABUF manager");
+-		ret = 1;
+-		goto end;
+-	}
+-
+-	if (!wlr_screencopy_manager_v1_create(server.wl_display)) {
+-		wlr_log(WLR_ERROR, "Unable to create the screencopy manager");
+-		ret = 1;
+-		goto end;
+-	}
++	/* Hutch deliberately does not expose export-dmabuf or screencopy to the
++	 * fenced browser.  The nested output is visible to its operator through
++	 * the parent compositor; the child has no reason to capture itself. */
+ 
+ 	if (!wlr_single_pixel_buffer_manager_v1_create(server.wl_display)) {
+ 		wlr_log(WLR_ERROR, "Unable to create the single pixel buffer manager");
+@@ -601,23 +589,8 @@ main(int argc, char *argv[])
+ 	}
+ 	wlr_scene_set_gamma_control_manager_v1(server.scene, gamma_control_manager);
+ 
+-	struct wlr_virtual_keyboard_manager_v1 *virtual_keyboard =
+-		wlr_virtual_keyboard_manager_v1_create(server.wl_display);
+-	if (!virtual_keyboard) {
+-		wlr_log(WLR_ERROR, "Unable to create the virtual keyboard manager");
+-		ret = 1;
+-		goto end;
+-	}
+-	wl_signal_add(&virtual_keyboard->events.new_virtual_keyboard, &server.new_virtual_keyboard);
+-
+-	struct wlr_virtual_pointer_manager_v1 *virtual_pointer =
+-		wlr_virtual_pointer_manager_v1_create(server.wl_display);
+-	if (!virtual_pointer) {
+-		wlr_log(WLR_ERROR, "Unable to create the virtual pointer manager");
+-		ret = 1;
+-		goto end;
+-	}
+-	wl_signal_add(&virtual_pointer->events.new_virtual_pointer, &server.new_virtual_pointer);
++	/* Input arrives from the trusted parent seat.  Never publish protocols
++	 * that let the fenced child synthesize keyboard or pointer events. */
+ 
+ 	server.relative_pointer_manager = wlr_relative_pointer_manager_v1_create(server.wl_display);
+ 	if (!server.relative_pointer_manager) {
+@@ -676,6 +649,9 @@ main(int argc, char *argv[])
+ 		ret = 1;
+ 		goto end;
+ 	}
++	if (server.output_failed) {
++		ret = 1;
++	}
+ 
+ 	if (setenv("WAYLAND_DISPLAY", socket, true) < 0) {
+ 		wlr_log_errno(WLR_ERROR, "Unable to set WAYLAND_DISPLAY. Clients may not be able to connect");
+@@ -689,13 +665,15 @@ main(int argc, char *argv[])
+ 	}
+ #endif
+ 
+-	if (optind < argc && !spawn_primary_client(&server, argv + optind, &pid, &sigchld_source)) {
+-		ret = 1;
+-		goto end;
+-	}
++	if (!server.output_failed) {
++		if (optind < argc && !spawn_primary_client(&server, argv + optind, &pid, &sigchld_source)) {
++			ret = 1;
++			goto end;
++		}
+ 
+-	seat_center_cursor(server.seat);
+-	wl_display_run(server.wl_display);
++		seat_center_cursor(server.seat);
++		wl_display_run(server.wl_display);
++	}
+ 
+ #if CAGE_HAS_XWAYLAND
+ 	if (xwayland) {
+@@ -710,8 +688,6 @@ main(int argc, char *argv[])
+ 		wl_list_remove(&server.drm_lease_request.link);
+ 	}
+ #endif
+-	wl_list_remove(&server.new_virtual_pointer.link);
+-	wl_list_remove(&server.new_virtual_keyboard.link);
+ 	wl_list_remove(&server.output_manager_apply.link);
+ 	wl_list_remove(&server.output_manager_test.link);
+ 	wl_list_remove(&server.xdg_toplevel_decoration.link);
+@@ -723,8 +699,12 @@ main(int argc, char *argv[])
+ 	wl_list_remove(&server.output_layout_change.link);
+ 
+ end:
+-	if (pid != 0)
++	if (pid != 0) {
++		if (!server.return_app_code) {
++			kill(pid, SIGTERM);
++		}
+ 		app_ret = cleanup_primary_client(pid);
++	}
+ 	if (!ret && server.return_app_code)
+ 		ret = app_ret;
+ 
+diff --git i/meson.build w/meson.build
+index d7def3a..15f445e 100644
+--- i/meson.build
++++ w/meson.build
+@@ -42,7 +42,9 @@ wayland_server = dependency('wayland-server')
+ xkbcommon      = dependency('xkbcommon')
+ math           = cc.find_library('m')
+ 
+-have_xwayland = wlroots.get_variable(pkgconfig: 'have_xwayland', internal: 'have_xwayland') == 'true'
++# The fenced Hutch build is Wayland-only. Compile out Xwayland instead of
++# relying solely on the launcher's -x argument.
++have_xwayland = false
+ 
+ version = '@0@'.format(meson.project_version())
+ if fs.is_dir('.git')
+@@ -60,6 +62,10 @@ if fs.is_dir('.git')
+   endif
+ endif
+ 
++# Preserve the reviewed upstream identity even when this source is built from
++# an archive or detached worktree whose .git entry is not a directory.
++version = '0.3.0-e6aa30e'
++
+ conf_data = configuration_data()
+ conf_data.set10('CAGE_HAS_XWAYLAND', have_xwayland)
+ conf_data.set_quoted('CAGE_VERSION', version)
+diff --git i/output.c w/output.c
+index df932dd..5a8a48a 100644
+--- i/output.c
++++ w/output.c
+@@ -12,6 +12,8 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <errno.h>
++#include <limits.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+ #include <wayland-server-core.h>
+@@ -196,6 +198,19 @@ is_nested_output(struct cg_output *output)
+ 	return false;
+ }
+ 
++static bool
++parse_nested_dimension(const char *raw, int min, int max, int *value)
++{
++	char *end = NULL;
++	errno = 0;
++	long parsed = strtol(raw, &end, 10);
++	if (errno != 0 || end == raw || *end != '\0' || parsed < min || parsed > max || parsed > INT_MAX) {
++		return false;
++	}
++	*value = (int) parsed;
++	return true;
++}
++
+ static void
+ output_destroy(struct cg_output *output)
+ {
+@@ -280,7 +295,20 @@ handle_new_output(struct wl_listener *listener, void *data)
+ 
+ 	struct wlr_output_state state = {0};
+ 	wlr_output_state_set_enabled(&state, true);
+-	if (!wl_list_empty(&wlr_output->modes)) {
++	const char *nested_width = getenv("HUTCH_NESTED_WIDTH");
++	const char *nested_height = getenv("HUTCH_NESTED_HEIGHT");
++	if (nested_width || nested_height) {
++		int width, height;
++		if (!wlr_output_is_wl(wlr_output) || !nested_width || !nested_height ||
++		    !parse_nested_dimension(nested_width, 800, 7680, &width) ||
++		    !parse_nested_dimension(nested_height, 600, 4320, &height)) {
++			wlr_log(WLR_ERROR, "Invalid Hutch nested output size");
++			server->output_failed = true;
++			server_terminate(server);
++			return;
++		}
++		wlr_output_state_set_custom_mode(&state, width, height, 0);
++	} else if (!wl_list_empty(&wlr_output->modes)) {
+ 		struct wlr_output_mode *preferred_mode = wlr_output_preferred_mode(wlr_output);
+ 		if (preferred_mode) {
+ 			wlr_output_state_set_mode(&state, preferred_mode);
+@@ -306,9 +334,13 @@ handle_new_output(struct wl_listener *listener, void *data)
+ 	}
+ 
+ 	wlr_log(WLR_DEBUG, "Enabling new output %s", wlr_output->name);
+-	if (wlr_output_commit_state(wlr_output, &state)) {
+-		output_layout_add_auto(output);
++	if (!wlr_output_commit_state(wlr_output, &state)) {
++		wlr_log(WLR_ERROR, "Failed to enable new output %s", wlr_output->name);
++		server->output_failed = true;
++		server_terminate(server);
++		return;
+ 	}
++	output_layout_add_auto(output);
+ 
+ 	view_position_all(output->server);
+ 	update_output_manager_config(output->server);
+diff --git i/seat.c w/seat.c
+index 474dbde..538a83c 100644
+--- i/seat.c
++++ w/seat.c
+@@ -28,8 +28,6 @@
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/types/wlr_seat.h>
+ #include <wlr/types/wlr_touch.h>
+-#include <wlr/types/wlr_virtual_keyboard_v1.h>
+-#include <wlr/types/wlr_virtual_pointer_v1.h>
+ #include <wlr/types/wlr_xcursor_manager.h>
+ #include <wlr/util/log.h>
+ #if CAGE_HAS_XWAYLAND
+@@ -224,27 +222,6 @@ handle_new_pointer(struct cg_seat *seat, struct wlr_pointer *wlr_pointer)
+ 	map_input_device_to_output(seat, &wlr_pointer->base, wlr_pointer->output_name);
+ }
+ 
+-static void
+-handle_virtual_pointer(struct wl_listener *listener, void *data)
+-{
+-	struct cg_server *server = wl_container_of(listener, server, new_virtual_pointer);
+-	struct cg_seat *seat = server->seat;
+-	struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
+-	struct wlr_virtual_pointer_v1 *pointer = event->new_pointer;
+-	struct wlr_pointer *wlr_pointer = &pointer->pointer;
+-
+-	/* We'll want to map the device back to an output later, this is a bit
+-	 * sub-optimal (we could just keep the suggested_output), but just copy
+-	 * its name so we do like other devices
+-	 */
+-	if (event->suggested_output != NULL) {
+-		wlr_pointer->output_name = strdup(event->suggested_output->name);
+-	}
+-	/* TODO: event->suggested_seat should be checked if we handle multiple seats */
+-	handle_new_pointer(seat, wlr_pointer);
+-	update_capabilities(seat);
+-}
+-
+ static void
+ handle_modifier_event(struct wlr_keyboard *keyboard, struct cg_seat *seat)
+ {
+@@ -420,21 +397,6 @@ handle_new_keyboard(struct cg_seat *seat, struct wlr_keyboard *keyboard, bool vi
+ 	wlr_seat_set_keyboard(seat->seat, keyboard);
+ }
+ 
+-static void
+-handle_virtual_keyboard(struct wl_listener *listener, void *data)
+-{
+-	struct cg_server *server = wl_container_of(listener, server, new_virtual_keyboard);
+-	struct cg_seat *seat = server->seat;
+-	struct wlr_virtual_keyboard_v1 *keyboard = data;
+-	struct wlr_keyboard *wlr_keyboard = &keyboard->keyboard;
+-
+-	/* TODO: If multiple seats are supported, check keyboard->seat
+-	 * to select the appropriate one */
+-
+-	handle_new_keyboard(seat, wlr_keyboard, true);
+-	update_capabilities(seat);
+-}
+-
+ static void
+ handle_new_input(struct wl_listener *listener, void *data)
+ {
+@@ -896,8 +858,6 @@ seat_create(struct cg_server *server, struct wlr_backend *backend)
+ 	seat->new_input.notify = handle_new_input;
+ 	wl_signal_add(&backend->events.new_input, &seat->new_input);
+ 
+-	server->new_virtual_keyboard.notify = handle_virtual_keyboard;
+-	server->new_virtual_pointer.notify = handle_virtual_pointer;
+ 
+ 	wl_list_init(&seat->drag_icons);
+ 	seat->request_start_drag.notify = handle_request_start_drag;
+diff --git i/server.h w/server.h
+index 4287862..f14690e 100644
+--- i/server.h
++++ w/server.h
+@@ -52,8 +52,6 @@ struct cg_server {
+ 	struct wl_listener new_xdg_toplevel;
+ 	struct wl_listener new_xdg_popup;
+ 
+-	struct wl_listener new_virtual_keyboard;
+-	struct wl_listener new_virtual_pointer;
+ #if CAGE_HAS_XWAYLAND
+ 	struct wl_listener new_xwayland_surface;
+ #endif
+@@ -79,6 +77,7 @@ struct cg_server {
+ 	bool allow_vt_switch;
+ 	bool enable_xwayland;
+ 	bool return_app_code;
++	bool output_failed;
+ 	bool terminated;
+ 	enum wlr_log_importance log_level;
+ };
