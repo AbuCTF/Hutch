@@ -12,6 +12,7 @@ from hutch.engine import (
     PROTOCOL,
     RequestDecision,
     SessionSpec,
+    _VisibleTextParser,
     hello,
     protocol_fixture,
 )
@@ -262,6 +263,11 @@ async def test_gate_is_installed_before_context_or_page():
     assert "Console.enable" not in engine.command_trace
     await engine.close()
 
+    parser = _VisibleTextParser()
+    parser.feed("<p>" + "x" * 70_000 + "</p>")
+    text, truncated = parser.rendered()
+    assert truncated and len(text.encode()) <= 64_000
+
 
 @pytest.mark.asyncio
 async def test_allowed_request_is_verified_and_origin_is_preserved():
@@ -279,6 +285,32 @@ async def test_allowed_request_is_verified_and_origin_is_preserved():
     assert headers["X-Bug-Bounty"] == "researcher@example.com"
     observed = await engine.observe_digest()
     assert observed["bytes"] > 0 and len(observed["sha256"]) == 64
+
+
+@pytest.mark.asyncio
+async def test_visible_text_is_bounded_capability_gated_and_avoids_runtime_domain():
+    engine, _runtime, _ = _engine(Authority())
+    await engine.start()
+    with pytest.raises(EnginePolicyDenied, match="not capability-authorized"):
+        await engine.observe_visible_text()
+    await engine.close()
+
+    engine, _runtime, _ = _engine(Authority())
+    engine.spec = _spec(capability_ceiling=[
+        "health.ping", "nav.goto", "observe.digest", "observe.visible_text"])
+    await engine.start()
+
+    async def content():
+        return ("<html><body><h1>Detector result</h1><script>secret()</script>"
+                "<p>Runtime.enable: false</p></body></html>")
+
+    engine._page.content = content
+    observed = await engine.observe_visible_text()
+    assert observed["text"] == "Detector result\nRuntime.enable: false"
+    assert "secret" not in observed["text"] and not observed["truncated"]
+    assert "Runtime.enable" not in engine.command_trace
+    assert "Console.enable" not in engine.command_trace
+    await engine.close()
 
 
 @pytest.mark.asyncio

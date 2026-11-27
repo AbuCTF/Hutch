@@ -15,6 +15,7 @@ import logging
 import time
 import urllib.parse
 from dataclasses import asdict, dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Awaitable, Callable, Mapping, Protocol
 
@@ -24,6 +25,11 @@ from . import driver as _driver
 PROTOCOL = "hutch-engine/1"
 MAX_FRAME_BYTES = 1_000_000
 MAX_NETWORK_EVENTS = 5_000
+MAX_VISIBLE_TEXT_BYTES = 64_000
+_ENGINE_CAPABILITIES = (
+    "health.ping", "nav.goto", "observe.digest", "observe.network",
+    "observe.visible_text", "tabs.list",
+)
 _FORBIDDEN_INJECTED_HEADERS = {
     "connection", "content-length", "cookie", "host", "origin",
     "proxy-authenticate", "proxy-authorization", "proxy-connection", "te",
@@ -31,6 +37,46 @@ _FORBIDDEN_INJECTED_HEADERS = {
     "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
 }
 _log = logging.getLogger(__name__)
+
+
+class _VisibleTextParser(HTMLParser):
+    """Bounded text extraction without JavaScript or Runtime evaluation."""
+
+    _SKIP = {"script", "style", "template", "noscript"}
+    _BREAK = {"br", "p", "div", "li", "tr", "section", "article", "h1", "h2", "h3",
+              "h4", "h5", "h6"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag, _attrs):
+        tag = tag.lower()
+        if tag in self._SKIP:
+            self._skip_depth += 1
+        elif not self._skip_depth and tag in self._BREAK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in self._SKIP and self._skip_depth:
+            self._skip_depth -= 1
+        elif not self._skip_depth and tag in self._BREAK:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._skip_depth:
+            self.parts.append(data)
+
+    def rendered(self) -> tuple[str, bool]:
+        text = "\n".join(
+            line for line in (" ".join(raw.split()) for raw in "".join(self.parts).splitlines())
+            if line)
+        encoded = text.encode()
+        if len(encoded) <= MAX_VISIBLE_TEXT_BYTES:
+            return text, False
+        return encoded[:MAX_VISIBLE_TEXT_BYTES].decode("utf-8", "ignore"), True
 
 
 class EngineError(RuntimeError):
@@ -133,6 +179,9 @@ class SessionSpec:
             raise EngineValidationError("credential origin is not allowed")
         if not self.policy_generation:
             raise EngineValidationError("policy generation is missing")
+        if len(set(self.capability_ceiling)) != len(self.capability_ceiling) \
+                or not set(self.capability_ceiling).issubset(_ENGINE_CAPABILITIES):
+            raise EngineValidationError("invalid capability ceiling")
         for digest in (self.build_digest, self.policy_generation, self.policy_digest,
                        self.resolver_digest, self.credential_digest):
             if not isinstance(digest, str) or digest and (
@@ -213,10 +262,7 @@ def hello(*, digest: str | None = None) -> EngineHello:
         build_digest=digest or build_digest(),
         drivers=("patchright-chrome",),
         displays=("cage-nested", "xvfb", "headless-lab"),
-        capabilities=(
-            "health.ping", "nav.goto", "observe.digest", "observe.network",
-            "tabs.list",
-        ),
+        capabilities=_ENGINE_CAPABILITIES,
         limits={"max_tabs": 1, "max_frame_bytes": MAX_FRAME_BYTES},
     )
 
@@ -441,6 +487,26 @@ class FencedEngine:
             "bytes": len(encoded),
             "sha256": hashlib.sha256(encoded).hexdigest(),
         }
+
+    async def observe_visible_text(self) -> dict:
+        """Return bounded rendered text for an authority-approved observation lane.
+
+        This reuses the DOM serialization already used by digest observation. It
+        does not evaluate JavaScript or enable Runtime/Console CDP domains.
+        """
+        self._check_gate()
+        if "observe.visible_text" not in self.spec.capability_ceiling:
+            raise EnginePolicyDenied("visible-text observation is not capability-authorized")
+        content = await self._page.content()
+        encoded = content.encode()
+        if len(encoded) > 2_000_000:
+            raise EngineValidationError("page exceeds the observation ceiling")
+        parser = _VisibleTextParser()
+        parser.feed(content)
+        text, truncated = parser.rendered()
+        rendered = text.encode()
+        return {**(await self.ping()), "text": text, "bytes": len(rendered),
+                "sha256": hashlib.sha256(rendered).hexdigest(), "truncated": truncated}
 
     async def network(self) -> dict:
         self._check_gate()
