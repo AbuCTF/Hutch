@@ -37,8 +37,9 @@ _DESKTOP_KEYS = {
 _OUTER_ATTESTATION_KEYS = {
     "peer_pid", "peer_start", "peer_uid", "peer_gid", "peer_path",
     "session_id", "session_leader", "compositor_unit",
-    "compositor_executable", "compositor_executable_sha256",
+    "compositor_executable", "compositor_argv", "compositor_executable_sha256",
 }
+_OUTER_COMPOSITOR_ARGV = ("/usr/bin/kwin_wayland_wrapper", "--xwayland")
 
 
 class CageError(RuntimeError):
@@ -203,9 +204,12 @@ def _preconnected_outer(fd: int, *, owner_uid: int | None,
         session_id = str(attestation["session_id"])
         unit = str(attestation["compositor_unit"])
         executable = Path(str(attestation["compositor_executable"]))
+        compositor_argv = attestation["compositor_argv"]
         executable_digest = str(attestation["compositor_executable_sha256"])
         if not session_id.isdigit() or int(attestation["session_leader"]) <= 1 \
                 or not re.fullmatch(r"[A-Za-z0-9_.@-]{1,120}\.service", unit) \
+                or compositor_argv != list(_OUTER_COMPOSITOR_ARGV) \
+                or executable != Path(_OUTER_COMPOSITOR_ARGV[0]) \
                 or not re.fullmatch(r"[0-9a-f]{64}", executable_digest):
             raise CageError("outer Wayland session attestation is malformed")
         _validate_binary(

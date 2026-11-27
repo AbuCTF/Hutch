@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from hutch import cage as cage_module
 from hutch.cage import (
     CAGE_SHA256,
     CageError,
@@ -34,6 +35,7 @@ def outer_attestation(sock, path):
         "peer_gid": gid, "peer_path": str(path), "session_id": "2",
         "session_leader": pid, "compositor_unit": "test-compositor.service",
         "compositor_executable": str(executable),
+        "compositor_argv": [str(executable), "-c", "trusted"],
         "compositor_executable_sha256": hashlib.sha256(
             executable.read_bytes()).hexdigest(),
     }
@@ -152,7 +154,8 @@ def test_cage_can_share_its_supervisor_process_group():
     assert fenced.own_process_group is False
 
 
-def test_preconnected_outer_fd_is_duplicated_connected_and_identity_bound(tmp_path):
+def test_preconnected_outer_fd_is_duplicated_connected_and_identity_bound(
+        monkeypatch, tmp_path):
     path = tmp_path / "outer-wayland"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
@@ -162,6 +165,8 @@ def test_preconnected_outer_fd_is_duplicated_connected_and_identity_bound(tmp_pa
     peer, _address = listener.accept()
     try:
         attestation = outer_attestation(client, path)
+        expected_argv = tuple(attestation["compositor_argv"])
+        monkeypatch.setattr(cage_module, "_OUTER_COMPOSITOR_ARGV", expected_argv)
         inherited = _preconnected_outer(
             client.fileno(), owner_uid=os.geteuid(), attestation=attestation)
         try:
@@ -178,6 +183,11 @@ def test_preconnected_outer_fd_is_duplicated_connected_and_identity_bound(tmp_pa
         with pytest.raises(CageError, match="attestation"):
             _preconnected_outer(
                 client.fileno(), owner_uid=os.geteuid(), attestation=None)
+        with pytest.raises(CageError, match="malformed"):
+            _preconnected_outer(
+                client.fileno(), owner_uid=os.geteuid(),
+                attestation={**attestation, "compositor_argv": [
+                    *expected_argv, "--injected"]})
     finally:
         peer.close()
         client.close()
@@ -198,7 +208,8 @@ def test_preconnected_outer_rejects_unconnected_and_non_socket_descriptors(tmp_p
                 attestation={key: None for key in (
                     "peer_pid", "peer_start", "peer_uid", "peer_gid", "peer_path",
                     "session_id", "session_leader", "compositor_unit",
-                    "compositor_executable", "compositor_executable_sha256")})
+                    "compositor_executable", "compositor_argv",
+                    "compositor_executable_sha256")})
         with pytest.raises(CageError, match="identity"):
             _preconnected_outer(
                 descriptor, owner_uid=os.geteuid(), attestation=None)
