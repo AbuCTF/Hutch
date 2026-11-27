@@ -19,7 +19,6 @@ warnings.filterwarnings("ignore", message="subprocess .* is still running", cate
 
 _STATE_FILE = "hutch_browser.json"
 _LOG_FILE = "hutch_browser.log"
-_DISK_CACHE = int(float(os.environ.get("HUTCH_DISK_CACHE_MB", 256)) * 1048576)
 _PORT_FILE = "DevToolsActivePort"
 
 # same values the playwright launcher uses, so a profile decrypts its cookies under both
@@ -82,8 +81,10 @@ def _playwright_chromium():
 _CANDIDATES = {
     "chrome": {
         "linux": ["/opt/google/chrome/chrome", "google-chrome-stable", "google-chrome"],
-        "darwin": ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+        "darwin": ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                   "~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
         "win32": [r"%PROGRAMFILES%\Google\Chrome\Application\chrome.exe",
+                  r"%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe",
                   r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"],
     },
     "brave": {
@@ -132,7 +133,7 @@ def find_executable(browser=None):
     if browser == "chrome" and os.environ.get("HUTCH_CHROME"):
         candidates.insert(0, os.environ["HUTCH_CHROME"])
     for cand in candidates:
-        cand = os.path.expandvars(cand)
+        cand = os.path.expanduser(os.path.expandvars(cand))
         found = cand if os.path.isabs(cand) else shutil.which(cand)
         if found and os.path.exists(found):
             if browser == "chrome" and _NOT_STOCK.search(os.path.realpath(found)):
@@ -351,32 +352,8 @@ def status(user_data_dir):
         "headless": state.get("headless") if state.get("pid") == pid else None,
         "browser": state.get("browser"),
         "proxy": state.get("proxy") if state.get("pid") == pid else None,
-        "display": state.get("display") if state.get("pid") == pid else None,
         "agent_access": bool(ep),
     }
-
-
-def reap_display(user_data_dir):
-    """Stop the virtual screen of a browser that has exited. Xvfb quits with its last client anyway;
-    this covers one that never got a client."""
-    state = read_state(user_data_dir)
-    if state.get("xvfb_pid") and not _pid_alive(state.get("pid")):
-        from .display import VirtualDisplay
-        VirtualDisplay.stop_pid(state["xvfb_pid"])
-        state["xvfb_pid"] = state["display"] = None
-        with contextlib.suppress(OSError):
-            with open(os.path.join(user_data_dir, _STATE_FILE), "w") as f:
-                json.dump(state, f)
-
-
-# with a proxy, nothing of chromium's own (updates, sync, hints, reporting) should knock on it
-_STRICT_ARGS = (
-    "--disable-background-networking", "--disable-component-update", "--disable-domain-reliability",
-    "--disable-sync", "--no-pings", "--disable-breakpad",
-    "--disable-features=OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,"
-    "DialMediaRouteProvider,AutofillServerCommunication,CertificateTransparencyComponentUpdater,"
-    "NetworkTimeServiceQuerying,Translate,InterestFeedContentSuggestions,PrivacySandboxSettings4",
-)
 
 
 # the strip a maximised window leaves free on each desktop: taskbar, menu bar or top bar
@@ -414,69 +391,47 @@ def headless_display(screen, desktop, *, touch=False, window_size=None):
     return [f"--screen-info={{0,0 {width}x{height} {edge}={inset}}}", _POINTER[bool(touch)]], window
 
 
-def gpu_args():
-    """WebGL on a screen without a GPU of its own: the host's real GPU through its render node when
-    there is one, else the software rasteriser. Chrome offers no WebGL at all on Xvfb by default,
-    and a page with none is a stronger tell than either of these."""
-    if glob.glob("/dev/dri/renderD*") and os.access(glob.glob("/dev/dri/renderD*")[0], os.R_OK | os.W_OK):
-        return ["--use-angle=gl-egl", "--ignore-gpu-blocklist"]
-    return ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
-
-
 def build_args(user_data_dir, *, headless=False, debug=True, restore=True, url=None,
-               proxy=None, proxy_bypass=None, strict_proxy=True, ignore_https_errors=False,
-               window_size=None, lang=None, user_agent=None, window_class=None, maximize=True,
-               screen=None, touch=False, virtual=None, port=None, extra=()):
+               proxy=None, proxy_bypass=None, strict_proxy=True, window_size=None, user_agent=None,
+               window_class=None, maximize=True, screen=None, touch=False, port=None, extra=()):
+    """Chrome's command line: the profile, a debugging port, and nothing that changes how it looks.
+
+    Headed Chrome gets no flag a page can notice and none that paints a warning bar. Headless
+    (opt-in, for readers like Angler) adds only what keeps it from reporting itself as headless.
+    """
     args = [
         f"--user-data-dir={user_data_dir}",
         "--no-first-run",
         "--no-default-browser-check",
-        f"--disk-cache-size={_DISK_CACHE}",
         *_COMPAT_ARGS,
     ]
     if debug:
-        # never port 0: Chromium turns navigator.webdriver on for exactly that value, and the flags
-        # that used to undo it (AutomationControlled, then --test-type to hide the bar it paints)
-        # are tells of their own. A port of its own keeps webdriver false with nothing else added.
+        # never port 0: Chromium turns navigator.webdriver on for exactly that value
         args.append(f"--remote-debugging-port={port or free_port()}")
     if restore:
         args.append("--restore-last-session")
     if headless:
-        args += ["--headless=new", "--hide-scrollbars", "--mute-audio"]
+        args += ["--headless=new", "--mute-audio"]
         if screen:
             display, window_size = headless_display(screen, desktop_of(user_agent), touch=touch,
                                                     window_size=window_size)
             args += display
-    elif virtual:
-        # a private X screen without a window manager: nothing tiles or resizes the window, so it is
-        # placed under the top bar and sized to the rest of the screen, as a maximised window would be
-        if window_class:
-            args.append(f"--class={window_class}")
-        from .display import work_area
-        x, y, w, h = work_area(virtual)
-        args += ["--ozone-platform=x11", f"--window-position={x},{y}", *gpu_args()]
-        window_size = window_size or (w, h)
+        if window_size:
+            args.append(f"--window-size={window_size[0]},{window_size[1]}")
+        if user_agent:
+            args.append(f"--user-agent={user_agent}")
     else:
-        if window_class:
+        if window_class and sys.platform.startswith("linux"):
             args.append(f"--class={window_class}")
         if maximize:
             args.append("--start-maximized")
-    if window_size:
-        args.append(f"--window-size={window_size[0]},{window_size[1]}")
     if proxy:
         args.append(f"--proxy-server={proxy}")
         if strict_proxy:
             # loopback goes through the proxy too, so a page cannot reach local services around it
-            bypass = ";".join(["<-loopback>"] + ([proxy_bypass] if proxy_bypass else []))
-            args += [f"--proxy-bypass-list={bypass}", *_STRICT_ARGS]
+            args.append("--proxy-bypass-list=" + ";".join(["<-loopback>"] + ([proxy_bypass] if proxy_bypass else [])))
         elif proxy_bypass:
             args.append(f"--proxy-bypass-list={proxy_bypass}")
-    if ignore_https_errors:
-        args.append("--ignore-certificate-errors")
-    if lang:
-        args += [f"--lang={lang}", f"--accept-lang={lang}"]
-    if user_agent:
-        args.append(f"--user-agent={user_agent}")
     args += list(extra)
     if url:
         args.append(url)
@@ -535,15 +490,57 @@ def _kill_with_parent(proc):
         _JOBS.append(job)
 
 
+_EXTERNAL_EXTENSION_DIRS = (
+    "/usr/share/google-chrome/extensions", "/opt/google/chrome/extensions", "/usr/share/chromium/extensions",
+    "/Library/Application Support/Google/Chrome/External Extensions",
+    os.path.expanduser("~/Library/Application Support/Google/Chrome/External Extensions"),
+)
+
+
+def external_extensions():
+    """Extensions the system pushes into every Chrome profile (desktop integrations, vendor add-ons)."""
+    found = set()
+    for folder in _EXTERNAL_EXTENSION_DIRS:
+        with contextlib.suppress(OSError):
+            found.update(name[:-5] for name in os.listdir(folder)
+                         if name.endswith(".json") and len(name) == 37)
+    if sys.platform == "win32":
+        import winreg
+
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for key in (r"Software\Google\Chrome\Extensions", r"Software\WOW6432Node\Google\Chrome\Extensions"):
+                with contextlib.suppress(OSError), winreg.OpenKey(hive, key) as handle:
+                    found.update(winreg.EnumKey(handle, i) for i in range(winreg.QueryInfoKey(handle)[0]))
+    return found
+
+
+def refuse_external_extensions(user_data_dir):
+    """Mark system-pushed extensions as uninstalled in the profile, so they never inject into pages."""
+    ids = external_extensions()
+    if not ids:
+        return
+    path = os.path.join(user_data_dir, "Default", "Preferences")
+    try:
+        with open(path) as f:
+            prefs = json.load(f)
+    except (OSError, ValueError):
+        prefs = {}
+    extensions = prefs.setdefault("extensions", {})
+    refused = set(extensions.get("external_uninstalls") or [])
+    if ids <= refused:
+        return
+    extensions["external_uninstalls"] = sorted(refused | ids)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(prefs, f)
+
+
 def spawn(user_data_dir, *, browser=None, headless=False, debug=True, tie_to_parent=False,
-          env=None, timeout=20.0, display="real", screen_size=None, **kw):
+          env=None, timeout=20.0, **kw):
     """Start a detached browser on the profile. Returns status() once it is reachable.
 
     If the profile is already open, chromium hands the request to the running instance
     (new window / url) and the existing browser is returned instead.
-
-    ``display="virtual"`` runs a headed browser on its own Xvfb screen (``screen_size``, default
-    1920x1080) so no window manager can resize it; headless browsers ignore it.
     """
     browser = browser or DEFAULT_BROWSER
     if (taken := main_profile(user_data_dir)):
@@ -553,40 +550,27 @@ def spawn(user_data_dir, *, browser=None, headless=False, debug=True, tie_to_par
     running = status(user_data_dir)
     if running:
         return running
+    refuse_external_extensions(user_data_dir)
     executable = find_executable(browser)
     if kw.get("proxy"):
         _require_proxy(kw["proxy"])
-    if not kw.get("user_agent") and headless:
+    if headless and not kw.get("user_agent"):
         kw["user_agent"] = real_user_agent(browser_version(executable))
     with contextlib.suppress(FileNotFoundError):
         os.unlink(os.path.join(user_data_dir, _PORT_FILE))
     if not kw.get("url") and not os.path.isdir(os.path.join(user_data_dir, "Default", "Sessions")):
         # first launch: blank tab instead of the new-tab page and its google fetches
         kw["url"] = "about:blank"
-    vdisplay = None
-    if display == "virtual" and not headless:
-        from .display import SIZE, VirtualDisplay
-        vdisplay = VirtualDisplay(screen_size or SIZE).start()
-        kw["virtual"] = vdisplay.size
-    try:
-        port = free_port() if debug else None
-        args = [executable] + build_args(user_data_dir, headless=headless, debug=debug, port=port, **kw)
-        log = open(os.path.join(user_data_dir, _LOG_FILE), "wb")
-        popen = {"stdout": log, "stderr": log, "stdin": subprocess.DEVNULL,
-                 "env": {**os.environ, **(env or {})}}
-        if vdisplay:
-            popen["env"] = vdisplay.apply(popen["env"])
-        return _launch(user_data_dir, args, popen, log, headless=headless, debug=debug, browser=browser,
-                       executable=executable, tie_to_parent=tie_to_parent, timeout=timeout, kw=kw,
-                       vdisplay=vdisplay, port=port)
-    except BaseException:
-        if vdisplay:
-            vdisplay.stop()
-        raise
+    port = free_port() if debug else None
+    args = [executable] + build_args(user_data_dir, headless=headless, debug=debug, port=port, **kw)
+    log = open(os.path.join(user_data_dir, _LOG_FILE), "wb")
+    popen = {"stdout": log, "stderr": log, "stdin": subprocess.DEVNULL, "env": {**os.environ, **(env or {})}}
+    return _launch(user_data_dir, args, popen, log, headless=headless, debug=debug, browser=browser,
+                   executable=executable, tie_to_parent=tie_to_parent, timeout=timeout, kw=kw, port=port)
 
 
 def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, executable, tie_to_parent,
-            timeout, kw, vdisplay, port=None):
+            timeout, kw, port=None):
     if sys.platform == "win32":
         popen["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
         if not tie_to_parent:
@@ -607,20 +591,17 @@ def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, execut
     log.close()
     with open(os.path.join(user_data_dir, _STATE_FILE), "w") as f:
         json.dump({"pid": proc.pid, "headless": headless, "browser": browser, "executable": executable,
-                   "debug": debug, "proxy": kw.get("proxy"), "started": time.time(),
-                   "display": vdisplay.display if vdisplay else None,
-                   "xvfb_pid": vdisplay.pid if vdisplay else None}, f)
-    shown = {"display": vdisplay.display if vdisplay else None}
+                   "debug": debug, "proxy": kw.get("proxy"), "started": time.time()}, f)
     if not debug:
         return {"pid": proc.pid, "port": None, "ws": None, "headless": headless,
-                "browser": browser, "agent_access": False, "process": proc, **shown}
+                "browser": browser, "agent_access": False, "process": proc}
     deadline = time.time() + timeout
     while time.time() < deadline:
         ep = read_endpoint(user_data_dir) or (publish_endpoint(user_data_dir, port) if port else None)
         if ep:
             _settle(ep[0])
             return {"pid": proc.pid, "port": ep[0], "ws": ep[1], "headless": headless,
-                    "browser": browser, "agent_access": True, "process": proc, **shown}
+                    "browser": browser, "agent_access": True, "process": proc}
         if proc.poll() is not None:
             other = status(user_data_dir)
             if other:
@@ -698,14 +679,21 @@ async def _end(pid):
         await asyncio.to_thread(subprocess.run, ["taskkill", "/T", "/F", "/PID", str(pid)],
                                 capture_output=True)
         return
-    with contextlib.suppress(Exception):
-        os.kill(pid, signal.SIGTERM)
-    for _ in range(50):
-        if not _pid_alive(pid):
-            return
-        await asyncio.sleep(0.1)
-    with contextlib.suppress(Exception):
-        os.kill(pid, signal.SIGKILL)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        _signal_group(pid, sig)
+        for _ in range(50):
+            if not _pid_alive(pid):
+                return
+            await asyncio.sleep(0.1)
+
+
+def _signal_group(pid, sig):
+    """The browser runs in its own session, so its process group is its pid: end every helper with it."""
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, sig)
 
 
 async def stop(user_data_dir, *, timeout=15.0):
@@ -717,11 +705,9 @@ async def stop(user_data_dir, *, timeout=15.0):
         with contextlib.suppress(Exception):
             await cdp_call(st["ws"], "Browser.close")
         if await wait_closed(user_data_dir, st["pid"], timeout):
-            reap_display(user_data_dir)
             return True
     if st["pid"]:
         await _end(st["pid"])
-    reap_display(user_data_dir)
     return True
 
 

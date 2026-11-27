@@ -1,6 +1,11 @@
 """Run inside an empty network namespace: every DNS query the browser makes is a connection that
 did not go through the proxy. Usage: probe.py <outdir> [strict]"""
-import asyncio, json, os, socket, sys, threading, time
+import asyncio
+import json
+import os
+import socket
+import sys
+import threading
 
 OUT = sys.argv[1]
 NAMESERVER = next((l.split()[1] for l in open("/etc/resolv.conf") if l.startswith("nameserver")), "127.0.0.53")

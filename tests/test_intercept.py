@@ -1,14 +1,13 @@
 import asyncio
 import os
 import shutil
+
 import pytest
 import pytest_asyncio
+
 from hutch.pool import Pool
-from hutch.server import HutchDaemon
-from hutch.client import HutchClient
 
 _TEST_BASE = os.path.expanduser("~/.hutch/test-intercept-profiles")
-_TEST_SOCK = os.path.expanduser("~/.hutch/test-intercept.sock")
 
 _PAGE = """data:text/html,
 <html><body>
@@ -40,33 +39,6 @@ async def pool():
     await p.stop()
     if os.path.isdir(_TEST_BASE):
         shutil.rmtree(_TEST_BASE)
-
-
-@pytest_asyncio.fixture
-async def daemon():
-    if os.path.isdir(_TEST_BASE):
-        shutil.rmtree(_TEST_BASE)
-    os.makedirs(_TEST_BASE, exist_ok=True)
-    d = HutchDaemon(
-        base_dir=_TEST_BASE, max_sessions=5,
-        idle_timeout=0, sock_path=_TEST_SOCK)
-    await d.start()
-    yield d
-    await d.stop()
-    if os.path.isdir(_TEST_BASE):
-        shutil.rmtree(_TEST_BASE)
-    for name in ("int-rpc1", "int-rpc2", "int-rpc3"):
-        p = os.path.join(os.path.expanduser("~/.hutch/artifacts"), name)
-        if os.path.isdir(p):
-            shutil.rmtree(p)
-
-
-@pytest_asyncio.fixture
-async def client(daemon):
-    c = HutchClient(sock_path=_TEST_SOCK)
-    await c.connect()
-    yield c
-    await c.close()
 
 
 @pytest.mark.asyncio
@@ -129,48 +101,6 @@ class TestIntercept:
         page1 = await s.new_page()
         await s.intercept("**/*", handler)
         assert len(s._intercept_rules) == 1
-
-
-@pytest.mark.asyncio
-class TestInterceptRPC:
-
-    async def test_block_urls_rpc(self, client):
-        s = await client.create("int-rpc1")
-        result = await s.block_urls(["**/analytics*", "**/tracking*"])
-        assert result["blocked"] == 2
-
-    async def test_modify_headers_rpc(self, client, daemon):
-        s = await client.create("int-rpc2")
-        result = await s.modify_headers(
-            {"Authorization": "Bearer fake-token"},
-            pattern="**/api/*")
-        assert result["intercepted"] == "**/api/*"
-
-        _, handler = daemon.pool._sessions["int-rpc2"]._intercept_rules[-1]
-        assert handler.__code__.co_argcount == 1
-
-        continued = {}
-
-        class Request:
-            headers = {"accept": "application/json"}
-
-        class Route:
-            request = Request()
-
-            async def continue_(self, **kwargs):
-                continued.update(kwargs)
-
-        await handler(Route())
-        assert continued["headers"] == {
-            "accept": "application/json",
-            "Authorization": "Bearer fake-token",
-        }
-
-    async def test_clear_intercepts_rpc(self, client):
-        s = await client.create("int-rpc3")
-        await s.block_urls(["**/ads*"])
-        result = await s.clear_intercepts()
-        assert result["cleared"] is True
 
 
 @pytest.mark.asyncio

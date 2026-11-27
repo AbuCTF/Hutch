@@ -11,8 +11,8 @@ from .session import Session
 ALIASES = {"type": "type_text"}
 
 _HIDDEN = {
-    "launch", "close", "detach", "set_headless", "spawn_options", "cdp_endpoint", "target_id",
-    "expose_function", "intercept", "on_close", "on_pause",
+    "launch", "close", "detach", "spawn_options", "cdp_endpoint", "target_id",
+    "intercept", "on_close", "on_pause",
 }
 
 

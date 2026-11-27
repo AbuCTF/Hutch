@@ -21,9 +21,9 @@ async def base(tmp_path):
 
 def test_strict_args_route_loopback_through_the_proxy():
     args = browser.build_args("/p", proxy="http://127.0.0.1:8080", proxy_bypass="*.internal")
-    assert "--proxy-bypass-list=<-loopback>;*.internal" in args and "--disable-background-networking" in args
+    assert "--proxy-bypass-list=<-loopback>;*.internal" in args
     loose = browser.build_args("/p", proxy="http://127.0.0.1:8080", strict_proxy=False)
-    assert not any("loopback" in a or "background-networking" in a for a in loose)
+    assert not any("loopback" in a for a in loose)
     assert not any("proxy" in a for a in browser.build_args("/p"))
 
 
@@ -106,7 +106,7 @@ def _netns():
 @pytest.mark.skipif(not _netns(), reason="needs unprivileged network namespaces")
 def test_nothing_leaves_except_through_the_proxy(tmp_path):
     """In an empty network namespace every DNS query is a connection that skipped the proxy."""
-    probe = os.path.join(os.path.dirname(__file__), "data", "leak_probe.py")
+    probe = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bench", "leak_probe.py")
     ns = next((l.split()[1] for l in open("/etc/resolv.conf") if l.startswith("nameserver")), "127.0.0.53")
     script = (f"ip link set lo up && (ip addr add {ns}/32 dev lo || true) && "
               f"{sys.executable} {probe} {tmp_path} strict")

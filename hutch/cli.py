@@ -7,12 +7,10 @@ import shutil
 import sys
 import time
 
-from . import __version__, browser, driver, warm
+from . import __version__, browser
 from .driver import DRIVERS
-from .fingerprint import generate, generate_for_program, list_presets
-from .pool import Pool, _DEFAULT_BASE_DIR
-from .registry import STATES, Registry
-from .session import ProxyConfig, Session, session_class
+from .pool import _DEFAULT_BASE_DIR, Pool
+from .session import ProxyConfig, Session
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 _CAIDO_DEFAULT_PORT = 8080
@@ -83,47 +81,31 @@ def _load(args, name, *, create=False):
         if getattr(args, "block_private", False) and not s.block_private:
             s.block_private, changed = True, True
         if getattr(args, "driver", None) and args.driver != s.driver:
-            if set(driver.OWN_DRIVERS) & {args.driver, s.driver}:
-                raise SystemExit(f"hutch: '{name}' runs on the {s.driver} driver; make a new session "
-                                 f"to use {args.driver}")
             s.driver, changed = args.driver, True
         if getattr(args, "nav_timeout", None) and args.nav_timeout != s.nav_timeout:
             s.nav_timeout, changed = args.nav_timeout, True
         if getattr(args, "humanize", False) and not s.humanize:
             s.humanize, changed = True, True
-        if getattr(args, "display", None) and args.display != s.display:
-            s.display, changed = args.display, True
         if changed:
             s._save_meta()
         return s
     if not create:
         raise SystemExit(f"hutch: no session named '{name}'")
-    fp = None
-    if getattr(args, "preset", None):
-        fp = generate(preset=args.preset, locale=getattr(args, "locale", None),
-                      timezone=getattr(args, "timezone", None))
-    elif getattr(args, "program", None):
-        fp = generate_for_program(args.program, locale=getattr(args, "locale", None),
-                                  timezone=getattr(args, "timezone", None))
     tags = {}
-    if getattr(args, "program", None):
-        tags["program"] = args.program
     for t in getattr(args, "tag", None) or []:
         k, v = _parse_tag(t)
         tags[k] = v
-    s = session_class(getattr(args, "driver", None))(
+    s = Session(
         name, os.path.join(_base_dir(args), name),
         proxy=_resolve_proxy(args) if hasattr(args, "proxy") else None,
-        fingerprint=fp,
         headless=args.headless if getattr(args, "headless", None) is not None
         else not getattr(args, "headed", False),
         ignore_https_errors=getattr(args, "ignore_https_errors", False),
         tags=tags,
         browser=getattr(args, "browser", None),
         block_private=getattr(args, "block_private", False),
-        driver=getattr(args, "driver", None) or "playwright",
+        driver=getattr(args, "driver", None) or "patchright",
         humanize=getattr(args, "humanize", False),
-        display=getattr(args, "display", None) or "auto",
         nav_timeout=getattr(args, "nav_timeout", None),
     )
     print(f"created: {name}")
@@ -339,10 +321,6 @@ async def cmd_attach(_pool, args):
 
 async def cmd_create(_pool, args):
     s = _load(args, args.name, create=True)
-    fp = s.fingerprint
-    if s.persona:
-        print(f"  fingerprint: {fp.viewport_width}x{fp.viewport_height} "
-              f"{fp.platform or 'default'} {fp.locale} {fp.timezone}")
     if s.proxy:
         label = "caido" if getattr(args, "caido", None) is not None else "proxy"
         print(f"  {label}: {s.proxy.server}")
@@ -365,7 +343,7 @@ async def cmd_list(_pool, args):
         if args.alive and not st:
             continue
         rows.append((name, _mode(st) if st else "stopped", s.browser if not s.endpoint else "external",
-                     s.proxy.server if s.proxy else "direct", "persona" if s.persona else "real"))
+                     s.proxy.server if s.proxy else "direct", s.driver))
     if not rows:
         print("no sessions")
         return
@@ -488,47 +466,6 @@ def _running(args, headless):
     return s
 
 
-async def cmd_record(pool, args):
-    import signal
-    import time
-    s = _running(args, headless=False)
-    s = await pool.get(s.name, launch=True)
-    await s.start_recording()
-    print(f"{s.name}: recording, Ctrl+C to stop", flush=True)
-    done = asyncio.Event()
-    browser.on_signal(done.set, signal.SIGINT)
-    shown = 0
-    while not done.is_set() and s.is_alive:
-        steps = s._recording["steps"]
-        for step in steps[shown:]:
-            print("  " + " ".join(str(step.get(k)) for k in ("action", "selector", "key", "url")
-                                  if step.get(k) is not None), flush=True)
-        shown = len(steps)
-        try:
-            await asyncio.wait_for(done.wait(), 0.3)
-        except asyncio.TimeoutError:
-            pass
-    recording = s.stop_recording()
-    out = args.output or os.path.join(os.path.dirname(_base_dir(args)), "recordings",
-                                      f"{s.name}-{time.strftime('%Y%m%d-%H%M%S')}.json")
-    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    with open(out, "w") as f:
-        json.dump(recording, f, indent=2)
-    print(f"saved: {out}, {len(recording['steps'])} steps")
-
-
-async def cmd_replay(pool, args):
-    s = _running(args, headless=not args.headed)
-    s = await pool.get(s.name, launch=True)
-    result = await s.replay(args.file)
-    if result["ok"]:
-        print(f"{s.name}: replayed {result['done']} steps, now at {result['url']}")
-    else:
-        failed = result["failed"] or {}
-        raise SystemExit(f"hutch: step {result['done'] + 1} {failed.get('action')} "
-                         f"{failed.get('selector') or failed.get('url') or ''} failed: {result['error']}")
-
-
 async def cmd_authz(pool, args):
     from . import authz
     if args.caido is not None:
@@ -556,7 +493,6 @@ async def cmd_authz(pool, args):
 
 
 async def cmd_auth(pool, args):
-    import time
     if args.find:
         if not args.name:
             raise SystemExit("hutch: give a session name")
@@ -569,8 +505,8 @@ async def cmd_auth(pool, args):
         return
     if args.probe:
         s = _load(args, args.name)
-        s.set_auth(args.probe, expect=args.expect, login=args.login)
-        print(f"{s.name}: probe {args.probe}" + (f", login {args.login}" if args.login else ""))
+        s.set_auth(args.probe, expect=args.expect)
+        print(f"{s.name}: probe {args.probe}")
         return
     names = [args.name] if args.name else [n for n, s in _profiles(args).items() if s.auth]
     if not names:
@@ -585,7 +521,7 @@ async def cmd_auth(pool, args):
             if args.name:
                 _running(args, headless=True)
             s = await pool.get(name, launch=True)
-            result = await (s.keep_alive() if args.keep else s.auth_check())
+            result = await s.auth_check()
             if result.get("relogin"):
                 ok = result["relogin"]["ok"]
                 result["reason"] += ", relogged in" if ok else f", relogin failed: {result['relogin']['error']}"
@@ -597,11 +533,6 @@ async def cmd_auth(pool, args):
     print(fmt.format("NAME", "LOGIN", "CHECKED", "DETAIL"))
     for r in rows:
         print(fmt.format(_truncate(r[0], 20), *r[1:]))
-
-
-async def cmd_export(_pool, args):
-    from . import recorder
-    print(recorder.to_python(recorder.load(args.file)), end="")
 
 
 async def cmd_screenshot(pool, args):
@@ -632,29 +563,6 @@ async def cmd_destroy(_pool, args):
     print(f"destroyed: {args.name}")
 
 
-async def cmd_view(_pool, args):
-    from .live import LiveServer
-    s = _load(args, args.name)
-    st = s.endpoint or browser.status(s.profile_dir)
-    if st and not s.endpoint and not st["ws"]:
-        raise SystemExit(f"hutch: {s.name} is open in login mode, close that window first")
-    if not st:
-        st = _launch(s, headless=True)
-    live = LiveServer(args.host, args.port)
-    live.add(s.name, s.cdp_endpoint)
-    await live.start()
-    url = live.url(s.name)
-    print(f"{s.name}: {url}", flush=True)
-    if not args.no_open:
-        browser.open_url(url)
-    try:
-        while s.endpoint or browser.status(s.profile_dir):
-            await asyncio.sleep(2)
-        print(f"{s.name}: stopped")
-    finally:
-        await live.stop()
-
-
 async def cmd_gc(_pool, args):
     from . import gc
     from .artifacts import _DEFAULT_ARTIFACTS_DIR
@@ -665,67 +573,6 @@ async def cmd_gc(_pool, args):
 async def cmd_doctor(_pool, args):
     from . import doctor
     sys.exit(doctor.run(_base_dir(args)))
-
-
-async def cmd_leakcheck(pool, args):
-    from . import leak
-    wanted = args.driver or [d for d in driver.CHROME_DRIVERS if driver.available(d)]
-    failed = False
-    for name in wanted:
-        s = await pool.create(f"leakcheck-{name}", headless=True, driver=name)
-        try:
-            await s.goto("about:blank")
-            got = await leak.check(s)
-        finally:
-            await pool.destroy(s.name)
-        failed = failed or got["leaks"]
-        print(f"{name:<11} {'LEAKS Runtime.enable' if got['leaks'] else 'clean':<22} "
-              f"stack={got['stack']} name={got['name']}")
-    if failed and args.strict:
-        sys.exit(1)
-
-
-async def cmd_presets(_pool, _args):
-    fmt = "{:<25} {:<12} {:<15} {}"
-    print(fmt.format("NAME", "VIEWPORT", "PLATFORM", "LOCALE"))
-    print("-" * 60)
-    for p in list_presets():
-        print(fmt.format(p["name"], p["viewport"], p["platform"], p["locale"]))
-
-
-async def cmd_registry(_pool, args):
-    reg = Registry()
-    try:
-        if args.registry_sub == "import":
-            print(json.dumps(reg.import_profiles()))
-        elif args.registry_sub == "advance":
-            moved = reg.advance_all(program_id=args.program)
-            if not moved:
-                print("(no profiles moved)")
-            for m in moved:
-                print(f"{m['profile_name']}: {m['from']} -> {m['to']}")
-        elif args.registry_sub == "show":
-            row = reg.get(args.profile)
-            if not row:
-                print(f"hutch: no registry row for '{args.profile}'", file=sys.stderr)
-                sys.exit(1)
-            row["warmth"] = warm.warmth_score(row, int(time.time()))
-            print(json.dumps(row, indent=2))
-        else:
-            rows = reg.ls(program_id=args.program, state=args.state)
-            if not rows:
-                print("(no profiles registered — run 'hutch registry import')")
-                return
-            now = int(time.time())
-            fmt = "{:<16} {:<4} {:<9} {:<24} {:>4} {:>4} {:>5} {:>5} {}"
-            print(fmt.format("PROGRAM", "ROLE", "STATE", "PROFILE", "USE", "CHAL", "RATE", "WARM", "PROXY"))
-            for r in rows:
-                rate = f"{r['challenge_count'] / r['sessions_count']:.0%}" if r["sessions_count"] else "-"
-                print(fmt.format(r["program_id"] or "-", r["role"] or "-", r["state"],
-                                 r["profile_name"][:24], r["sessions_count"], r["challenge_count"],
-                                 rate, f"{warm.warmth_score(r, now):.2f}", r["proxy_id"] or "-"))
-    finally:
-        reg.close()
 
 
 async def cmd_caido(_pool, args):
@@ -828,24 +675,8 @@ async def cmd_mcp(_pool, _args):
     mcp_main()
 
 
-async def cmd_serve(_pool, args):
-    from .server import HutchDaemon
-    daemon = HutchDaemon(
-        base_dir=args.base_dir,
-        max_sessions=args.max_sessions,
-        idle_timeout=args.idle_timeout,
-        exit_when_idle=args.exit_when_idle,
-    )
-    print(f"hutch daemon starting")
-    print(f"  socket: {daemon.sock_path}")
-    print(f"  max sessions: {args.max_sessions}")
-    print(f"  idle timeout: {args.idle_timeout}s")
-    print(f"  profiles: {daemon.pool.base_dir}")
-    await daemon.serve_forever()
-
-
 async def _run(args):
-    if args.command in ("serve", "mcp", "caido", "presets") or args.command not in _POOL_COMMANDS:
+    if args.command in ("mcp", "caido") or args.command not in _POOL_COMMANDS:
         await args.func(None, args)
         return
     try:
@@ -857,7 +688,7 @@ async def _run(args):
         sys.exit(1)
 
 
-_POOL_COMMANDS = {"screenshot", "call", "record", "replay", "authz", "auth", "leakcheck"}
+_POOL_COMMANDS = {"screenshot", "call", "authz", "auth"}
 
 
 def main():
@@ -872,7 +703,7 @@ def main():
     p = _Parser(
         prog="hutch",
         usage="hutch [options] <command> [<args>]",
-        description="stealth browser orchestrator on real Chrome",
+        description="real Chrome, driven: persistent profiles, MCP, CLI and Python API",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "browser:\n"
@@ -880,13 +711,9 @@ def main():
             "  login <name> [url]    sign in to Google or SSO\n"
             "  headed <name>         show a headless browser\n"
             "  headless <name>       hide a browser\n"
-            "  view <name>           watch and drive a browser from a web page\n"
             "  call <name> <cmd> ... run any session command: hutch call help\n"
-            "  record <name>         record what happens in the browser until Ctrl+C\n"
-            "  replay <name> <file>  run a recording again\n"
-            "  export <file>         recording as a standalone playwright script\n"
             "  authz <owner> <as...> replay a request as other accounts and logged out\n"
-            "  auth [name]           is each identity still logged in; --keep logs back in\n"
+            "  auth [name]           is each identity still logged in\n"
             "  secret set|list|rm|code  values agents type as {{name}} but never see, totp codes\n"
             "  tabs <name|target>    list open tabs\n"
             "  ps                    running browsers and memory\n"
@@ -906,11 +733,9 @@ def main():
             "  close           same as stop\n"
             "  destroy         stop and delete a profile\n"
             "  doctor          check browsers, libraries, display and networking\n"
-            "  leakcheck       does a driver turn on Runtime.enable where a page can see it\n"
             "  gc              free disk: old artifacts, downloads, stale state, --caches\n"
             "\n"
-            "daemon:\n"
-            "  serve           start persistent daemon\n"
+            "mcp:\n"
             "  mcp             start MCP server over stdio\n"
             "\n"
             "caido:\n"
@@ -919,11 +744,7 @@ def main():
             "  caido scopes    list scope definitions\n"
             "  caido history   query captured requests\n"
             "  caido findings  list findings\n"
-            "  caido scope-check <url>  check if URL is in scope\n"
-            "\n"
-            "other:\n"
-            "  presets          list fingerprint presets\n"
-            "  registry         warm-profile registry: ls, show, import"
+            "  caido scope-check <url>  check if URL is in scope"
         ),
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -941,7 +762,7 @@ def main():
     def _sub(name, **kw):
         return sub.add_parser(name, prog=f"hutch {name}", **kw)
 
-    def _common(c, *, persona=False):
+    def _common(c, *, tags=False):
         c.add_argument("--browser", metavar="NAME",
                        help="chrome (default), chromium, brave, edge or a binary path")
         c.add_argument("--force", action="store_true", help="allow changing a profile's browser")
@@ -953,22 +774,14 @@ def main():
         c.add_argument("--block-private", action="store_true",
                        help="refuse requests to loopback, private and other internal addresses (sticks to the profile)")
         c.add_argument("--driver", choices=DRIVERS,
-                       help="automation driver; patchright leaves no CDP traces for bot detectors, cdp is "
-                            "Hutch's own DevTools client with no automation library, camoufox is an "
-                            "experimental Firefox (sticks to the profile)")
+                       help="automation driver; patchright (default) leaves no CDP traces for bot "
+                            "detectors (sticks to the profile)")
         c.add_argument("--nav-timeout", type=int, metavar="MS",
                        help="how long a navigation waits for the page to load, default 60000 "
                             "(sticks to the profile)")
-        c.add_argument("--display", choices=("auto", "real", "virtual"),
-                       help="headed browsers: real = on your desktop, virtual = a private 1920x1080 "
-                            "Xvfb screen that no window manager can resize (sticks to the profile)")
         c.add_argument("--humanize", action="store_true",
                        help="move, click, type and scroll with a person's timing (sticks to the profile)")
-        if persona:
-            c.add_argument("--preset", metavar="NAME", help="fingerprint preset")
-            c.add_argument("--program", metavar="NAME", help="deterministic persona seeded from a name")
-            c.add_argument("--locale", metavar="CODE", help="persona locale, e.g. ja-JP")
-            c.add_argument("--timezone", metavar="TZ", help="persona timezone, e.g. Asia/Tokyo")
+        if tags:
             c.add_argument("--tag", action="append", metavar="K=V", help="attach metadata tag")
 
     c = _sub("browse")
@@ -976,7 +789,7 @@ def main():
     c.add_argument("url", nargs="?", help="URL to open")
     c.add_argument("--headless", action="store_true", help="run without a window")
     c.add_argument("--wait", action="store_true", help="block until the browser exits")
-    _common(c, persona=True)
+    _common(c, tags=True)
     c.set_defaults(func=cmd_browse)
 
     c = _sub("login")
@@ -1015,23 +828,10 @@ def main():
     c.add_argument("--map", action="append", metavar="FIELD=NAME[:totp]", help="import: field to secret, repeatable")
     c.set_defaults(func=cmd_secret)
 
-    c = _sub("record")
-    c.add_argument("name", help="session name")
-    c.add_argument("-o", "--output", metavar="FILE", help="default ~/.hutch/recordings/<name>-<time>.json")
-    c.set_defaults(func=cmd_record)
-
-    c = _sub("replay")
-    c.add_argument("name", help="session name")
-    c.add_argument("file", help="recording file")
-    c.add_argument("--headed", action="store_true", help="start the browser with a window")
-    c.set_defaults(func=cmd_replay)
-
     c = _sub("auth")
     c.add_argument("name", nargs="?", help="session; omit to check every running one with a probe")
     c.add_argument("--probe", metavar="URL", help="a url only a logged-in user gets, e.g. /api/me")
     c.add_argument("--expect", metavar="TEXT", help="text the probe answer must contain")
-    c.add_argument("--login", metavar="FILE", help="recording that logs in (hutch record)")
-    c.add_argument("--keep", action="store_true", help="log in again with the recording if logged out")
     c.add_argument("--find", action="store_true", help="pick a probe from this session's captured traffic")
     c.set_defaults(func=cmd_auth)
 
@@ -1048,22 +848,11 @@ def main():
     c.add_argument("--json", action="store_true")
     c.set_defaults(func=cmd_authz)
 
-    c = _sub("export")
-    c.add_argument("file", help="recording file")
-    c.set_defaults(func=cmd_export)
-
     c = _sub("call")
     c.add_argument("name", help="session name, or help")
     c.add_argument("cmd", nargs="?", help="command, or help")
     c.add_argument("args", nargs=argparse.REMAINDER, help="values, key=value strings, key:=json")
     c.set_defaults(func=cmd_call)
-
-    c = _sub("view")
-    c.add_argument("name", help="session name")
-    c.add_argument("--host", default="127.0.0.1", help="listen address, default 127.0.0.1")
-    c.add_argument("--port", type=int, default=0, help="listen port, default random")
-    c.add_argument("--no-open", action="store_true", help="print the URL without opening it")
-    c.set_defaults(func=cmd_view)
 
     c = _sub("clone")
     c.add_argument("src", help="existing session")
@@ -1095,7 +884,7 @@ def main():
     c.add_argument("name", help="session name")
     c.add_argument("--headed", action="store_true", help="launch with a window now")
     c.add_argument("--url", metavar="URL", help="launch and navigate")
-    _common(c, persona=True)
+    _common(c, tags=True)
     c.set_defaults(func=cmd_create)
 
     c = _sub("list")
@@ -1115,7 +904,7 @@ def main():
     c = _sub("drive")
     c.add_argument("name", help="session name")
     c.add_argument("--url", metavar="URL", help="navigate to URL")
-    _common(c, persona=True)
+    _common(c, tags=True)
     c.set_defaults(func=cmd_browse, headless=False, wait=True)
 
     c = _sub("screenshot")
@@ -1143,24 +932,8 @@ def main():
     c = _sub("doctor")
     c.set_defaults(func=cmd_doctor)
 
-    c = _sub("leakcheck", help="show whether each driver switches on Runtime.enable where a page can see it")
-    c.add_argument("--driver", action="append", choices=driver.CHROME_DRIVERS,
-                   help="check this driver only; repeatable, default every installed one")
-    c.add_argument("--strict", action="store_true", help="exit 1 when a driver leaks")
-    c.set_defaults(func=cmd_leakcheck)
-
-    c = _sub("serve")
-    c.add_argument("--idle-timeout", type=int, default=900, metavar="SEC",
-                   help="hibernate idle headless sessions after N seconds, default 900, 0 disables")
-    c.add_argument("--exit-when-idle", action="store_true",
-                   help="shut the daemon down once nothing has run for --idle-timeout")
-    c.set_defaults(func=cmd_serve)
-
     c = _sub("mcp", help="start MCP server over stdio")
     c.set_defaults(func=cmd_mcp)
-
-    c = _sub("presets")
-    c.set_defaults(func=cmd_presets)
 
     c = _sub("caido", help="manage caido proxy integration")
     c.add_argument("--port", type=int, default=_CAIDO_DEFAULT_PORT,
@@ -1176,18 +949,6 @@ def main():
     cs = caido_sub.add_parser("scope-check", help="check if URL is in scope")
     cs.add_argument("url", help="URL to check")
     c.set_defaults(func=cmd_caido)
-
-    c = _sub("registry", help="per-program warm-profile registry")
-    rsub = c.add_subparsers(dest="registry_sub", required=True)
-    rl = rsub.add_parser("ls", help="list profile assignments (which identity serves which program)")
-    rl.add_argument("program", nargs="?", help="filter by program id")
-    rl.add_argument("--state", choices=STATES, help="filter by state")
-    rsh = rsub.add_parser("show", help="show one profile's registry row")
-    rsh.add_argument("profile", help="profile name")
-    rsub.add_parser("import", help="seed the registry from existing profiles; quarantine proxy-null ones")
-    ra = rsub.add_parser("advance", help="sweep profiles through the warm lifecycle policy")
-    ra.add_argument("program", nargs="?", help="limit the sweep to one program id")
-    c.set_defaults(func=cmd_registry)
 
     args = p.parse_args()
     if not args.command:

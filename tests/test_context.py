@@ -145,7 +145,7 @@ class TestContextIntegration:
 
     async def test_console_capture(self, pool):
         name = _name()
-        s = await pool.create(name, headless=True)
+        s = await pool.create(name, headless=True, driver="playwright")
         page = await s.new_page()
         await page.goto("data:text/html,<h1>test</h1>")
         await page.evaluate("console.log('hutch-marker')")
@@ -200,7 +200,7 @@ class TestContextIntegration:
 
     async def test_diff(self, pool):
         name = _name()
-        s = await pool.create(name, headless=True)
+        s = await pool.create(name, headless=True, driver="playwright")
         page = await s.new_page()
         await page.goto("https://example.com")
         await asyncio.sleep(0.5)
@@ -241,7 +241,7 @@ class TestContextIntegration:
 
     async def test_error_capture(self, pool):
         name = _name()
-        s = await pool.create(name, headless=True)
+        s = await pool.create(name, headless=True, driver="playwright")
         page = await s.new_page()
         await page.goto("data:text/html,<h1>test</h1>")
         await page.evaluate("setTimeout(() => { throw new Error('hutch-uncaught') }, 0)")

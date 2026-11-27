@@ -7,9 +7,8 @@ import pytest
 import pytest_asyncio
 
 from hutch import browser
-from hutch.fingerprint import generate
 from hutch.pool import Pool
-from hutch.session import ProxyConfig, Session, _match_engine, _ref
+from hutch.session import Session, _ref
 
 
 def test_ref_resolution():
@@ -19,48 +18,13 @@ def test_ref_resolution():
     assert _ref("button") == "button"
 
 
-def test_match_engine_pins_persona_version():
-    fp = generate(preset="win-desktop-1080p")
-    _match_engine(fp, "156.0.8078.4")
-    assert "Chrome/156.0.0.0" in fp.user_agent
-    assert '"Google Chrome";v="156"' in fp.sec_ch_ua
-
-
-def test_launcher_selection(tmp_path):
-    assert Session("a", str(tmp_path / "a")).launcher == "native"
-    assert Session("b", str(tmp_path / "b"), record_video=str(tmp_path)).launcher == "playwright"
-    authed = ProxyConfig(server="http://p:1", username="u", password="p")
-    assert Session("c", str(tmp_path / "c"), proxy=authed).launcher == "playwright"
-    assert Session("d", str(tmp_path / "d"), endpoint="9222").launcher == "external"
-
-
-def test_meta_round_trip(tmp_path):
-    fp = generate(preset="mac-desktop-retina")
-    Session("p", str(tmp_path / "p"), fingerprint=fp, browser="chrome", headless=False)
-    s = Session.from_profile_dir(str(tmp_path / "p"))
-    assert s.persona and s.fingerprint.sec_ch_ua == fp.sec_ch_ua
-    assert (s.browser, s.launcher, s.headless) == ("chrome", "native", False)
-
-    Session("r", str(tmp_path / "r"))
-    assert not Session.from_profile_dir(str(tmp_path / "r")).persona
-
-
-def test_legacy_meta_stays_on_playwright(tmp_path):
-    d = tmp_path / "old"
-    d.mkdir()
-    (d / "hutch_meta.json").write_text('{"name": "old", "fingerprint": {"viewport": "1366x768"}}')
-    s = Session.from_profile_dir(str(d))
-    assert s.launcher == "playwright" and s.persona
-
-
 def test_build_args():
-    args = browser.build_args("/p", headless=True, proxy="http://127.0.0.1:8080",
-                              ignore_https_errors=True)
+    args = browser.build_args("/p", headless=True, proxy="http://127.0.0.1:8080")
     port = [a for a in args if a.startswith("--remote-debugging-port=")]
     assert len(port) == 1 and port[0] != "--remote-debugging-port=0"
     assert browser.build_args("/p", port=4567).count("--remote-debugging-port=4567") == 1
     assert not any("AutomationControlled" in a or a in ("--test-type", "--enable-automation") for a in args)
-    assert "--headless=new" in args and "--ignore-certificate-errors" in args
+    assert "--headless=new" in args and "--ignore-certificate-errors" not in args
     assert not any("site-per-process" in a for a in args)
     plain = browser.build_args("/p", debug=False)
     assert not any(a.startswith("--remote-debugging") for a in plain)
@@ -156,7 +120,7 @@ async def test_browser_exit_hibernates_session(base, site):
 @pytest.mark.asyncio
 async def test_joining_client_acts_on_the_tab_in_front(base, site):
     async with Pool(base_dir=base) as owner:
-        s = await owner.create("front", headless=True)
+        s = await owner.create("front", headless=True, driver="playwright")
         await s.goto(site + "/?a")
         st = browser.status(s.profile_dir)
         for q in ("b", "c"):

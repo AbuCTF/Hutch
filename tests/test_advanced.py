@@ -1,10 +1,10 @@
 import asyncio
 import os
-import shutil
-import tempfile
+
 import pytest
 import pytest_asyncio
-from hutch import Pool, generate
+
+from hutch import Pool
 
 _FORM_PAGE = """data:text/html,<html><body>
 <input id="i1" type="text" value="hello">
@@ -303,14 +303,6 @@ class TestPageManipulation:
         assert text == "injected"
 
     @pytest.mark.asyncio
-    async def test_emulate_media(self, session):
-        await session.goto("data:text/html,<html><body>test</body></html>")
-        await session.emulate_media(color_scheme="dark")
-        scheme = await session.evaluate(
-            "window.matchMedia('(prefers-color-scheme: dark)').matches")
-        assert scheme is True
-
-    @pytest.mark.asyncio
     async def test_add_script(self, session):
         await session.goto("data:text/html,<html><body></body></html>")
         await session.add_script(content="window.__test = 42")
@@ -324,27 +316,6 @@ class TestPageManipulation:
         color = await session.evaluate(
             "getComputedStyle(document.getElementById('sp')).color")
         assert "255" in color
-
-
-class TestContextLevel:
-
-    @pytest.mark.asyncio
-    async def test_set_offline(self, session):
-        await session.goto("data:text/html,<html><body>online</body></html>")
-        await session.set_offline(True)
-        online = await session.evaluate("navigator.onLine")
-        assert online is False
-        await session.set_offline(False)
-
-    @pytest.mark.asyncio
-    async def test_set_geolocation(self, session):
-        await session.grant_permissions(["geolocation"])
-        await session.set_geolocation(40.7128, -74.0060)
-
-    @pytest.mark.asyncio
-    async def test_permissions(self, session):
-        await session.grant_permissions(["geolocation"])
-        await session.clear_permissions()
 
 
 class TestMocking:

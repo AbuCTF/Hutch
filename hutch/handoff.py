@@ -1,7 +1,7 @@
 """Handing a browser to a person and noticing when they are done.
 
 ``Session.await_human`` uses this. Nothing here solves or skips a check: a person does it in the
-window (or ``hutch view NAME``), and Hutch only waits, looking for one of three signals:
+window (or ``hutch headed NAME``), and Hutch only waits, looking for one of three signals:
 
 - someone calls ``session.resume()``, or runs ``hutch resume NAME`` from any shell, which drops a
   file in the profile so the waiter can see it even from another process;

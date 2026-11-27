@@ -5,11 +5,8 @@ import subprocess
 import sys
 
 import pytest
-import pytest_asyncio
 
 from hutch import browser, commands
-from hutch.client import HutchClient
-from hutch.server import HutchDaemon
 from hutch.session import SessionState
 
 
@@ -48,37 +45,6 @@ async def test_call_checks_arguments_against_the_signature():
         await commands.call(Fake(), "click", {"bogus": 1})
     with pytest.raises(KeyError):
         await commands.call(Fake(), "launch", {})
-
-
-@pytest_asyncio.fixture
-async def daemon(tmp_path):
-    sock = str(tmp_path / "d.sock")
-    d = HutchDaemon(base_dir=str(tmp_path / "profiles"), idle_timeout=0, sock_path=sock)
-    await d.start()
-    c = HutchClient(sock_path=sock)
-    await c.connect()
-    yield c
-    await c.close()
-    await d.stop()
-
-
-@pytest.mark.asyncio
-async def test_daemon_routes_through_the_registry(daemon):
-    s = await daemon.create("reg", headless=True)
-    await s.set_content("<input id=q><button onclick=\"document.title='hit'\">b</button>")
-    state = await s.fill("#q", "abc")
-    assert "abc" in state["changes"]
-    await s.type("#q", "d", delay=0)
-    assert await s.input_value("#q") == "abcd"
-    await s.keyboard_insert_text(text="!")
-    assert (await s.evaluate("q.value")) == "abcd!"
-    await s.mouse_move(x=5, y=5)
-    await s.click("button")
-    assert await s.evaluate("document.title") == "hit"
-    rows = await daemon.commands()
-    assert any(r["name"] == "mouse_down" for r in rows)
-    with pytest.raises(Exception, match="unknown"):
-        await s.frobnicate()
 
 
 def test_cli_call(tmp_path):

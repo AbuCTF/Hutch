@@ -181,36 +181,22 @@ async def test_mcp_authz_tool(base, site):
             await client.call_tool("hutch_sessions", {"action": "close", "name": name})
 
 
+
+
 @pytest.mark.asyncio
-async def test_login_health_and_keep_alive(base, site, tmp_path):
-    login = tmp_path / "login.json"
-    login.write_text(json.dumps({"version": 1, "start": None, "steps": [
-        {"action": "goto", "url": f"{site}/login?user=alice"},
-        {"action": "wait_url", "url": f"{site}/app"}]}))
+async def test_login_health(base, site):
     async with Pool(base_dir=base) as pool:
         s = await _login(pool, "alice", site)
         with pytest.raises(RuntimeError, match="no login probe"):
             await s.auth_check()
-        s.set_auth(f"{site}/home", expect="Welcome", login=str(login))
+        s.set_auth(f"{site}/home", expect="Welcome")
         assert (await s.auth_check())["state"] == "in"
-        tabs = len(s._pages)
 
         await s._context.clear_cookies()
         out = await s.auth_check()
         assert out["state"] == "out" and "/login" in out["reason"]
         assert s.events.since(0, {"auth"})[-1]["state"] == "out"
 
-        back = await s.keep_alive()
-        assert back["state"] == "in" and back["relogin"]["ok"]
-        assert len([p for p in s._pages if not p.is_closed()]) == tabs
-
-        s.set_auth(f"{site}/api/me")
-        assert (await s.auth_check())["state"] == "in", "learned bearer token not sent"
-        s.set_auth(f"{site}/api/me", expect="bob@corp.test")
-        assert (await s.auth_check())["reason"] == "'bob@corp.test' missing from the probe"
-        found = await s.find_probe()
-        assert found["probe"] == f"{site}/api/me" and found["why"] == "200 with this session, 401 without"
-        assert s.auth["probe"] == f"{site}/api/me" and s.auth["login"] == str(login)
         s.set_auth(f"{site}/api/me", expect="bob@corp.test")
         await s.auth_check()
     reloaded = Session.from_profile_dir(os.path.join(base, "alice"))

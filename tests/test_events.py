@@ -176,31 +176,6 @@ async def test_dialogs_on_human_tabs_are_left_open(base, site):
 
 
 @pytest.mark.asyncio
-async def test_live_view_shows_dialogs(base, site):
-    async with Pool(base_dir=base) as pool:
-        s = await pool.create("lv", headless=True)
-        await s.goto(site)
-        url = await pool.view("lv")
-        async with aiohttp.ClientSession() as http:
-            async with http.ws_connect(url.replace("/v/", "/ws/")) as ws:
-                kinds = []
-
-                async def read():
-                    while True:
-                        m = await ws.receive()
-                        if m.type == aiohttp.WSMsgType.TEXT:
-                            d = json.loads(m.data)
-                            kinds.append(d["t"])
-                            if d["t"] == "dialog_closed":
-                                return
-                reader = asyncio.ensure_future(read())
-                await asyncio.sleep(0.5)
-                await s._active_page().click("#alert")
-                await asyncio.wait_for(reader, 5)
-                assert "dialog" in kinds
-
-
-@pytest.mark.asyncio
 async def test_mcp_appends_events_to_tool_results(base, site):
     mcp = pytest.importorskip("mcp")
     from mcp.client.session import ClientSession

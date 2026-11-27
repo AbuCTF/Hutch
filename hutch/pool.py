@@ -2,17 +2,13 @@ import asyncio
 import logging
 import os
 import shutil
-from dataclasses import asdict
-from typing import Optional
 from urllib.parse import urlparse
 
 from . import browser as _browser
 from . import driver as _driver
 from .caido import CaidoClient, CaidoConfig
 from .differ import diff_responses
-from .live import LiveServer
-from .session import Fingerprint, ProxyConfig, Session, session_class
-
+from .session import ProxyConfig, Session
 
 _DEFAULT_BASE_DIR = os.environ.get("HUTCH_BASE_DIR") or os.path.expanduser("~/.hutch/profiles")
 _log = logging.getLogger(__name__)
@@ -29,7 +25,6 @@ class Pool:
         self._pw_context = None
         self._drivers = {}  # other drivers (patchright), started when a session first needs one
         self.caido = None
-        self._live = None
 
         os.makedirs(self.base_dir, exist_ok=True)
 
@@ -41,30 +36,25 @@ class Pool:
         self._discover_existing()
 
     async def _driver_for(self, session):
-        """The started driver this session runs on; the cdp driver needs none."""
+        """The started driver this session attaches with."""
         if not self._playwright:
             raise RuntimeError("pool not started")
-        if session.driver in _driver.OWN_DRIVERS:
-            return None
         if session.driver == "playwright":
             return self._playwright
         if session.driver not in self._drivers:
             self._drivers[session.driver] = await _driver.async_playwright(session.driver)().start()
         return self._drivers[session.driver]
 
-    async def stop(self):
+    async def stop(self, *, keep_windows=False):
+        """Close every browser this pool started. keep_windows leaves headed ones open for a human."""
         for s in list(self._sessions.values()):
-            # a visible window belongs to the human; leave it open when the agent side exits
-            if s.is_alive and not s.headless and s.launcher == "native":
+            if keep_windows and s.is_alive and not s.headless and s.launcher == "native" and s._owned:
                 await s.detach()
             else:
                 await s.close()
         if self.caido:
             await self.caido.close()
             self.caido = None
-        if self._live:
-            await self._live.stop()
-            self._live = None
         for other in self._drivers.values():
             await other.stop()
         self._drivers = {}
@@ -97,12 +87,10 @@ class Pool:
             if session:
                 self._sessions[session.name] = session
 
-    async def create(self, name, *, proxy=None, fingerprint=None,
-                     headless=True, ignore_https_errors=False,
-                     launch=True, tags=None, caido=False, launcher=None,
-                     browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
-                     block_private=False, driver="playwright", humanize=False, display="auto",
-                     nav_timeout=None):
+    async def create(self, name, *, proxy=None, headless=False, ignore_https_errors=False,
+                     launch=True, tags=None, caido=False, browser=None, endpoint=None,
+                     strict_proxy=True, require_proxy=False, block_private=False, driver="patchright",
+                     humanize=False, nav_timeout=None):
         if name in self._sessions:
             raise ValueError(f"session '{name}' already exists")
 
@@ -113,16 +101,13 @@ class Pool:
         elif isinstance(proxy, str):
             proxy = ProxyConfig(server=proxy)
 
-        profile_dir = os.path.join(self.base_dir, name)
-        session = session_class(driver)(
+        session = Session(
             name=name,
-            profile_dir=profile_dir,
+            profile_dir=os.path.join(self.base_dir, name),
             proxy=proxy,
-            fingerprint=fingerprint,
             headless=headless,
             ignore_https_errors=ignore_https_errors,
             tags=tags,
-            launcher=launcher,
             browser=browser,
             endpoint=endpoint,
             strict_proxy=strict_proxy,
@@ -130,7 +115,6 @@ class Pool:
             block_private=block_private,
             driver=driver,
             humanize=humanize,
-            display=display,
             nav_timeout=nav_timeout,
         )
 
@@ -150,13 +134,14 @@ class Pool:
         return session
 
     async def get(self, name, *, launch=False, headless=None):
-        """Agents start a stopped profile headless unless asked; a running browser keeps its mode."""
+        """A stopped profile starts in the mode asked for, else the one it was saved with; a running
+        browser keeps its mode."""
         session = self._sessions.get(name)
         if not session:
             raise KeyError(f"no session named '{name}'")
         if launch and not session.is_alive:
-            if session.launcher == "native" and not _browser.status(session.profile_dir):
-                session.headless = True if headless is None else headless
+            if headless is not None and session.launcher == "native" and not _browser.status(session.profile_dir):
+                session.headless = headless
             self._launching += 1
             try:
                 alive_count = sum(1 for s in self._sessions.values() if s.is_alive)
@@ -178,20 +163,6 @@ class Pool:
                 raise ValueError(f"session '{name}' already exists")
             return await self.get(name, launch=True)
         return await self.create(name, endpoint=str(target))
-
-    async def view(self, name, *, host="127.0.0.1", port=0):
-        """Live view URL for a session, opened on the tab the agent is driving."""
-        session = await self.get(name, launch=True)
-        if not self._live:
-            self._live = LiveServer(host, port)
-            await self._live.start()
-        self._live.add(name, session.cdp_endpoint)
-        return self._live.url(name, await session.target_id())
-
-    async def set_headless(self, name, headless):
-        session = await self.get(name)
-        await session.set_headless(headless, await self._driver_for(session))
-        return session
 
     def clone(self, src, dst):
         source = self._sessions.get(src)
@@ -315,14 +286,11 @@ class Pool:
             result["scope"] = s
         return result
 
-    async def caido_create_session(self, name, *, fingerprint=None,
-                                    headless=True, tags=None, **kw):
+    async def caido_create_session(self, name, *, headless=False, tags=None, **kw):
         if not self.caido:
             raise RuntimeError("call setup_caido() first")
         port = urlparse(self.caido.config.url).port or 8080
-        return await self.create(
-            name, caido=port, fingerprint=fingerprint,
-            headless=headless, tags=tags, **kw)
+        return await self.create(name, caido=port, headless=headless, tags=tags, **kw)
 
     def __contains__(self, name):
         return name in self._sessions

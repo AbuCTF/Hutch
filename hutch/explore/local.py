@@ -1,0 +1,382 @@
+"""The Explorer's adapter for a plain local Chrome page, the kind Hutch's local Session drives.
+
+Observation reads the accessibility tree and DOM over a page CDP session, never page script. Clicks and
+typing are native input events. A context route holds every write: reads continue at once, any other method
+waits until the Explorer resolves it, and anything but ALLOW aborts it inside the browser. Requests to an
+origin outside `allowed_origins` are aborted and recorded, a stand-in for the scope proxy in front of Chrome.
+Raw URLs and input values stay inside the adapter and the resolver.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import re
+import urllib.parse
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from html.parser import HTMLParser
+
+from hutch import driver as _driver
+from hutch.explore.core import state_key
+from hutch.explore.types import (
+    ActionOutcome,
+    Checkpoint,
+    Click,
+    Disposition,
+    Element,
+    ElementRef,
+    ExplorerAction,
+    Fill,
+    HeldRequest,
+    InputHandle,
+    InputResolver,
+    ObservedRequest,
+    RequestClass,
+    RequestId,
+    RequestOutcome,
+    Role,
+    StateKey,
+    SurfaceSnapshot,
+)
+
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+NUMBER = re.compile(r"\d+")
+MAX_CHECKPOINTS = 512
+MAX_ELEMENTS = 400
+MAX_VISIBLE_TEXT_BYTES = 64_000
+_INTERACTIVE_ROLES = frozenset({
+    "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio",
+    "switch", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "option",
+    "spinbutton", "slider", "listbox",
+})
+_CONSTRAINT_ATTRIBUTES = ("maxlength", "minlength", "pattern", "min", "max", "step")
+_ID_SEGMENT = re.compile(
+    r"^(\d+|[0-9a-f]{12,}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|[A-Za-z0-9_.~-]{24,})$", re.I)
+
+
+class AdapterError(RuntimeError):
+    pass
+
+
+def _origin(url: str) -> str:
+    parsed = urllib.parse.urlsplit(str(url))
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise AdapterError("URL must be absolute HTTP(S)")
+    if parsed.username or parsed.password:
+        raise AdapterError("URL userinfo is forbidden")
+    host = parsed.hostname.encode("idna").decode("ascii").lower()
+    default = 80 if parsed.scheme == "http" else 443
+    port = parsed.port or default
+    return f"{parsed.scheme}://{host}" + ("" if port == default else f":{port}")
+
+
+def _path_template(url: str) -> str:
+    """Path with id-like segments as {id} and the query reduced to its sorted parameter names."""
+    parsed = urllib.parse.urlsplit(str(url))
+    segments = ["{id}" if _ID_SEGMENT.match(part) else part for part in (parsed.path or "/").split("/")]
+    names = sorted({name for name, _ in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)})
+    return "/".join(segments) + ("?" + "&".join(names) if names else "")
+
+
+class _VisibleTextParser(HTMLParser):
+    """Bounded page text from serialized HTML, without running script in the page."""
+
+    _SKIP = {"script", "style", "template", "noscript"}
+    _BREAK = {"br", "p", "div", "li", "tr", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag, _attrs):
+        tag = tag.lower()
+        if tag in self._SKIP:
+            self._skip_depth += 1
+        elif not self._skip_depth and tag in self._BREAK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in self._SKIP and self._skip_depth:
+            self._skip_depth -= 1
+        elif not self._skip_depth and tag in self._BREAK:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._skip_depth:
+            self.parts.append(data)
+
+    def rendered(self) -> tuple[str, bool]:
+        text = "\n".join(line for line in (" ".join(raw.split()) for raw in "".join(self.parts).splitlines()) if line)
+        encoded = text.encode()
+        if len(encoded) <= MAX_VISIBLE_TEXT_BYTES:
+            return text, False
+        return encoded[:MAX_VISIBLE_TEXT_BYTES].decode("utf-8", "ignore"), True
+
+
+FAILURES = (*_driver.ERRORS, *_driver.TIMEOUTS, AdapterError, KeyError)
+
+
+def name_template(name: str) -> str:
+    return NUMBER.sub("{n}", " ".join(name.split()))[:120]
+
+
+def _digest(url: str) -> str:
+    return hashlib.sha256((urllib.parse.urlsplit(url).path or "/").encode()).hexdigest()
+
+
+def _body_keys(request) -> tuple[str, ...]:
+    raw = request.post_data or ""
+    kind = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if kind == "application/json":
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return ()
+        return tuple(sorted(data)) if isinstance(data, dict) else ()
+    if kind == "application/x-www-form-urlencoded":
+        return tuple(sorted({k for k, _ in urllib.parse.parse_qsl(raw, keep_blank_values=True)}))
+    return ()
+
+
+@dataclass
+class _Held:
+    request: object
+    decided: asyncio.Future
+
+
+class LocalAdapter:
+    def __init__(self, page, role: Role, resolver: InputResolver, *,
+                 allowed_origins: Iterable[str] | Callable[[str], bool] | None = None,
+                 canaries: Mapping[InputHandle, str] | None = None, settle_ms: int = 800,
+                 hold_wait_ms: int = 1500, hold_seconds: float = 120) -> None:
+        self.page, self.role, self.resolver = page, role, resolver
+        if allowed_origins is None or callable(allowed_origins):
+            self._allows = allowed_origins
+        else:
+            origins = frozenset(allowed_origins)
+            self._allows = origins.__contains__
+        self.canaries = canaries if canaries is not None else {}
+        self.settle_ms, self.hold_wait_ms, self.hold_seconds = settle_ms, hold_wait_ms, hold_seconds
+        self.blocked: list[dict] = []
+        self.resolved: list[tuple[RequestId, Disposition, RequestClass]] = []
+        self._held: dict[RequestId, _Held] = {}
+        self._log: list[ObservedRequest] = []
+        self._seen = 0
+        self._next = 1
+        self._checkpoints: dict[str, str] = {}
+        self._return: str | None = None
+        self._cdp = self._cdp_for = None
+
+    async def start(self) -> None:
+        await self.page.context.route("**/*", self._route)
+
+    async def stop(self) -> None:
+        await self.page.context.unroute("**/*", self._route)
+        for held in self._held.values():
+            if not held.decided.done():
+                held.decided.set_result(Disposition.DENY)
+
+    async def _route(self, route, request) -> None:
+        url = request.url
+        try:
+            origin = _origin(url)
+        except AdapterError:
+            await route.continue_()
+            return
+        method = request.method.upper()
+        if self._allows is not None and not self._allows(origin):
+            self.blocked.append({"method": method, "origin": origin, "path_template": _path_template(url)})
+            await route.abort("blockedbyclient")
+            return
+        rid = RequestId(f"local:{self._next}")
+        self._next += 1
+        observed = ObservedRequest(id=rid, method=method, origin=origin, url_template=_path_template(url),
+                                   url_digest=_digest(url), status=None, body_keys=_body_keys(request))
+        if method in SAFE_METHODS:
+            self._log.append(observed)
+            await route.continue_()
+            return
+        held = self._held[rid] = _Held(request, asyncio.get_running_loop().create_future())
+        try:
+            disposition = await asyncio.wait_for(asyncio.shield(held.decided), self.hold_seconds)
+        except TimeoutError:
+            disposition = Disposition.DENY
+        finally:
+            self._held.pop(rid, None)
+        if disposition is Disposition.ALLOW:
+            self._log.append(observed)
+            await route.continue_()
+        else:
+            await route.abort("blockedbyclient")
+
+    async def _send(self, method: str, params: Mapping | None = None) -> dict:
+        if method.split(".", 1)[0] not in ("DOM", "Accessibility"):
+            raise AdapterError(f"forbidden page CDP command: {method}")
+        if self._cdp is None or self._cdp_for is not self.page:
+            self._cdp = await self.page.context.new_cdp_session(self.page)
+            self._cdp_for = self.page
+        return await self._cdp.send(method, dict(params or {}))
+
+    def _on_page(self) -> bool:
+        return self.page.url.startswith(("http://", "https://"))
+
+    async def _elements(self) -> list[dict]:
+        tree = await self._send("Accessibility.getFullAXTree")
+        elements = []
+        for node in tree.get("nodes") or []:
+            role = (node.get("role") or {}).get("value")
+            backend = node.get("backendDOMNodeId")
+            if node.get("ignored") or role not in _INTERACTIVE_ROLES or backend is None:
+                continue
+            props = {item.get("name"): (item.get("value") or {}).get("value") for item in node.get("properties") or []}
+            described = (await self._send("DOM.describeNode", {"backendNodeId": backend})).get("node") or {}
+            flat = described.get("attributes") or []
+            attributes = dict(zip(flat[::2], flat[1::2], strict=False))
+            elements.append({
+                "ref": f"n{backend}",
+                "role": role,
+                "name": str((node.get("name") or {}).get("value") or "")[:160],
+                "tag": str(described.get("nodeName") or "").lower(),
+                "input_type": attributes.get("type"),
+                "field": attributes.get("name") or attributes.get("id"),
+                "disabled": bool(props.get("disabled")),
+                "constraints": {k: attributes[k] for k in _CONSTRAINT_ATTRIBUTES if k in attributes},
+            })
+            if len(elements) >= MAX_ELEMENTS:
+                break
+        return elements
+
+    async def _text(self) -> str:
+        root = (await self._send("DOM.getDocument", {"depth": 0}))["root"]["backendNodeId"]
+        parser = _VisibleTextParser()
+        parser.feed((await self._send("DOM.getOuterHTML", {"backendNodeId": root}))["outerHTML"])
+        return parser.rendered()[0]
+
+    async def _settle(self) -> None:
+        with contextlib.suppress(*_driver.TIMEOUTS):
+            await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
+
+    async def observe_surface(self) -> SurfaceSnapshot:
+        for _ in range(3):
+            await self._settle()
+            if self.page.url.startswith("chrome-error://") and self._return:
+                await self._goto(self._checkpoints[self._return])
+            if not self._on_page():
+                return SurfaceSnapshot(origin="about:blank", url_template="", url_digest="", elements=())
+            url = self.page.url
+            try:
+                found = await self._elements()
+                text = await self._text() if self.canaries else ""
+            except FAILURES:
+                continue
+            if self.page.url == url:
+                break
+        else:
+            raise AdapterError("the page kept navigating during observation")
+        elements = tuple(
+            Element(ref=ElementRef(e["ref"]), role=e["role"], name_template=name_template(e["name"]),
+                    css_path=f"{e['tag']}[{e['field'] or ''}]", disabled=e["disabled"],
+                    input_type=e["input_type"], constraints=dict(e["constraints"]))
+            for e in found)
+        seen = tuple(h for h, value in self.canaries.items() if value in text)
+        return SurfaceSnapshot(origin=_origin(url), url_template=_path_template(url), url_digest=_digest(url),
+                               elements=elements, canaries_seen=seen)
+
+    @staticmethod
+    def _backend(ref: str) -> int:
+        if not isinstance(ref, str) or not ref.startswith("n") or not ref[1:].isdigit():
+            raise AdapterError("invalid element ref")
+        return int(ref[1:])
+
+    async def _click(self, ref: str) -> None:
+        backend = self._backend(ref)
+        await self._send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend})
+        quads = (await self._send("DOM.getContentQuads", {"backendNodeId": backend})).get("quads") or []
+        if not quads:
+            raise AdapterError("element has no clickable box")
+        await self.page.mouse.click(sum(quads[0][0::2]) / 4, sum(quads[0][1::2]) / 4)
+        await asyncio.sleep(self.settle_ms / 1000)
+
+    async def _fill(self, ref: str, value: str) -> None:
+        await self._send("DOM.focus", {"backendNodeId": self._backend(ref)})
+        await self.page.keyboard.press("ControlOrMeta+A")
+        await self.page.keyboard.press("Backspace")
+        if value:
+            await self.page.keyboard.insert_text(value)
+
+    def _remember(self) -> str:
+        url = self.page.url
+        token = hashlib.sha256(url.encode()).hexdigest()[:32]
+        self._checkpoints[token] = url
+        if len(self._checkpoints) > MAX_CHECKPOINTS:
+            self._checkpoints.pop(next(iter(self._checkpoints)))
+        return token
+
+    async def _goto(self, url: str) -> None:
+        if self._allows is not None and not self._allows(_origin(url)):
+            raise AdapterError("checkpoint origin is no longer allowed")
+        await self.page.goto(url, wait_until="domcontentloaded")
+
+    async def perform(self, action: ExplorerAction) -> ActionOutcome:
+        before = self.page.url
+        if self._on_page():
+            self._return = self._remember()
+        try:
+            if isinstance(action, Click):
+                await self._click(action.element)
+            elif isinstance(action, Fill):
+                await self._fill(action.element, await self.resolver.resolve(action.value))
+            else:
+                return ActionOutcome(action=action, ok=False, navigated=False, error="navigate is not supported")
+        except FAILURES as exc:
+            return ActionOutcome(action=action, ok=False, navigated=False, error=type(exc).__name__)
+        if isinstance(action, Click):
+            for _ in range(self.hold_wait_ms // 100):
+                if self._held:
+                    break
+                await asyncio.sleep(0.1)
+        fresh, self._seen = tuple(self._log[self._seen:]), len(self._log)
+        return ActionOutcome(action=action, ok=True, navigated=self.page.url != before, requests=fresh,
+                             held=tuple(self._held))
+
+    async def pending_requests(self) -> tuple[HeldRequest, ...]:
+        out = []
+        for rid, held in self._held.items():
+            if held.decided.done():
+                continue
+            url = held.request.url
+            out.append(HeldRequest(id=rid, method=held.request.method.upper(), origin=_origin(url),
+                                   url_template=_path_template(url), url_digest=_digest(url),
+                                   body_keys=_body_keys(held.request)))
+        return tuple(out)
+
+    async def resolve_request(self, request_id: RequestId, disposition: Disposition, *,
+                              proposed_class: RequestClass = RequestClass.UNKNOWN) -> RequestOutcome:
+        held = self._held.get(request_id)
+        if held is None or held.decided.done():
+            return RequestOutcome(id=request_id, asked=disposition, applied=Disposition.DENY,
+                                  reason="no longer held")
+        held.decided.set_result(disposition)
+        self.resolved.append((request_id, disposition, proposed_class))
+        if disposition is Disposition.ALLOW:
+            await asyncio.sleep(self.settle_ms / 1000)
+        return RequestOutcome(id=request_id, asked=disposition, applied=disposition)
+
+    async def checkpoint(self) -> Checkpoint:
+        if not self._on_page():
+            raise AdapterError("nothing to checkpoint")
+        token = self._remember()
+        snapshot = await self.observe_surface()
+        return Checkpoint(token=token, state=StateKey(state_key(snapshot, self.role)))
+
+    async def restore(self, checkpoint: Checkpoint) -> SurfaceSnapshot:
+        url = self._checkpoints.get(checkpoint.token)
+        if url is None:
+            raise AdapterError("unknown checkpoint")
+        await self._goto(url)
+        return await self.observe_surface()

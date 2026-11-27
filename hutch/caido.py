@@ -1,13 +1,10 @@
-import asyncio
 import json
 import os
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urljoin
 
 import aiohttp
-
 
 _TOKEN_FILE = os.path.expanduser("~/.caido-mcp/token.json")
 

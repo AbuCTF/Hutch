@@ -11,14 +11,11 @@ import pytest_asyncio
 
 from hutch import browser, handoff
 from hutch.artifacts import ArtifactStore
-from hutch.client import HutchClient
 from hutch.pool import Pool
-from hutch.server import HutchDaemon
 from hutch.session import SessionState
 
 _TEST_BASE = os.path.expanduser("~/.hutch/test-await-profiles")
 _TEST_ART = os.path.expanduser("~/.hutch/test-await-artifacts")
-_TEST_SOCK = os.path.expanduser("~/.hutch/test-await.sock")
 
 _CHALLENGE = "data:text/html,<html><head><title>Just a moment...</title></head><body>wait</body></html>"
 
@@ -83,7 +80,7 @@ class TestAwaitHuman:
         assert "handoff" in kinds and "handoff_end" in kinds
         start = next(e for e in s.events.since(0) if e["type"] == "handoff")
         assert start["screenshot"] == result["screenshot"]
-        assert "hutch view aw-resume" in start["how"]
+        assert "hutch headed aw-resume" in start["how"]
 
     async def test_pause_callbacks_get_the_reason(self, pool, store):
         s, _ = await _ready(pool, "aw-callback")
@@ -185,41 +182,6 @@ class TestAwaitHuman:
         assert (await task)["outcome"] == "resumed"
 
 
-@pytest_asyncio.fixture
-async def daemon():
-    _clean()
-    os.makedirs(_TEST_BASE, exist_ok=True)
-    d = HutchDaemon(base_dir=_TEST_BASE, max_sessions=3, idle_timeout=0, sock_path=_TEST_SOCK)
-    d.artifacts = ArtifactStore(base_dir=_TEST_ART)
-    await d.start()
-    yield d
-    await d.stop()
-    _clean()
-
-
-@pytest.mark.asyncio
-async def test_await_human_over_the_daemon(daemon):
-    waiter, other = HutchClient(sock_path=_TEST_SOCK), HutchClient(sock_path=_TEST_SOCK)
-    await waiter.connect()
-    await other.connect()
-    try:
-        s = await waiter.create("aw-rpc")
-        await s.goto(_CHALLENGE)
-        task = asyncio.create_task(s.await_human("captcha", until="challenge", timeout=20, poll=0.2))
-        sess = await daemon.pool.get("aw-rpc")
-        await _until(lambda: sess.state == SessionState.PAUSED)
-        handle = await other.session("aw-rpc")
-        info = await handle.handoff()
-        assert info["waiting"]["reason"] == "captcha"
-        await handle.resume()
-        result = await task
-        assert result["outcome"] == "resumed"
-        assert result["screenshot"].startswith(_TEST_ART)
-    finally:
-        await waiter.close()
-        await other.close()
-
-
 @pytest.mark.asyncio
 class TestProfileArchive:
 
@@ -267,6 +229,7 @@ async def test_mcp_handoff(tmp_path):
     pytest.importorskip("mcp")
     import json
     import sys
+
     from mcp.client.session import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 

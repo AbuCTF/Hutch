@@ -1,7 +1,7 @@
 import json
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 _DEFAULT_ARTIFACTS_DIR = os.path.expanduser("~/.hutch/artifacts")

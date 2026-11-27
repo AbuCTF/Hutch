@@ -11,10 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import pytest_asyncio
 
-from hutch import browser, recorder, secrets
-from hutch.client import HutchClient
-from hutch.pool import Pool
-from hutch.server import HutchDaemon
+from hutch import browser, secrets
 
 _LOGIN = b"""<title>login</title>
 <form action="/home" method="get">
@@ -84,80 +81,6 @@ def test_vault_file_resolve_domains_and_redaction(vault):
         secrets.remove("token")
 
 
-@pytest.mark.asyncio
-async def test_agents_type_secrets_but_never_see_them(base, site, tmp_path):
-    secrets.set_secret("email", "alice@corp.test", ["127.0.0.1"])
-    secrets.set_secret("elsewhere", "nope-value", ["example.com"])
-    sock = str(tmp_path / "d.sock")
-    d = HutchDaemon(base_dir=base, idle_timeout=0, sock_path=sock)
-    await d.start()
-    c = HutchClient(sock_path=sock)
-    await c.connect()
-    try:
-        s = await c.create("vault", headless=True)
-        await s.goto(site)
-        state = await s.fill("input[name=email]", "{{email}}")
-        assert "alice@corp.test" not in json.dumps(state) and "{{email}}" in state["changes"]
-        assert await s.evaluate("document.querySelector('[name=email]').value") == "{{email}}"
-        with pytest.raises(Exception, match="not allowed on 127.0.0.1"):
-            await s.fill("input[name=pw]", "{{elsewhere}}")
-        assert await s.evaluate("document.querySelector('[name=pw]').value") == ""
-    finally:
-        await c.close()
-        await d.stop()
-
-
-@pytest.mark.asyncio
-async def test_record_replay_and_export(base, site):
-    secrets.set_secret("pw", "s3cret-pass")
-    async with Pool(base_dir=base) as pool:
-        s = await pool.create("rec", headless=True)
-        await s.goto(site)
-        await s.start_recording()
-        page = s._active_page()
-        await page.fill("input[name=email]", "alice@corp.test")
-        await page.fill("input[name=pw]", "s3cret-pass")
-        await page.check("input[name=remember]")
-        await page.select_option("select", "pro")
-        await page.click("button")
-        await page.wait_for_url("**/home**")
-        rec = s.stop_recording()
-        actions = [(st["action"], st.get("value")) for st in rec["steps"]]
-        assert actions == [("fill", "alice@corp.test"), ("fill", "{{pw}}"), ("check", None),
-                           ("select", "pro"), ("click", None), ("wait_url", None)]
-        assert rec["start"] == site + "/"
-        assert all("t" not in st for st in rec["steps"])
-
-        await s.goto("about:blank")
-        result = await s.replay(rec)
-        assert result["ok"], result
-        got = json.loads(await s.inner_text("#got"))
-        assert got == {"email": "alice@corp.test", "pw": "s3cret-pass", "remember": "on", "plan": "pro"}
-
-        secrets.remove("pw")
-        failed = await s.replay(rec)
-        assert not failed["ok"] and failed["done"] == 1 and "secret 'pw' is not set" in failed["error"]
-
-    code = recorder.to_python(rec)
-    compile(code, "export.py", "exec")
-    assert 'os.environ["HUTCH_SECRET_PW"]' in code and "s3cret" not in code
-
-
-@pytest.mark.asyncio
-async def test_password_without_vault_entry_is_never_stored(base, site):
-    async with Pool(base_dir=base) as pool:
-        s = await pool.create("pw", headless=True)
-        await s.goto(site)
-        await s.start_recording()
-        await s._active_page().fill("input[name=pw]", "typed-by-hand")
-        await s._active_page().press("input[name=pw]", "Enter")
-        rec = s.stop_recording()
-        assert "typed-by-hand" not in json.dumps(rec)
-        assert rec["steps"][0] == {"action": "fill", "selector": rec["steps"][0]["selector"],
-                                   "value": "{{password}}", "url": site + "/"}
-        assert [st["action"] for st in rec["steps"]][:2] == ["fill", "press"]
-
-
 def test_cli_secret_commands(tmp_path):
     env = {**os.environ, "HUTCH_SECRETS": str(tmp_path / "v.json")}
     run = lambda *a, input=None: subprocess.run([sys.executable, "-m", "hutch.cli", *a], input=input,
@@ -186,49 +109,6 @@ def test_totp_secret_matches_rfc6238_and_resolves_to_the_current_code():
 
 _OTP = b"""<title>otp</title>
 <form action="/check"><input name=code autocomplete=one-time-code><button>Verify</button></form>"""
-
-
-@pytest.mark.asyncio
-async def test_recorded_otp_login_replays_with_a_fresh_code(base, tmp_path):
-    secrets.set_totp("otp", "JBSWY3DPEHPK3PXP")
-
-    class H(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
-
-        def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.end_headers()
-            if self.path.startswith("/check"):
-                sent = parse_qs(urlparse(self.path).query).get("code", [""])[0]
-                ok = sent == secrets.code("otp")[0] or sent == secrets.totp(
-                    json.load(open(secrets.path()))["otp"], time.time() - 30)
-                self.wfile.write(b"<title>%s</title>" % (b"in" if ok else b"rejected"))
-            else:
-                self.wfile.write(_OTP)
-
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
-    try:
-        async with Pool(base_dir=base) as pool:
-            s = await pool.create("otp", headless=True)
-            await s.goto(url)
-            await s.start_recording()
-            page = s._active_page()
-            await page.fill("input[name=code]", secrets.code("otp")[0])
-            await page.click("button")
-            await page.wait_for_url("**/check**")
-            rec = s.stop_recording()
-            assert rec["steps"][0]["value"] == "{{otp}}"
-            assert secrets.code("otp")[0] not in json.dumps(rec)
-
-            await s.goto(url)
-            result = await s.replay(rec)
-            assert result["ok"] and await page.title() == "in"
-    finally:
-        httpd.shutdown()
 
 
 class _TwoStep(http.server.BaseHTTPRequestHandler):
@@ -269,31 +149,3 @@ class _TwoStep(http.server.BaseHTTPRequestHandler):
         return self._page(b"invalid code")
 
 
-@pytest.mark.asyncio
-async def test_imported_platform_creds_log_in_through_a_code_page(base, tmp_path):
-    platforms = tmp_path / "platforms.json"
-    platforms.write_text(json.dumps({"example": {"username": "me@example.test", "password": "pw-1234",
-                                                   "totp_seed": "JBSWY3DPEHPK3PXP"}}))
-    stored = secrets.import_json(str(platforms), {"username": "site-email", "password": "site-pass",
-                                                  "totp_seed": "site-otp:totp"}, key="example",
-                                 domains=["127.0.0.1"])
-    assert stored == ["site-email", "site-pass", "site-otp"] and secrets.code("site-otp")
-    with pytest.raises(secrets.SecretError, match="'handle' is missing"):
-        secrets.import_json(str(platforms), {"handle": "x"}, key="example")
-
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TwoStep)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    site = f"http://127.0.0.1:{httpd.server_address[1]}"
-    recipe = json.load(open(os.path.join(os.path.dirname(__file__), "..", "examples", "login-totp.json")))
-    recipe["start"] = f"{site}/auth/login"
-    try:
-        async with Pool(base_dir=base) as pool:
-            s = await pool.create("site", headless=True)
-            await s.goto(site + "/")
-            result = await s.replay(recipe)
-            assert result["ok"], result
-            assert "/auth/" not in s._active_page().url and await s.inner_text("h1") == "Welcome alice"
-            s.set_auth(site + "/", expect="Welcome")
-            assert (await s.auth_check())["state"] == "in"
-    finally:
-        httpd.shutdown()

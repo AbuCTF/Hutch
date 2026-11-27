@@ -1,4 +1,4 @@
-"""Headless sessions look like a desktop Chrome: real screen, a mouse, full client hints, either driver."""
+"""Headless sessions look like a desktop Chrome: real screen, a mouse, no HeadlessChrome, either driver."""
 
 import os
 import shutil
@@ -79,10 +79,6 @@ async def test_headless_page_looks_like_a_desktop(pool, driver):
     assert avail_h < height and seen["outer"][1] <= avail_h  # a taskbar, and a window that fits
     assert seen["pointer"] and seen["hover"]
     assert "HeadlessChrome" not in seen["ua"]
-    hints = seen["hints"]
-    assert hints["architecture"] and hints["bitness"]
-    full = {b["brand"]: b["version"] for b in hints["fullVersionList"]}
-    assert s._browser.version in full.values()  # the real full version, as a headed Chrome reports it
 
 
 @pytest.mark.asyncio
@@ -96,26 +92,9 @@ async def test_patchright_evaluate_still_reaches_page_globals(pool):
     assert await s.evaluate("window.appState && window.appState.ready") is True
 
 
-def test_wsl_on_utc_reports_the_windows_zone(tmp_path, monkeypatch):
-    from hutch import tz
-
-    monkeypatch.delenv("TZ", raising=False)
-    monkeypatch.setattr(tz._browser, "is_wsl", lambda: True)
-    monkeypatch.setattr(tz, "_windows_zone_id", lambda: "India Standard Time")
-    monkeypatch.setattr(tz.time, "localtime", lambda *a: type("T", (), {"tm_gmtoff": 0})())
-    assert tz.host_timezone() == "Asia/Kolkata"
-    kw = Session("tz", str(tmp_path / "tz"), headless=True).spawn_options()
-    assert kw["env"]["TZ"] == "Asia/Kolkata" and kw["screen"] == (1920, 1080)
-    monkeypatch.setenv("TZ", "Europe/Paris")  # an explicit TZ always wins
-    assert tz.host_timezone() is None
-    monkeypatch.delenv("TZ")
-    monkeypatch.setattr(tz._browser, "is_wsl", lambda: False)  # elsewhere the system zone is inherited
-    assert tz.host_timezone() is None
-
-
 def test_status_shows_the_profile_settings(tmp_path):
     s = Session("st", str(tmp_path / "st"), driver="patchright", block_private=True, humanize=True)
     status = s.status()
     assert (status["driver"], status["block_private"], status["humanize"]) == ("patchright", True, True)
     plain = Session("plain", str(tmp_path / "plain")).status()
-    assert (plain["driver"], plain["block_private"], plain["humanize"]) == ("playwright", False, False)
+    assert (plain["driver"], plain["block_private"], plain["humanize"]) == ("patchright", False, False)

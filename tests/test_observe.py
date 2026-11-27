@@ -1,14 +1,13 @@
 import asyncio
 import os
 import shutil
+
 import pytest
 import pytest_asyncio
+
 from hutch.pool import Pool
-from hutch.server import HutchDaemon
-from hutch.client import HutchClient
 
 _TEST_BASE = os.path.expanduser("~/.hutch/test-observe-profiles")
-_TEST_SOCK = os.path.expanduser("~/.hutch/test-observe.sock")
 
 _FORM_PAGE = """data:text/html,
 <html><body>
@@ -44,33 +43,6 @@ async def pool():
     await p.stop()
     if os.path.isdir(_TEST_BASE):
         shutil.rmtree(_TEST_BASE)
-
-
-@pytest_asyncio.fixture
-async def daemon():
-    if os.path.isdir(_TEST_BASE):
-        shutil.rmtree(_TEST_BASE)
-    os.makedirs(_TEST_BASE, exist_ok=True)
-    d = HutchDaemon(
-        base_dir=_TEST_BASE, max_sessions=5,
-        idle_timeout=0, sock_path=_TEST_SOCK)
-    await d.start()
-    yield d
-    await d.stop()
-    if os.path.isdir(_TEST_BASE):
-        shutil.rmtree(_TEST_BASE)
-    for name in ("obs-test", "obs-action", "obs-empty"):
-        p = os.path.join(os.path.expanduser("~/.hutch/artifacts"), name)
-        if os.path.isdir(p):
-            shutil.rmtree(p)
-
-
-@pytest_asyncio.fixture
-async def client(daemon):
-    c = HutchClient(sock_path=_TEST_SOCK)
-    await c.connect()
-    yield c
-    await c.close()
 
 
 @pytest.mark.asyncio
@@ -180,32 +152,3 @@ class TestObserve:
         assert elements == []
 
 
-@pytest.mark.asyncio
-class TestActionPageState:
-
-    async def test_goto_returns_page_state(self, client):
-        s = await client.create("obs-action")
-        result = await s.goto("https://example.com")
-        assert "url" in result
-        assert "title" in result
-        assert "dom" in result
-        assert "example.com" in result["url"]
-
-    async def test_observe_via_daemon(self, client):
-        s = await client.create("obs-test")
-        await s.goto(_FORM_PAGE)
-        await asyncio.sleep(0.3)
-
-        elements = await s.observe()
-        assert len(elements) > 0
-        tags = {e["tag"] for e in elements}
-        assert "input" in tags
-        assert "button" in tags
-
-    async def test_observe_empty_via_daemon(self, client):
-        s = await client.create("obs-empty")
-        await s.goto("data:text/html,<html><body></body></html>")
-        await asyncio.sleep(0.2)
-
-        elements = await s.observe()
-        assert elements == []

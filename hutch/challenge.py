@@ -17,8 +17,8 @@ How a click is made to pass, from what the widgets are documented and observed t
   is on screen, and only once;
 - after the click it waits for the widget to settle (a token appears, a grid opens or it resets).
 
-It works over plain DevTools commands, so any driver can supply them: ``hutch.challenge.surface()``
-adapts a Playwright or patchright page, ``RawSurface`` a ``hutch.cdp`` target.
+It works over plain DevTools commands: ``hutch.challenge.surface()`` adapts a Playwright or patchright
+page.
 """
 
 import asyncio
@@ -27,7 +27,6 @@ import re
 import time
 
 from . import human as _human
-from . import xinput as _xinput
 
 TURNSTILE = re.compile(r"https://challenges\.cloudflare\.com/cdn-cgi/challenge-platform/.*/turnstile/")
 RECAPTCHA = re.compile(r"https://www\.(google|recaptcha)\.(com|net)/recaptcha/(api2|enterprise)/anchor")
@@ -48,13 +47,7 @@ _LOADED = ("interactive", "complete")
 
 
 class Surface:
-    """What the solver needs from a driver: DevTools commands for the page, and for its child frames.
-
-    ``xdisplay`` names the X display the browser window is on, when there is one this process can
-    drive: the pointer then moves and clicks through the X server instead of through DevTools.
-    """
-
-    xdisplay = None
+    """What the solver needs from a driver: DevTools commands for the page, and for its child frames."""
 
     async def send(self, method, params=None):
         raise NotImplementedError
@@ -99,38 +92,11 @@ class Surface:
         return out.get("result", {}).get("value")
 
 
-class RawSurface(Surface):
-    """A ``hutch.cdp.Target`` (the page) on its ``Browser``."""
-
-    def __init__(self, browser, target, xdisplay=None):
-        self.browser, self.target, self._frames = browser, target, {}
-        self.xdisplay = xdisplay
-
-    async def send(self, method, params=None):
-        return await self.target.send(method, params)
-
-    async def info(self):
-        got = await self.browser.conn.send("Target.getTargetInfo", {"targetId": self.target.id})
-        return {"title": got["targetInfo"].get("title", ""), "url": got["targetInfo"].get("url", "")}
-
-    async def child_frames(self):
-        info = await self.browser.conn.send("Target.getTargets")
-        return [{"id": t["targetId"], "url": t["url"]} for t in info["targetInfos"]
-                if t["type"] == "iframe" and t.get("parentFrameId") == self.target.id]
-
-    async def frame_send(self, frame):
-        fid = frame["id"]
-        if fid not in self._frames:
-            self._frames[fid] = await self.browser.attach(fid)
-        return self._frames[fid].send
-
-
 class PlaywrightSurface(Surface):
     """A Playwright or patchright page, through CDP sessions it opens for the page and its frames."""
 
-    def __init__(self, page, xdisplay=None):
+    def __init__(self, page):
         self.page, self._cdp, self._frames = page, None, {}
-        self.xdisplay = xdisplay
 
     async def send(self, method, params=None):
         if self._cdp is None:
@@ -169,9 +135,9 @@ class PlaywrightSurface(Surface):
                 pass
 
 
-def surface(page, xdisplay=None):
-    """A Surface for a Playwright or patchright page; ``xdisplay`` as for ``Surface``."""
-    return PlaywrightSurface(page, xdisplay)
+def surface(page):
+    """A Surface for a Playwright or patchright page."""
+    return PlaywrightSurface(page)
 
 
 def _find_all(node, pred, out=None):
@@ -346,37 +312,7 @@ class Pointer:
         await self._event("mouseReleased", x, y, button="left", buttons=0, clickCount=1)
 
 
-class XPointer(Pointer):
-    """The same movements, delivered by the X server as a physical mouse would be."""
-
-    def __init__(self, surf, rng=None):
-        super().__init__(surf, rng)
-        self.x = _xinput.XInput(surf.xdisplay)
-
-    async def start(self):
-        self.x.origin = await _xinput.viewport_origin(self.surf.send)
-        if self.pos is None:
-            size = await self.surf.evaluate("[innerWidth, innerHeight]") or [1280, 720]
-            self.pos = (size[0] * self.rng.uniform(0.25, 0.7), size[1] * self.rng.uniform(0.2, 0.6))
-            self.x.move_page(*self.pos)
-        return self.pos
-
-    async def _event(self, kind, x, y, **kw):
-        if kind == "mouseMoved":
-            self.x.move_page(x, y)
-        else:
-            self.x.button(kind == "mousePressed")
-
-    def close(self):
-        self.x.close()
-
-
 def pointer_for(surf, rng=None):
-    if surf.xdisplay:
-        try:
-            return XPointer(surf, rng)
-        except _xinput.XInputError:
-            pass
     return Pointer(surf, rng)
 
 
@@ -414,12 +350,7 @@ async def clear(surf, *, timeout=60.0, forbids_bypass=False, settle=4.0, rng=Non
                     time ran out), so there was nothing to judge: not the same as ``clear``
     """
     started = time.monotonic()
-    pointer = pointer_for(surf, rng)
-    try:
-        return await _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_event)
-    finally:
-        if hasattr(pointer, "close"):
-            pointer.close()
+    return await _clear(surf, pointer_for(surf, rng), started, timeout, forbids_bypass, settle, on_event)
 
 
 async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_event):

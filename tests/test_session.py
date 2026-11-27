@@ -1,214 +1,66 @@
+import json
+
 import pytest
 
-from hutch.session import Fingerprint, Session
+from hutch import browser
+from hutch.session import ProxyConfig, Session
+
+HEADED = ["--no-first-run", "--no-default-browser-check", "--password-store=basic", "--use-mock-keychain",
+          "--remote-debugging-port=9333", "--restore-last-session"]
 
 
-class _FakeContext:
-    def __init__(self):
-        self.pages = []
-        self.init_scripts = []
-
-    async def add_init_script(self, script):
-        self.init_scripts.append(script)
-
-    def on(self, event, callback):
-        pass
-
-
-class _FakeChromium:
-    executable_path = "/nonexistent/chrome"
-
-    def __init__(self, context):
-        self.context = context
-
-    async def launch_persistent_context(self, **kwargs):
-        return self.context
+def test_headed_args_are_bare():
+    args = browser.build_args("/p", port=9333, window_class="hutch-browser-a")
+    assert args[0] == "--user-data-dir=/p"
+    assert args[1:7] == HEADED
+    assert args[7:] == (["--class=hutch-browser-a"] if browser.sys.platform.startswith("linux") else []) + \
+        ["--start-maximized"]
+    banned = ("--disable-blink-features", "--no-sandbox", "--test-type", "--enable-automation",
+              "--ignore-certificate-errors", "--force-webrtc", "--disk-cache-size", "--user-agent", "--lang")
+    assert not [a for a in args if a.startswith(banned)]
 
 
-class _FakePlaywright:
-    def __init__(self, context):
-        self.chromium = _FakeChromium(context)
+def test_debugging_port_is_never_zero(monkeypatch):
+    monkeypatch.setattr(browser, "free_port", lambda: 41234)
+    args = browser.build_args("/p")
+    assert "--remote-debugging-port=41234" in args
+    assert "--remote-debugging-port=0" not in args
 
 
-@pytest.mark.asyncio
-async def test_launch_passes_public_fingerprint_to_stealth(tmp_path, monkeypatch):
-    fingerprint = Fingerprint(platform="Linux x86_64")
-    context = _FakeContext()
-    captured = {}
-
-    async def fake_apply_stealth(actual_context, *, fingerprint=None, **_):
-        captured["context"] = actual_context
-        captured["fingerprint"] = fingerprint
-
-    monkeypatch.setattr("hutch.stealth.apply_stealth", fake_apply_stealth)
-
-    session = Session(
-        "fingerprint-regression",
-        str(tmp_path / "profile"),
-        fingerprint=fingerprint,
-        launcher="playwright",
-    )
-    session._start_watchdog = lambda: None
-
-    await session.launch(_FakePlaywright(context))
-
-    assert captured == {"context": context, "fingerprint": fingerprint}
-    assert context.init_scripts == []
+def test_headless_is_opt_in_and_reports_a_real_window():
+    args = browser.build_args("/p", port=9333, headless=True, screen=(1920, 1080), window_size=(1920, 1080),
+                              user_agent="UA")
+    assert "--headless=new" in args and "--user-agent=UA" in args
+    assert any(a.startswith("--window-size=1920,") for a in args)
+    assert not any(a.startswith(("--class", "--start-maximized")) for a in args)
 
 
-@pytest.mark.asyncio
-async def test_non_stealth_platform_override_is_configurable(tmp_path):
-    context = _FakeContext()
-    session = Session(
-        "non-stealth-platform",
-        str(tmp_path / "profile"),
-        fingerprint=Fingerprint(platform="Linux x86_64"),
-        stealth=False,
-        launcher="playwright",
-    )
-    session._start_watchdog = lambda: None
-
-    await session.launch(_FakePlaywright(context))
-
-    assert len(context.init_scripts) == 1
-    assert "configurable: true" in context.init_scripts[0]
+def test_proxy_only_when_asked_and_loopback_goes_through_it():
+    assert not any(a.startswith("--proxy") for a in browser.build_args("/p", port=9333))
+    args = browser.build_args("/p", port=9333, proxy="http://127.0.0.1:8080")
+    assert "--proxy-server=http://127.0.0.1:8080" in args and "--proxy-bypass-list=<-loopback>" in args
 
 
-def test_headed_launch_uses_dedicated_window_class(tmp_path, monkeypatch):
-    monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
-    session = Session(
-        "headed-window",
-        str(tmp_path / "profile"),
-        headless=False,
-        stealth=False,
-    )
-
-    args = session._launch_args()["args"]
-
-    assert "--class=hutch-browser-headed-window" in args
-    assert "--start-maximized" in args
+def test_session_defaults_to_headed_patchright(tmp_path):
+    s = Session("a", str(tmp_path / "a"))
+    assert s.headless is False and s.driver == "patchright" and s.launcher == "native"
+    kw = s.spawn_options()
+    assert kw["window_class"] == "hutch-browser-a" and "window_size" not in kw
 
 
-def test_hyprland_headed_launch_defers_geometry_to_compositor(
-        tmp_path, monkeypatch):
-    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "test-instance")
-    session = Session(
-        "hyprland-window",
-        str(tmp_path / "profile"),
-        headless=False,
-        stealth=False,
-    )
-
-    args = session._launch_args()["args"]
-
-    assert "--class=hutch-browser-hyprland-window" in args
-    assert "--start-maximized" not in args
+def test_old_profiles_load_without_their_persona(tmp_path):
+    profile = tmp_path / "old"
+    profile.mkdir()
+    (profile / "hutch_meta.json").write_text(json.dumps({
+        "name": "old", "headless": True, "driver": "cdp", "launcher": "playwright", "persona": True,
+        "stealth": True, "display": "virtual", "fingerprint": {"viewport": "1366x768", "timezone": "Asia/Tokyo"},
+    }))
+    s = Session.from_profile_dir(str(profile))
+    assert s.driver == "patchright" and s.launcher == "native" and s.headless is True
+    saved = json.loads((profile / "hutch_meta.json").read_text())
+    assert not {"fingerprint", "persona", "stealth", "display", "launcher"} & set(saved)
 
 
-@pytest.mark.asyncio
-async def test_hyprland_viewport_tracks_scaled_tile(tmp_path, monkeypatch):
-    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "test-instance")
-    session = Session(
-        "scaled-tile",
-        str(tmp_path / "profile"),
-        headless=False,
-        stealth=False,
-        launcher="playwright",
-    )
-
-    client_samples = iter([
-        {
-            "class": "hutch-browser-scaled-tile",
-            "at": [1536, 34],
-            "size": [2024, 662],
-            "monitor": 1,
-            "mapped": True,
-        },
-        {
-            "class": "hutch-browser-scaled-tile",
-            "at": [1548, 34],
-            "size": [1005, 1106],
-            "monitor": 1,
-            "mapped": True,
-        },
-    ])
-    stable_client = {
-        "class": "hutch-browser-scaled-tile",
-        "at": [1548, 34],
-        "size": [1005, 1106],
-        "monitor": 1,
-        "mapped": True,
-    }
-
-    async def fake_hyprctl(resource):
-        if resource == "clients":
-            return [next(client_samples, stable_client)]
-        return [{
-            "name": "HDMI-A-2",
-            "x": 1536,
-            "y": 0,
-            "width": 2560,
-            "height": 1440,
-            "scale": 1.25,
-            "transform": 0,
-        }]
-
-    class Page:
-        viewport = None
-
-        async def evaluate(self, expression):
-            return {"dpr": 1, "chromeHeight": 85}
-
-        async def set_viewport_size(self, viewport):
-            self.viewport = viewport
-
-    monkeypatch.setattr(session, "_hyprctl_json", fake_hyprctl)
-    page = Page()
-
-    await session._sync_hyprland_viewport(page)
-
-    assert page.viewport == {"width": 1232, "height": 1273}
-
-
-@pytest.mark.asyncio
-async def test_goto_syncs_viewport_after_navigation(tmp_path, monkeypatch):
-    session = Session(
-        "post-navigation-sync",
-        str(tmp_path / "profile"),
-        headless=False,
-        stealth=False,
-    )
-    calls = []
-
-    class Page:
-        def is_closed(self):
-            return False
-
-        async def goto(self, url, wait_until="load", timeout=None):
-            calls.append(("goto", url, wait_until))
-
-    page = Page()
-    session._context = object()
-    session._pages = [page]
-
-    async def fake_sync(page):
-        calls.append(("sync", page))
-
-    async def fake_page_state():
-        calls.append(("state",))
-        return {"url": "https://example.com"}
-
-    monkeypatch.setattr(session, "_sync_hyprland_viewport", fake_sync)
-    monkeypatch.setattr(session, "page_state", fake_page_state)
-
-    state = await session.goto(
-        "https://example.com",
-        wait_until="domcontentloaded",
-    )
-
-    assert state == {"url": "https://example.com"}
-    assert calls == [
-        ("goto", "https://example.com", "domcontentloaded"),
-        ("sync", page),
-        ("state",),
-    ]
+def test_proxy_credentials_are_refused(tmp_path):
+    with pytest.raises(ValueError):
+        Session("a", str(tmp_path / "a"), proxy=ProxyConfig(server="http://h:1", username="u", password="p"))

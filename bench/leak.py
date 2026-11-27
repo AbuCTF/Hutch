@@ -7,8 +7,7 @@ getter ran. Detectors use exactly this. ``PROBE`` is that script. It sets two tr
 moved which property it reads: older builds read ``stack``, current ones read ``name`` (once on their
 own, twice with ``Runtime.enable`` on). ``leaks`` is true when either gives it away.
 
-Plain Playwright leaks; patchright and the cdp driver do not. ``hutch leakcheck`` shows it for a
-driver, and the test suite keeps the probe honest by turning ``Runtime.enable`` on by hand.
+Plain Playwright leaks; patchright does not. ``bench/leak_probe.py`` shows it for each driver.
 """
 
 PROBE = """(async () => {

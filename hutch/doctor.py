@@ -97,14 +97,6 @@ def run(base_dir):
             else:
                 _line("--", name, "not installed")
 
-    if sys.platform.startswith("linux"):
-        from . import display
-        xvfb = display.find_xvfb()
-        if xvfb:
-            _line(_OK, "xvfb", xvfb)
-        else:
-            _line("--", "xvfb", f"not installed, needed for --display virtual. {display.INSTALL}")
-
     for name in ("chrome", "brave", "edge"):
         try:
             root = browser.default_user_data_dir(name)

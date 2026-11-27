@@ -4,29 +4,24 @@ import functools
 import json
 import logging
 import os
-import platform
 import random
 import re
-import sys
 import shutil
 import time
 import weakref
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
 from . import browser as _browser
 from . import challenge as _challenge
-from . import display as _display
 from . import driver as _driver
 from . import human as _human
-from . import tz as _tz
-from .context import Context, Snapshot
-from .events import EventLog
-from . import recorder as _recorder
 from . import secrets as _secrets
 from . import snapshot as _snapshot
+from .context import Context, Snapshot
+from .events import EventLog
 
 # both drivers' error classes, so isinstance() and except clauses work under either
 PlaywrightError = _driver.ERRORS
@@ -58,45 +53,10 @@ _ANNOTATE_JS = """items => {
 }"""
 
 
-_BADGE_JS = """(() => {
-  if (window.top !== window || document.getElementById("__hutch_agent")) return;
-  const add = () => {
-    const host = document.createElement("div");
-    host.id = "__hutch_agent";
-    host.setAttribute("aria-hidden", "true");
-    host.style.cssText = "position:fixed;top:6px;right:6px;z-index:2147483647;pointer-events:none";
-    host.attachShadow({mode: "closed"}).innerHTML =
-      '<div style="font:600 11px/1 system-ui,sans-serif;color:#fff;background:#8e4ec6;padding:4px 7px;' +
-      'border-radius:10px;box-shadow:0 1px 4px #0005;opacity:.9">agent</div>';
-    document.documentElement.append(host);
-  };
-  document.documentElement ? add() : addEventListener("DOMContentLoaded", add);
-})()"""
-
 class SessionState(Enum):
     ACTIVE = "active"
     PAUSED = "paused"
     HIBERNATED = "hibernated"
-
-
-@dataclass
-class Fingerprint:
-    viewport_width: int = 1920
-    viewport_height: int = 1080
-    screen_width: int = 1920
-    screen_height: int = 1080
-    user_agent: Optional[str] = None
-    platform: Optional[str] = None
-    locale: str = "en-US"
-    timezone: str = "America/New_York"
-    color_scheme: str = "light"
-    device_scale_factor: float = 1.0
-    has_touch: bool = False
-    is_mobile: bool = False
-    geolocation: Optional[dict] = None
-    disable_webrtc: bool = True
-    extra_headers: dict = field(default_factory=dict)
-    sec_ch_ua: Optional[str] = None     # client-hint brands, MUST match user_agent (else HeadlessChrome leaks)
 
 
 @dataclass
@@ -108,9 +68,6 @@ class ProxyConfig:
 
 
 _META_FILE = "hutch_meta.json"
-_IDENTITY_JS = ("({ua: navigator.userAgent, brands: navigator.userAgentData ? navigator.userAgentData.brands : null,"
-                " platform: navigator.userAgentData ? navigator.userAgentData.platform : ''})")
-_UA_CACHE = "hutch_identity.json"  # the browser's own brands, read once per browser version
 
 _DISCONNECT_PATTERNS = (
     "browser has been closed",
@@ -128,6 +85,7 @@ _SENTINEL = object()
 _WS_FRAME_CAP = 200    # max frames stored per WebSocket connection
 _WS_PAYLOAD_MAX = 4096  # truncation limit for individual frame payloads
 _WS_CONN_CAP = 100    # connections kept; reconnecting SPAs open many
+_HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 window
 
 
 _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
@@ -140,17 +98,6 @@ def _ref(selector):
     return selector
 
 
-def _match_engine(fp, version):
-    """Pin a persona's UA / client-hint major to the real engine so features match the claim."""
-    if not fp or not fp.user_agent or not version:
-        return
-    major = version.split(".")[0]
-    fp.user_agent = re.sub(r"Chrome/\d+[\d.]*", f"Chrome/{major}.0.0.0", fp.user_agent)
-    if fp.sec_ch_ua:
-        fp.sec_ch_ua = re.sub(r'(Chromium|Google Chrome|Microsoft Edge|Brave)";v="\d+"',
-                              rf'\1";v="{major}"', fp.sec_ch_ua)
-
-
 def _is_disconnect(exc):
     """Return True if exc signals a dead page/context/browser."""
     if isinstance(exc, TargetClosedError):
@@ -159,85 +106,6 @@ def _is_disconnect(exc):
         msg = str(exc).lower()
         return any(p in msg for p in _DISCONNECT_PATTERNS)
     return False
-
-
-def _ua_override_params(fp):
-    """Build CDP Network.setUserAgentOverride params so the UA header, the sec-ch-ua
-    client-hint HEADERS, navigator.userAgentData and Accept-Language ALL agree with the
-    fingerprint. Headless Chrome otherwise emits sec-ch-ua: "HeadlessChrome" and its real
-    engine version (a version/UA mismatch) — a dead giveaway that a JS-only override can't
-    fix (the headers are set by the network stack, not JS)."""
-    import re
-    ua = fp.user_agent or ""
-    m = re.search(r"Chrome/(\d+)(?:\.[\d.]+)?", ua)
-    major = m.group(1) if m else "156"
-    full = m.group(0).split("/", 1)[1] if m else "156.0.0.0"
-    brands = [{"brand": b, "version": v} for b, v in re.findall(r'"([^"]+)";v="([^"]+)"', fp.sec_ch_ua or "")]
-    if not brands:
-        brands = [{"brand": "Chromium", "version": major},
-                  {"brand": "Google Chrome", "version": major},
-                  {"brand": "Not=A?Brand", "version": "24"}]
-    full_list = [{"brand": b["brand"],
-                  "version": full if b["version"] == major else b["version"] + ".0.0.0"} for b in brands]
-    plat = fp.platform or "Win32"
-    if "Mac" in plat:
-        ua_plat, plat_ver, arch = "macOS", "10.15.7", "x86"
-    elif "Linux" in plat:
-        ua_plat, plat_ver, arch = "Linux", "6.5.0", "x86"
-    else:
-        ua_plat, plat_ver, arch = "Windows", "10.0.0", "x86"
-    return {
-        "userAgent": ua,
-        "acceptLanguage": fp.locale or "en-US",
-        "platform": plat,
-        "userAgentMetadata": {
-            "brands": brands,
-            "fullVersionList": full_list,
-            "fullVersion": full,
-            "platform": ua_plat,
-            "platformVersion": plat_ver,
-            "architecture": arch,
-            "model": "",
-            "mobile": bool(getattr(fp, "is_mobile", False)),
-            "bitness": "64",
-            "wow64": False,
-        },
-    }
-
-
-def _windows_platform_version():
-    # what Chrome reports: the UniversalApiContract version, which follows the Windows build
-    build = int((platform.version().split(".") + ["0", "0", "0"])[2] or 0)
-    return "19.0.0" if build >= 26100 else "15.0.0" if build >= 22621 else "14.0.0" if build >= 22000 else "10.0.0"
-
-
-def _real_ua_params(user_agent, brands, ua_platform, version):
-    """Override params carrying the real browser's identity, as a headed Chrome reports it."""
-    major = version.split(".", 1)[0]
-    machine = platform.machine().lower()
-    if ua_platform == "Windows":
-        platform_version = _windows_platform_version()
-    elif ua_platform == "macOS":
-        platform_version = ".".join((platform.mac_ver()[0].split(".") + ["0", "0"])[:3])
-    else:
-        platform_version = ""
-    return {
-        "userAgent": user_agent,
-        "userAgentMetadata": {
-            "brands": brands,
-            "fullVersionList": [{"brand": b["brand"],
-                                 "version": version if b["version"] == major else f"{b['version']}.0.0.0"}
-                                for b in brands],
-            "fullVersion": version,
-            "platform": ua_platform,
-            "platformVersion": platform_version,
-            "architecture": "arm" if machine.startswith(("arm", "aarch")) else "x86",
-            "model": "",
-            "mobile": False,
-            "bitness": "64" if machine.endswith("64") else "32",
-            "wow64": False,
-        },
-    }
 
 
 def _retry_on_disconnect(method=None, *, fallback=_SENTINEL):
@@ -277,28 +145,22 @@ def _retry_on_disconnect(method=None, *, fallback=_SENTINEL):
 
 
 class Session:
+    """One persistent Chrome profile: Hutch starts real Chrome on it as a normal process and attaches.
+
+    Nothing about the browser is emulated or patched. Headed is the default; ``headless=True`` is for
+    readers that render pages without a window.
+    """
 
     def __init__(self, name, profile_dir, *,
-                 proxy=None, fingerprint=None, headless=True,
-                 ignore_https_errors=False, stealth=True, tags=None,
-                 capture=True, record_video=None, launcher=None,
-                 browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
-                 block_private=False, driver="playwright", humanize=False, display="auto",
-                 nav_timeout=None):
+                 proxy=None, headless=False, ignore_https_errors=False, tags=None,
+                 capture=True, browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
+                 block_private=False, driver="patchright", humanize=False, nav_timeout=None):
         self.name = name
         # how long goto() waits for a page to load before it gives up (milliseconds); sticks to the profile
         self.nav_timeout = int(nav_timeout or DEFAULT_NAV_TIMEOUT)
         # move, click, type and scroll with a person's timing instead of teleporting; sticks to the profile
         self.humanize = humanize
-        # headed browsers: "real" opens on the desktop, "virtual" on a private Xvfb screen no window
-        # manager can resize, "auto" picks virtual only where there is no desktop at all
-        if display not in ("auto", "real", "virtual"):
-            raise ValueError(f"unknown display '{display}', expected auto, real or virtual")
-        self.display = display
-        self._vdisplay = None
-        # playwright, patchright (no Runtime.enable / Console.enable traces) or cdp (no library at all)
-        # sticks to the profile
-        self.driver = _driver.check(driver or "playwright")
+        self.driver = _driver.check(driver or "patchright")
         # opt-in: refuse every request to loopback, private, link-local and other internal addresses
         self.block_private = block_private
         self._net_guard = None
@@ -306,29 +168,20 @@ class Session:
         self._net_proxy = None  # the local proxy that enforces the block where connections are made
         self._deny = None  # callable(host) -> True for hosts never to contact (deny_hosts)
         self.profile_dir = profile_dir
+        if proxy and proxy.username:
+            raise ValueError("Chrome takes no proxy credentials on its command line; use a proxy without them")
         self.proxy = proxy
-        # with a proxy: nothing of chromium's own on it, loopback through it, never start without it
+        # with a proxy: loopback through it, never start without it
         self.strict_proxy = strict_proxy
         self.require_proxy = require_proxy
         self.noise = None
-        # persona = explicit fingerprint; otherwise the real browser identity is used untouched
-        self.persona = fingerprint is not None
-        self.fingerprint = fingerprint or Fingerprint()
         self.headless = headless
         self.browser = browser or _browser.DEFAULT_BROWSER
         self.endpoint = endpoint
-        if endpoint:
-            launcher = "external"
-        if launcher is None:
-            needs_pw = bool(record_video or (proxy and proxy.username)
-                            or self.fingerprint.is_mobile or self.fingerprint.has_touch)
-            launcher = "playwright" if needs_pw else "native"
-        self.launcher = launcher
+        self.launcher = "external" if endpoint else "native"
         self.ignore_https_errors = ignore_https_errors
-        self.stealth = stealth
         self.tags = tags or {}
         self.capture = capture
-        self.record_video = record_video
         self.context = Context() if capture else None
         self.state = SessionState.ACTIVE
         self.pause_reason = None
@@ -352,8 +205,6 @@ class Session:
         self._agent_pages = weakref.WeakSet()
         self._target_ids = weakref.WeakKeyDictionary()
         self._seen = weakref.WeakKeyDictionary()
-        self._recording = None
-        self._recorder_installed = False
         self._front = None
         self._hosts = {}
         self._owner = f"{os.getpid()}-{os.urandom(3).hex()}"
@@ -382,30 +233,9 @@ class Session:
         meta = {
             "name": self.name,
             "created_at": self._created_at,
-            "proxy": {"server": self.proxy.server, "bypass": self.proxy.bypass}
-                  if self.proxy else None,
-            "fingerprint": {
-                "viewport": f"{self.fingerprint.viewport_width}x{self.fingerprint.viewport_height}",
-                "user_agent": self.fingerprint.user_agent,
-                "locale": self.fingerprint.locale,
-                "timezone": self.fingerprint.timezone,
-                "screen_width": self.fingerprint.screen_width,
-                "screen_height": self.fingerprint.screen_height,
-                "platform": self.fingerprint.platform,
-                "color_scheme": self.fingerprint.color_scheme,
-                "device_scale_factor": self.fingerprint.device_scale_factor,
-                "has_touch": self.fingerprint.has_touch,
-                "is_mobile": self.fingerprint.is_mobile,
-                "geolocation": self.fingerprint.geolocation,
-                "disable_webrtc": self.fingerprint.disable_webrtc,
-                "extra_headers": self.fingerprint.extra_headers,
-                "sec_ch_ua": self.fingerprint.sec_ch_ua,
-            },
-            "persona": self.persona,
-            "launcher": self.launcher,
+            "proxy": {"server": self.proxy.server, "bypass": self.proxy.bypass} if self.proxy else None,
             "browser": self.browser,
             "endpoint": self.endpoint,
-            "stealth": self.stealth,
             "headless": self.headless,
             "ignore_https_errors": self.ignore_https_errors,
             "tags": self.tags,
@@ -416,7 +246,6 @@ class Session:
             "block_private": self.block_private,
             "driver": self.driver,
             "humanize": self.humanize,
-            "display": self.display,
             "nav_timeout": self.nav_timeout,
         }
         with open(os.path.join(self.profile_dir, _META_FILE), "w") as f:
@@ -424,6 +253,8 @@ class Session:
 
     @classmethod
     def from_profile_dir(cls, profile_dir):
+        """A session for a saved profile. Fields of older Hutch versions (personas, launchers,
+        displays, stealth) are ignored; their drivers map to patchright."""
         meta_path = os.path.join(profile_dir, _META_FILE)
         if not os.path.exists(meta_path):
             return None
@@ -431,50 +262,22 @@ class Session:
             meta = json.load(f)
         proxy = None
         if meta.get("proxy"):
-            proxy = ProxyConfig(
-                server=meta["proxy"]["server"],
-                bypass=meta["proxy"].get("bypass"),
-            )
-        fp_meta = meta.get("fingerprint", {})
-        vp = fp_meta.get("viewport", "1920x1080").split("x")
-        fp = Fingerprint(
-            viewport_width=int(vp[0]),
-            viewport_height=int(vp[1]),
-            user_agent=fp_meta.get("user_agent"),
-            locale=fp_meta.get("locale", "en-US"),
-            timezone=fp_meta.get("timezone", "America/New_York"),
-            screen_width=fp_meta.get("screen_width", 1920),
-            screen_height=fp_meta.get("screen_height", 1080),
-            platform=fp_meta.get("platform"),
-            color_scheme=fp_meta.get("color_scheme", "light"),
-            device_scale_factor=fp_meta.get("device_scale_factor", 1.0),
-            has_touch=fp_meta.get("has_touch", False),
-            is_mobile=fp_meta.get("is_mobile", False),
-            geolocation=fp_meta.get("geolocation"),
-            disable_webrtc=fp_meta.get("disable_webrtc", True),
-            extra_headers=fp_meta.get("extra_headers", {}),
-            sec_ch_ua=fp_meta.get("sec_ch_ua"),
-        )
-        # profiles from before 0.12 were always launched by playwright with a fingerprint
-        legacy = "launcher" not in meta
-        s = session_class(meta.get("driver"))(
+            proxy = ProxyConfig(server=meta["proxy"]["server"], bypass=meta["proxy"].get("bypass"))
+        browser = meta.get("browser") or _browser.DEFAULT_BROWSER
+        s = cls(
             name=meta["name"],
             profile_dir=profile_dir,
             proxy=proxy,
-            fingerprint=fp if meta.get("persona", legacy) else None,
-            headless=meta.get("headless", True),
+            headless=meta.get("headless", False),
             ignore_https_errors=meta.get("ignore_https_errors", False),
-            stealth=meta.get("stealth", True),
             tags=meta.get("tags", {}),
-            launcher=meta.get("launcher", "playwright" if legacy else None),
-            browser=meta.get("browser", "chromium"),
+            browser=browser,
             endpoint=meta.get("endpoint"),
             strict_proxy=meta.get("strict_proxy", True),
             require_proxy=meta.get("require_proxy", False),
             block_private=meta.get("block_private", False),
-            driver=meta.get("driver", "playwright"),
+            driver=meta.get("driver") or "patchright",
             humanize=meta.get("humanize", False),
-            display=meta.get("display", "auto"),
             nav_timeout=meta.get("nav_timeout"),
         )
         s._created_at = meta.get("created_at", time.time())
@@ -484,189 +287,9 @@ class Session:
             s._save_meta()
         return s
 
-    @property
-    def screen(self):
-        """The size of the screen a headed browser gets: the persona's, else a 1920x1080 monitor."""
-        fp = self.fingerprint
-        return (fp.screen_width, fp.screen_height) if self.persona else _display.SIZE
-
-    def _screen_kind(self):
-        """"virtual" or "real" for a headed browser, None for headless or an attached one."""
-        if self.headless or self.endpoint:
-            return None
-        if self.display == "auto":
-            return "virtual" if not _display.has_screen() and _display.available() else "real"
-        if self.display == "virtual" and not _display.available():
-            raise RuntimeError(f"display=virtual needs Xvfb, {_display.INSTALL}")
-        return self.display
-
     def _window_class(self):
         suffix = re.sub(r"[^a-z0-9-]+", "-", self.name.lower()).strip("-")
         return f"hutch-browser-{suffix[:48]}" if suffix else "hutch-browser"
-
-    def _launch_args(self):
-        self._debug_port = _browser.free_port()
-        fp = self.fingerprint
-        chrome_args = [
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--remote-debugging-port={self._debug_port}",
-        ]
-        if (self.proxy and self.strict_proxy) or self._net_proxy:
-            chrome_args += list(_browser._STRICT_ARGS)
-        # the way playwright launches chrome (a debugging pipe) leaves AutomationControlled on whatever
-        # the port is, so this launcher alone still needs the feature off (and, headed, --test-type to
-        # keep the bar that flag paints out of the viewport). The native launcher needs neither.
-        chrome_args.append("--disable-blink-features=AutomationControlled")
-        if not self.headless:
-            chrome_args += [f"--class={self._window_class()}", "--test-type"]
-            # Hyprland owns tiled window geometry. Asking Chromium to maximize
-            # is commonly suppressed by compositor policy and can leave its
-            # render surface at the default size until DevTools forces a reset.
-            if self._screen_kind() == "virtual":
-                x, y, w, h = _display.work_area(self.screen)
-                chrome_args += ["--ozone-platform=x11", f"--window-position={x},{y}",
-                                f"--window-size={w},{h}", *_browser.gpu_args()]
-            elif not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-                chrome_args.append("--start-maximized")
-        if fp.disable_webrtc:
-            chrome_args.extend([
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--disable-webrtc-hw-encoding",
-            ])
-        args = {
-            "user_data_dir": self.profile_dir,
-            "headless": self.headless,
-            # full binary in both modes: same profile lock, codecs and version as headed
-            "channel": "chrome" if self.browser == "chrome" else "chromium",
-            "viewport": None if not self.headless else {"width": fp.viewport_width, "height": fp.viewport_height},
-            "screen": {"width": fp.screen_width, "height": fp.screen_height},
-            "locale": fp.locale,
-            "timezone_id": fp.timezone if self.persona else _tz.host_timezone(),
-            "color_scheme": fp.color_scheme,
-            "device_scale_factor": fp.device_scale_factor,
-            "has_touch": fp.has_touch,
-            "is_mobile": fp.is_mobile,
-            "ignore_https_errors": self.ignore_https_errors,
-            "accept_downloads": True,
-            "permissions": [],
-            "args": chrome_args,
-            "ignore_default_args": ["--enable-automation"],
-        }
-        if self.record_video:
-            args["record_video_dir"] = self.record_video
-        if fp.user_agent:
-            args["user_agent"] = fp.user_agent
-        if fp.geolocation:
-            args["geolocation"] = fp.geolocation
-            args["permissions"] = ["geolocation"]
-        if fp.extra_headers:
-            args["extra_http_headers"] = fp.extra_headers
-        if self.proxy:
-            args["proxy"] = {"server": self.proxy.server}
-            if self.proxy.username:
-                args["proxy"]["username"] = self.proxy.username
-            if self.proxy.password:
-                args["proxy"]["password"] = self.proxy.password
-            if self.proxy.bypass:
-                args["proxy"]["bypass"] = self.proxy.bypass
-        elif self._net_proxy:
-            args["proxy"] = {"server": self._net_proxy.url, "bypass": "<-loopback>"}
-        return args
-
-    async def _hyprctl_json(self, resource):
-        process = await asyncio.create_subprocess_exec(
-            "hyprctl", "-j", resource,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=2)
-        if process.returncode:
-            raise RuntimeError(f"hyprctl {resource} failed")
-        return json.loads(stdout)
-
-    async def _sync_hyprland_viewport(self, page):
-        """Match a headed page viewport to its fractionally-scaled tile."""
-        # native windows are never viewport-emulated, so there is nothing to resync
-        if self.headless or self.launcher == "native" or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-            return
-
-        try:
-            # Hyprland can expose a newly mapped client before its tiling
-            # animation reaches the final workspace geometry.
-            await asyncio.sleep(0.35)
-            client = None
-            window_class = self._window_class()
-            last_geometry = None
-            stable_samples = 0
-            for _ in range(30):
-                clients = await self._hyprctl_json("clients")
-                current = next(
-                    (c for c in clients if c.get("class") == window_class),
-                    None,
-                )
-                if current:
-                    geometry = (
-                        tuple(current.get("at", ())),
-                        tuple(current.get("size", ())),
-                        current.get("monitor"),
-                    )
-                    if geometry == last_geometry and current.get("mapped", True):
-                        stable_samples += 1
-                    else:
-                        stable_samples = 0
-                    client = current
-                    last_geometry = geometry
-                if client and stable_samples >= 2:
-                    break
-                await asyncio.sleep(0.05)
-            if not client or stable_samples < 2:
-                return
-
-            center_x = client["at"][0] + client["size"][0] / 2
-            center_y = client["at"][1] + client["size"][1] / 2
-            monitor = None
-            for candidate in await self._hyprctl_json("monitors"):
-                scale = float(candidate.get("scale", 1.0)) or 1.0
-                width = candidate["width"] / scale
-                height = candidate["height"] / scale
-                if candidate.get("transform", 0) % 2:
-                    width, height = height, width
-                if (candidate["x"] <= center_x < candidate["x"] + width and
-                        candidate["y"] <= center_y < candidate["y"] + height):
-                    monitor = candidate
-                    break
-            if not monitor:
-                return
-
-            metrics = await page.evaluate("""({
-                dpr: window.devicePixelRatio || 1,
-                chromeHeight: Math.max(0, window.outerHeight - window.innerHeight)
-            })""")
-            dpr = max(float(metrics.get("dpr", 1.0)), 0.1)
-            scale = float(monitor.get("scale", 1.0)) or 1.0
-            margin = 24
-            width = max(320, int(
-                client["size"][0] * scale / dpr - margin / dpr
-            ))
-            height = max(320, int(
-                client["size"][1] * scale / dpr - margin / dpr -
-                float(metrics.get("chromeHeight", 0))
-            ))
-            await page.set_viewport_size({"width": width, "height": height})
-            _log.debug(
-                "session '%s': synced Hyprland viewport to %dx%d",
-                self.name, width, height,
-            )
-        except Exception as exc:
-            _log.debug(
-                "session '%s': Hyprland viewport sync skipped: %s",
-                self.name, exc,
-            )
-
-    @property
-    def _spoof(self):
-        return self.persona and self.stealth
 
     async def launch(self, playwright):
         if self._context:
@@ -690,104 +313,40 @@ class Session:
         elif running:
             raise RuntimeError(
                 f"session '{self.name}' is open in login mode, close that window first")
-        elif self.launcher == "native":
-            await self._spawn(playwright)
         else:
-            await self._launch_playwright(playwright)
+            await self._spawn(playwright)
         self._launched_at = time.time()
         self._last_activity = time.time()
         self.state = SessionState.ACTIVE
-        self._real_ua = None
-        if self.launcher == "native" and self.headless and not self.persona:
-            self._real_ua = await self._probe_real_ua()
         await self._install_routes()
-        await self._apply_persona()
         self._pages = self._context.pages[:]
         for page in self._pages:
             self._setup_page(page)
         await asyncio.gather(*(self._remember_target(p) for p in self._pages))
-        # apply the UA/client-hint override to initial pages NOW (awaited) so the first
-        # request carries the right sec-ch-ua, not racing the ensure_future in _setup_page.
-        if self._ua_params():
-            for page in self._pages:
-                await self._ua_override(page)
+
         def _on_new_page(page):
             self._pages.append(page)
             self._setup_page(page)
         self._context.on("page", _on_new_page)
-        if self._recording is not None:
-            await self._install_recorder()
         await self._find_front()
         self._start_watchdog()
         return self._context
 
-    async def _launch_playwright(self, playwright):
-        kwargs = self._launch_args()
-        if self.proxy:
-            await asyncio.to_thread(_browser._require_proxy, self.proxy.server)
-        exe = await asyncio.to_thread(_browser.find_executable, self.browser) \
-            if self.browser == "chrome" else playwright.chromium.executable_path
-        if self.persona:
-            _match_engine(self.fingerprint, await asyncio.to_thread(_browser.browser_version, exe))
-            if self.fingerprint.user_agent:
-                kwargs["user_agent"] = self.fingerprint.user_agent
-        elif self.headless:
-            kwargs["user_agent"] = _browser.real_user_agent(await asyncio.to_thread(
-                _browser.browser_version, exe))
-        if self._screen_kind() == "virtual":
-            self._vdisplay = await asyncio.to_thread(_display.VirtualDisplay(self.screen).start)
-            kwargs["env"] = self._vdisplay.apply(os.environ)
-        self._context = await playwright.chromium.launch_persistent_context(**kwargs)
-        self._owned = True
-        self._context.on("close", lambda _: self._on_browser_gone())
-        await asyncio.to_thread(_browser.publish_endpoint, self.profile_dir, self._debug_port)
-
     def spawn_options(self, *, restore=True):
         """Keyword arguments for browser.spawn() that reproduce this session's setup."""
-        fp = self.fingerprint
-        kw = {
-            "browser": self.browser,
-            "headless": self.headless,
-            "restore": restore,
-            "ignore_https_errors": self.ignore_https_errors,
-        }
-        if not self.headless:
+        kw = {"browser": self.browser, "headless": self.headless, "restore": restore}
+        if self.headless:
+            kw["window_size"] = _HEADLESS_SCREEN
+            kw["screen"] = _HEADLESS_SCREEN
+        else:
             kw["window_class"] = self._window_class()
-            kw["maximize"] = not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
-            kw["display"] = self._screen_kind() or "real"
-            kw["screen_size"] = self.screen
         if self.proxy:
             kw["proxy"] = self.proxy.server
             kw["proxy_bypass"] = self.proxy.bypass
             kw["strict_proxy"] = self.strict_proxy
         elif self._net_proxy:
             kw["proxy"] = self._net_proxy.url
-            kw["strict_proxy"] = True  # loopback through it too, and none of chromium's own traffic
-        extra, env = [], {}
-        if fp.disable_webrtc:
-            extra.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
-        if self.persona:
-            if fp.user_agent:
-                _match_engine(fp, _browser.browser_version(_browser.find_executable(self.browser)))
-                kw["user_agent"] = fp.user_agent
-            kw["lang"] = fp.locale
-            if self.headless:
-                kw["window_size"] = (fp.viewport_width, fp.viewport_height)
-                kw["screen"] = (fp.screen_width, fp.screen_height)
-                kw["touch"] = fp.has_touch or fp.is_mobile
-            if fp.device_scale_factor and fp.device_scale_factor != 1.0:
-                extra.append(f"--force-device-scale-factor={fp.device_scale_factor}")
-            if fp.color_scheme == "dark":
-                extra.append("--force-dark-mode")
-            if fp.timezone and sys.platform != "win32":
-                env["TZ"] = fp.timezone
-        elif self.headless:
-            kw["window_size"] = (fp.viewport_width, fp.viewport_height)
-            kw["screen"] = (fp.screen_width, fp.screen_height)
-        if "TZ" not in env and (zone := _tz.host_timezone()):
-            env["TZ"] = zone  # WSL on UTC: report the zone Windows knows, as the IP's location implies
-        kw["extra"] = extra
-        kw["env"] = env
+            kw["strict_proxy"] = True  # loopback through it too
         return kw
 
     async def _spawn(self, playwright, *, restore=True):
@@ -806,6 +365,14 @@ class Session:
             self.headless = info["headless"]
         self._browser.on("disconnected", lambda _: self._on_browser_gone())
         await self._watch_downloads()
+        if self.ignore_https_errors:
+            await self._browser_cdp_send("Security.setIgnoreCertificateErrors", {"ignore": True})
+
+    async def _browser_cdp_send(self, method, params=None):
+        """A browser-level DevTools command on the session's kept browser CDP session."""
+        if self._browser_cdp is None:
+            self._browser_cdp = await self._browser.new_browser_cdp_session()
+        return await self._browser_cdp.send(method, params or {})
 
     @property
     def download_dir(self):
@@ -860,28 +427,6 @@ class Session:
         except Exception as exc:
             self.events.emit("download", state="canceled", error=str(exc), **info)
 
-    async def _apply_persona(self):
-        if not self.persona:
-            return
-        fp = self.fingerprint
-        from .coherence import enforce
-        for issue in enforce(fp, name=self.name):
-            _log.warning("session '%s': coherence %s: %s", self.name, issue.layer, issue.message)
-        if self._spoof:
-            from .stealth import apply_stealth
-            seed = int.from_bytes(self.name.encode()[:4].ljust(4, b'\0'), 'big')
-            await apply_stealth(self._context, fingerprint=fp, seed=seed, headless=self.headless)
-        elif fp.platform:
-            await self._context.add_init_script(
-                f"Object.defineProperty(navigator, 'platform', {{configurable: true, get: () => '{fp.platform}'}})"
-            )
-        if self.launcher == "native":
-            headers = {**self._client_hint_headers(), **(fp.extra_headers or {})}
-            if headers:
-                await self._context.set_extra_http_headers(headers)
-            if fp.geolocation:
-                await self._context.grant_permissions(["geolocation"])
-                await self._context.set_geolocation(fp.geolocation)
 
     def _on_browser_gone(self):
         """Window closed / browser exited outside our control: drop refs, keep the profile."""
@@ -915,100 +460,13 @@ class Session:
         page.on("download", lambda d, p=page: asyncio.ensure_future(self._on_pw_download(p, d)))
         page.on("popup", lambda popup, opener=page: self._follow_popup(opener, popup))
         page.on("crash", lambda p: self.events.emit("crash", tab=self._tab(p), url=p.url))
-        page.on("framenavigated", self._on_navigated)
         page.on("request", self._saw_host)
         page.on("close", lambda p: self._on_page_closed(p))
-        page.on("domcontentloaded", lambda p: self._remark(p))
         if self.headless:
             self._claim(page)
         asyncio.ensure_future(self._remember_target(page))
-        # match sec-ch-ua client-hints to the fingerprint (no HeadlessChrome leak)
-        if self._ua_params():
-            self._ua_override(page)
         self._track_websockets(page)
-        self._watch_hyprland_viewport(page)
 
-    def _ua_params(self):
-        """Network.setUserAgentOverride params for this session's pages, or None for no override."""
-        if self._spoof and self.fingerprint.user_agent:
-            return _ua_override_params(self.fingerprint)
-        return getattr(self, "_real_ua", None)
-
-    async def _probe_real_ua(self):
-        """The browser's own identity, for headless pages.
-
-        Headless chromium leaves HeadlessChrome out of its user agent only through the
-        --user-agent switch, and that switch blanks the high-entropy client hints a real
-        Chrome always reports (full version list, architecture, bitness). Read the brands
-        from a throwaway secure page, then give every page those values back through CDP.
-        """
-        version = self._browser.version
-        cache = os.path.join(self.profile_dir, _UA_CACHE)
-        with contextlib.suppress(OSError, ValueError):
-            with open(cache) as f:
-                seen = json.load(f)
-            if seen.get("version") == version and seen.get("brands"):
-                return _real_ua_params(seen["ua"], seen["brands"], seen["platform"], version)
-        if not self._owned:
-            return None  # never open a tab in a browser someone else is using; its starter cached this
-        seen = await self._read_identity()
-        if not seen or not seen.get("brands"):
-            return None
-        with contextlib.suppress(OSError):
-            with open(cache, "w") as f:
-                json.dump({**seen, "version": version}, f)
-        return _real_ua_params(seen["ua"], seen["brands"], seen["platform"], version)
-
-    async def _read_identity(self):
-        """{"ua", "brands", "platform"} as a throwaway secure page reports them, or None."""
-        page = await self._context.new_page()
-        try:
-            await page.route("https://hutch.invalid/**", lambda route: route.fulfill(
-                body="<!doctype html><title>hutch</title>", content_type="text/html"))
-            await page.goto("https://hutch.invalid/", wait_until="domcontentloaded", timeout=10000)
-            return await page.evaluate(_IDENTITY_JS)
-        except Exception as exc:
-            _log.debug("session '%s': client-hint probe failed: %s", self.name, exc)
-            return None
-        finally:
-            with contextlib.suppress(Exception):
-                await page.close()
-
-    def _ua_override(self, page):
-        """The page's one override task, started on first call; await it before the page's first
-        request so that request already carries the persona's client hints."""
-        task = getattr(page, "_hutch_ua_task", None)
-        if task is None:
-            task = asyncio.ensure_future(self._apply_ua_override(page))
-            page._hutch_ua_task = task
-        return task
-
-    async def _apply_ua_override(self, page):
-        """Pin the UA + sec-ch-ua client-hints + Accept-Language at the network layer via
-        CDP so they agree with the fingerprint. Idempotent per page."""
-        if getattr(page, "_hutch_ua_overridden", False):
-            return
-        try:
-            cdp = await page.context.new_cdp_session(page)
-            await cdp.send("Network.setUserAgentOverride", self._ua_params())
-            # keep the CDP session ATTACHED — detaching reverts the override, re-leaking
-            # HeadlessChrome. Store it on the page so it lives as long as the page does.
-            page._hutch_ua_cdp = cdp
-            page._hutch_ua_overridden = True
-        except Exception as exc:
-            if _is_disconnect(exc):
-                return
-            _log.warning("session '%s': UA client-hint override failed: %s", self.name, exc)
-
-    def _watch_hyprland_viewport(self, page):
-        if getattr(page, "_hutch_hyprland_viewport_watched", False):
-            return
-
-        def resync_after_load():
-            asyncio.create_task(self._sync_hyprland_viewport(page))
-
-        page.on("load", resync_after_load)
-        page._hutch_hyprland_viewport_watched = True
 
     def _track_websockets(self, page):
         """Hook WebSocket events on a page for protocol analysis.
@@ -1194,8 +652,6 @@ class Session:
         # _on_new_page handler (registered in launch()) appends the page
         # to self._pages and calls _setup_page -- no explicit append here
         page = await self._context.new_page()
-        if self._ua_params():
-            await self._ua_override(page)  # before the caller's first goto, not racing it
         self._focus = page
         self._claim(page)
         self._last_activity = time.time()
@@ -1205,10 +661,6 @@ class Session:
         tid = self._target_ids.get(page) if page is not None else None
         if tid:
             self._release(tid)
-        # playwright-launched windows linger with zero tabs; native chromium exits by itself
-        if (self.launcher == "playwright" and not self.headless and not self._closing
-                and self._context and not any(not p.is_closed() for p in self._pages)):
-            asyncio.ensure_future(self.close())
 
     def _follow_popup(self, opener, popup):
         if self._focus is None or self._focus is opener:
@@ -1299,115 +751,13 @@ class Session:
     def _secret(value, page):
         return _secrets.resolve(value, page.url)
 
-    async def start_recording(self):
-        """Record clicks, fills, keys and navigations in every tab, human or agent, until stop_recording."""
-        if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
-        page = self._active_page()
-        self._recording = {"version": 1, "start": page.url if page else None, "steps": []}
-        self._recording_scrub = {}
-        await self._install_recorder()
-        return {"recording": True, "start": self._recording["start"]}
-
-    async def _install_recorder(self):
-        if not self._recorder_installed:
-            await self._context.expose_binding("__hutch_record", self._on_record)
-            await self._context.add_init_script(_recorder.SCRIPT)
-            self._recorder_installed = True
-        for p in self._pages:
-            if not p.is_closed():
-                try:
-                    await p.evaluate(_recorder.SCRIPT, **_driver.main_world(p))
-                except Exception:
-                    pass
-
-    def stop_recording(self):
-        recording, self._recording = self._recording, None
-        if recording is None:
-            raise RuntimeError("not recording")
-        for step in recording["steps"]:
-            step.pop("t", None)
-        return json.loads(_secrets.scrub(json.dumps(recording), self._recording_scrub))
-
-    def _on_record(self, source, step):
-        if self._recording is None:
-            return
-        url = source["frame"].url if source.get("frame") else ""
-        if step.get("action") == "fill":
-            raw = step.get("value", "")
-            secret = _secrets.placeholder_for(raw) or ("{{password}}" if step.get("password") else None)
-            if secret:
-                step["value"] = secret
-                self._recording_scrub[raw] = secret
-        step.pop("password", None)
-        step["url"] = url
-        step["t"] = time.time()
-        _recorder.add_step(self._recording, step)
-
-    def _on_navigated(self, frame):
-        rec = self._recording
-        if rec is None or frame.parent_frame is not None or frame.url.startswith("about:"):
-            return
-        last = rec["steps"][-1] if rec["steps"] else None
-        if last and last.get("url") == frame.url:
-            return
-        caused = last and last["action"] in ("click", "press") and time.time() - last.get("t", 0) < 3
-        rec["steps"].append({"action": "wait_url" if caused else "goto", "url": frame.url})
-
-    async def replay(self, recording, *, timeout=15000):
-        """Run a recording (dict or path) on the active tab; {{name}} values come from the vault."""
-        rec = _recorder.load(recording)
-        page = self._require_page()
-        done, before = 0, set(self._hosts)
-        try:
-            if rec.get("start") and page.url != rec["start"]:
-                await page.goto(rec["start"])
-            for step in rec["steps"]:
-                page = self._require_page()
-                await self._replay_step(page, step, timeout)
-                done += 1
-        except Exception as exc:
-            message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-            return {"ok": False, "done": done, "failed": rec["steps"][done] if done < len(rec["steps"]) else None,
-                    "error": message, "hosts": sorted(set(self._hosts) - before)}
-        return {"ok": True, "done": done, "url": self._require_page().url,
-                "hosts": sorted(set(self._hosts) - before)}
-
-    async def _replay_step(self, page, step, timeout):
-        a, sel = step["action"], step.get("selector")
-        if a == "goto":
-            await page.goto(step["url"])
-        elif a == "wait_url":
-            if step.get("not"):
-                await page.wait_for_url(lambda u: step["not"] not in u, timeout=timeout)
-            elif "*" in step["url"]:
-                await page.wait_for_url(step["url"], timeout=timeout)
-            else:
-                want = step["url"].split("?")[0].split("#")[0]
-                await page.wait_for_url(lambda u: u.split("?")[0].split("#")[0] == want, timeout=timeout)
-        elif a == "wait":
-            await page.wait_for_selector(sel, state="visible", timeout=step.get("timeout", timeout))
-        elif a == "click":
-            await page.click(sel, timeout=timeout)
-        elif a == "fill":
-            await page.fill(sel, self._secret(step["value"], page), timeout=timeout)
-        elif a == "press":
-            await page.press(sel, step["key"], timeout=timeout)
-        elif a == "select":
-            await page.select_option(sel, step["value"], timeout=timeout)
-        elif a in ("check", "uncheck"):
-            await getattr(page, a)(sel, timeout=timeout)
-        elif a == "upload":
-            raise RuntimeError(f"upload step needs files: {step.get('files')}")
 
     # --- login health ---
 
-    def set_auth(self, probe, *, expect=None, login=None):
+    def set_auth(self, probe, *, expect=None):
         """How to tell this identity is logged in: probe is a url only a logged-in user gets
-        (e.g. /api/me), expect optional text it must contain, login a recording that logs in
-        (kept from before when not given)."""
-        login = os.path.abspath(login) if login else (self.auth or {}).get("login")
-        self.auth = {"probe": probe, "expect": expect, "login": login, "last": None}
+        (e.g. /api/me), expect optional text it must contain."""
+        self.auth = {"probe": probe, "expect": expect, "last": None}
         self._save_meta()
         return self.auth
 
@@ -1450,6 +800,7 @@ class Session:
         """Pick a login probe from captured traffic: a GET that answers this session and refuses
         nobody (401/403, or a redirect to a login page). Saved as the probe unless save=False."""
         from urllib.parse import urlparse
+
         from .authz import _STATIC, _send
         if not self.context:
             raise RuntimeError(f"session '{self.name}' has no traffic capture")
@@ -1479,22 +830,6 @@ class Session:
                 return {"probe": e.url, "why": why}
         return None
 
-    async def keep_alive(self):
-        """Check the login and, when it lapsed, replay the login recording in a spare tab."""
-        last = await self.auth_check()
-        if last["state"] != "out" or not self.auth.get("login"):
-            return {**last, "relogin": None}
-        page = await self._context.new_page()
-        focus = self._focus
-        self._focus = page
-        try:
-            result = await self.replay(self.auth["login"])
-        finally:
-            self._focus = focus
-            with contextlib.suppress(Exception):
-                await page.close()
-        after = await self.auth_check()
-        return {**after, "relogin": result}
 
     def arm_dialog(self, accept=True, text=None):
         """Answer the next dialog on an agent tab this way (once), instead of the policy."""
@@ -1553,44 +888,18 @@ class Session:
             json.dump({"owner": self._owner, "pid": os.getpid(), "session": self.name,
                        "since": time.time()}, f)
         self._leased[tid] = page
-        if not self.headless:
-            asyncio.ensure_future(self._mark(page, True))
         return True
 
     def _release(self, tid):
-        page = self._leased.pop(tid, None)
+        self._leased.pop(tid, None)
         if self._holder(tid) == "me":
             with contextlib.suppress(OSError):
                 os.remove(self._lease_file(tid))
-        if page is not None and not page.is_closed() and not self.headless:
-            asyncio.ensure_future(self._mark(page, False))
 
     def _release_all(self):
         for tid in list(self._leased):
             self._release(tid)
 
-    async def _mark(self, page, on):
-        """A small badge on tabs an agent drives, so the human can tell them apart."""
-        with contextlib.suppress(Exception):
-            if on:
-                await page.evaluate(_BADGE_JS)
-            else:
-                await page.evaluate("document.getElementById('__hutch_agent')?.remove()")
-
-    def _remark(self, page):
-        if not self.headless and page in self._leased.values():
-            asyncio.ensure_future(self._mark(page, True))
-
-    async def _unmarked(self, page, shoot):
-        """Run a screenshot without the badge in it."""
-        marked = not self.headless and page in self._leased.values()
-        if marked:
-            await self._mark(page, False)
-        try:
-            return await shoot()
-        finally:
-            if marked:
-                await self._mark(page, True)
 
     def release_tab(self, index=None):
         """Let other agents drive this tab (the active one by default)."""
@@ -1736,7 +1045,6 @@ class Session:
                 if attempt >= retries:
                     raise
                 _log.warning("session '%s': %s did not load (%s), trying again", self.name, url, exc)
-        await self._sync_hyprland_viewport(page)
         return await self.page_state()
 
     @_retry_on_disconnect
@@ -1884,7 +1192,7 @@ class Session:
         page = self._active_page()
         if page:
             try:
-                return await self._unmarked(page, lambda: page.screenshot(**kwargs))
+                return await page.screenshot(**kwargs)
             except Exception as exc:
                 if not _is_disconnect(exc):
                     raise
@@ -1962,7 +1270,7 @@ class Session:
                  if b["x"] < size[0] and b["y"] < size[1] and b["x"] + b["w"] > 0 and b["y"] + b["h"] > 0]
         await page.evaluate(_ANNOTATE_JS, items)
         try:
-            image = await self._unmarked(page, lambda: page.screenshot(path=path))
+            image = await page.screenshot(path=path)
         finally:
             await page.evaluate("document.getElementById('__hutch_annotations')?.remove()")
         legend = "\n".join(f'{b["ref"]} {b["role"]} "{b["name"]}"'.replace(' ""', "") for b in items)
@@ -2486,22 +1794,6 @@ class Session:
         await page.set_content(html, wait_until=wait_until)
         return await self.page_state()
 
-    async def set_viewport_size(self, width, height):
-        page = self._require_page()
-        await page.set_viewport_size({"width": width, "height": height})
-        return {"width": width, "height": height}
-
-    async def emulate_media(self, *, media=None, color_scheme=None,
-                            reduced_motion=None):
-        page = self._require_page()
-        kwargs = {}
-        if media is not None:
-            kwargs["media"] = media
-        if color_scheme is not None:
-            kwargs["color_scheme"] = color_scheme
-        if reduced_motion is not None:
-            kwargs["reduced_motion"] = reduced_motion
-        await page.emulate_media(**kwargs)
 
     async def bring_to_front(self):
         page = self._require_page()
@@ -2525,40 +1817,9 @@ class Session:
             kwargs["content"] = content
         await page.add_style_tag(**kwargs)
 
-    async def add_init_script(self, script):
-        if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
-        await self._context.add_init_script(script)
-
-    async def expose_function(self, name, callback):
-        if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
-        await self._context.expose_function(name, callback)
 
     # --- context-level ---
 
-    async def set_offline(self, offline):
-        if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
-        await self._context.set_offline(offline)
-
-    async def set_geolocation(self, latitude, longitude, *, accuracy=None):
-        if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
-        geo = {"latitude": latitude, "longitude": longitude}
-        if accuracy is not None:
-            geo["accuracy"] = accuracy
-        await self._context.set_geolocation(geo)
-
-    async def grant_permissions(self, permissions):
-        if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
-        await self._context.grant_permissions(permissions)
-
-    async def clear_permissions(self):
-        if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
-        await self._context.clear_permissions()
 
     # --- tracing ---
 
@@ -2780,9 +2041,7 @@ class Session:
         self._last_activity = time.time()
         if forbids_bypass is None:
             forbids_bypass = str(self.tags.get("forbids_bypass", "")).lower() in ("1", "true", "yes")
-        running = _browser.status(self.profile_dir) if self._owned else None
-        xdisplay = (running or {}).get("display") or (self._vdisplay.display if self._vdisplay else None)
-        surf = self._challenge_surface(page, xdisplay)
+        surf = _challenge.surface(page)
         try:
             result = await _challenge.clear(
                 surf, timeout=timeout, forbids_bypass=forbids_bypass,
@@ -2792,8 +2051,6 @@ class Session:
         self.challenge = {**result, "at": round(time.time())}
         return result
 
-    def _challenge_surface(self, page, xdisplay):
-        return _challenge.surface(page, xdisplay)
 
     async def await_human(self, reason="challenge", *, until=None, timeout=600, poll=2.0,
                           screenshot=True, artifacts=None):
@@ -2816,7 +2073,7 @@ class Session:
         {"url": substring}.
 
         Nothing here answers a challenge. A person does that in the window, or in
-        ``hutch view NAME`` when the browser is headless.
+        ``hutch headed NAME`` when the browser is headless.
         """
         from hutch import handoff as _handoff
         check, needed = _handoff.condition(until)
@@ -2843,7 +2100,7 @@ class Session:
             "started": round(started, 3),
             "timeout": timeout,
             "headless": self.headless,
-            "how": (f"hutch view {self.name}" if self.headless else "the browser window")
+            "how": (f"hutch headed {self.name}" if self.headless else "the browser window")
                    + f", then hutch resume {self.name} (or let it notice)",
             "pid": os.getpid(),
         }
@@ -3003,21 +2260,8 @@ class Session:
     async def set_extra_headers(self, headers):
         if not self._context:
             raise RuntimeError(f"session '{self.name}' not launched")
-        await self._context.set_extra_http_headers({**self._client_hint_headers(), **headers})
+        await self._context.set_extra_http_headers(headers)
 
-    def _client_hint_headers(self):
-        """The persona's low-entropy client hints as context-wide headers, for native sessions.
-        Playwright sets these on a new tab before it starts, so a popup's first request already
-        agrees with the persona; the per-tab CDP override (which also covers JS) lands just after.
-        Trade-off: they also go to plain-http sites, where Chrome itself sends none."""
-        if self.launcher != "native" or not (self._spoof and self.fingerprint.user_agent):
-            return {}
-        md = _ua_override_params(self.fingerprint)["userAgentMetadata"]
-        return {
-            "sec-ch-ua": ", ".join(f'"{b["brand"]}";v="{b["version"]}"' for b in md["brands"]),
-            "sec-ch-ua-mobile": "?1" if md["mobile"] else "?0",
-            "sec-ch-ua-platform": f'"{md["platform"]}"',
-        }
 
     async def clear_intercepts(self):
         if self._context:
@@ -3046,9 +2290,6 @@ class Session:
 
     async def _teardown(self, *, keep_browser=False, clear_capture=True):
         self._closing = True
-        if not self.headless and self._leased:
-            await asyncio.gather(*(self._mark(p, False) for p in self._leased.values()),
-                                 return_exceptions=True)
         self._release_all()
         try:
             self._stop_watchdog()
@@ -3082,7 +2323,6 @@ class Session:
             self._agent_pages = weakref.WeakSet()
             self._target_ids = weakref.WeakKeyDictionary()
             self._seen = weakref.WeakKeyDictionary()
-            self._recorder_installed = False
             self._front = None
             self._launched_at = None
             if clear_capture and self.context:
@@ -3091,10 +2331,6 @@ class Session:
                 self.state = SessionState.HIBERNATED
             if not keep_browser:
                 await self._stop_net_proxy()
-                if self._vdisplay:
-                    await asyncio.to_thread(self._vdisplay.stop)
-                    self._vdisplay = None
-                await asyncio.to_thread(_browser.reap_display, self.profile_dir)
         finally:
             self._closing = False
 
@@ -3110,56 +2346,6 @@ class Session:
             return
         await self._teardown(keep_browser=True)
 
-    async def set_headless(self, headless, playwright=None):
-        """Relaunch the same profile headed or headless; tabs and session state carry over."""
-        playwright = playwright or self._playwright
-        if self.is_alive and self.headless == headless:
-            return self.status()
-        if self.launcher == "external":
-            raise RuntimeError("an attached external browser cannot be relaunched by hutch")
-        carry = None
-        if self.is_alive and self.launcher != "native":
-            carry = await self._carry_state()
-        if self.is_alive:
-            await self._teardown(keep_browser=False, clear_capture=False)
-        elif _browser.status(self.profile_dir):
-            await _browser.stop(self.profile_dir)
-        self.headless = headless
-        self._save_meta()
-        await self.launch(playwright)
-        if carry:
-            await self._restore_state(carry)
-        return self.status()
-
-    async def _carry_state(self):
-        cookies = [c for c in await self._context.cookies() if c.get("expires", -1) == -1]
-        tabs = []
-        for p in self._pages:
-            if p.is_closed() or not p.url.startswith("http"):
-                continue
-            try:
-                store = await p.evaluate(
-                    "() => Object.fromEntries(Object.keys(sessionStorage).map(k => [k, sessionStorage.getItem(k)]))")
-            except Exception:
-                store = {}
-            tabs.append({"url": p.url, "session_storage": store})
-        return {"cookies": cookies, "tabs": tabs}
-
-    async def _restore_state(self, carry):
-        if carry["cookies"]:
-            await self._context.add_cookies(carry["cookies"])
-        blank = [p for p in self._pages if not p.is_closed() and p.url in ("about:blank", "")]
-        for tab in carry["tabs"]:
-            page = blank.pop(0) if blank else await self._context.new_page()
-            try:
-                await page.goto(tab["url"], wait_until="domcontentloaded")
-                if tab["session_storage"]:
-                    await page.evaluate(
-                        "s => { for (const [k, v] of Object.entries(s)) sessionStorage.setItem(k, v) }",
-                        tab["session_storage"])
-                    await page.reload(wait_until="domcontentloaded")
-            except Exception as exc:
-                _log.warning("session '%s': could not restore %s: %s", self.name, tab["url"], exc)
 
     @property
     def is_alive(self):
@@ -3191,7 +2377,6 @@ class Session:
             "uptime_s": round(self.uptime),
             "proxy": self.proxy.server if self.proxy else "direct",
             "headless": self.headless,
-            "fingerprint": f"{self.fingerprint.viewport_width}x{self.fingerprint.viewport_height}",
             "profile_dir": self.profile_dir,
             "tags": self.tags,
             "state": state,
@@ -3199,11 +2384,9 @@ class Session:
             "waiting": waiting,
             "launcher": self.launcher,
             "browser": self.browser,
-            "persona": self.persona,
             "driver": self.driver,
             "block_private": self.block_private,
             "humanize": self.humanize,
-            "display": self.display,
             "nav_timeout": self.nav_timeout,
             "challenge": self.challenge["status"] if self.challenge else None,
             "owned": self._owned if self.is_alive else None,
@@ -3215,14 +2398,3 @@ class Session:
         state = "alive" if self.is_alive else "closed"
         proxy = self.proxy.server if self.proxy else "direct"
         return f"<Session '{self.name}' {state} proxy={proxy}>"
-
-
-def session_class(driver):
-    """The Session class a driver runs on: the Playwright-shaped one, or ``CdpSession`` for ``cdp``."""
-    if driver == "cdp":
-        from .cdpsession import CdpSession
-        return CdpSession
-    if driver == "camoufox":
-        from .camoufoxsession import CamoufoxSession
-        return CamoufoxSession
-    return Session

@@ -1,14 +1,13 @@
 import asyncio
 import os
 import shutil
+
 import pytest
 import pytest_asyncio
+
 from hutch.pool import Pool
-from hutch.server import HutchDaemon
-from hutch.client import HutchClient
 
 _TEST_BASE = os.path.expanduser("~/.hutch/test-actions-profiles")
-_TEST_SOCK = os.path.expanduser("~/.hutch/test-actions.sock")
 
 _FORM_PAGE = """data:text/html,
 <html><body>
@@ -46,33 +45,6 @@ async def pool():
     await p.stop()
     if os.path.isdir(_TEST_BASE):
         shutil.rmtree(_TEST_BASE)
-
-
-@pytest_asyncio.fixture
-async def daemon():
-    if os.path.isdir(_TEST_BASE):
-        shutil.rmtree(_TEST_BASE)
-    os.makedirs(_TEST_BASE, exist_ok=True)
-    d = HutchDaemon(
-        base_dir=_TEST_BASE, max_sessions=5,
-        idle_timeout=0, sock_path=_TEST_SOCK)
-    await d.start()
-    yield d
-    await d.stop()
-    if os.path.isdir(_TEST_BASE):
-        shutil.rmtree(_TEST_BASE)
-    for name in ("act-rpc", "act-rpc2", "act-rpc3", "act-rpc4"):
-        p = os.path.join(os.path.expanduser("~/.hutch/artifacts"), name)
-        if os.path.isdir(p):
-            shutil.rmtree(p)
-
-
-@pytest_asyncio.fixture
-async def client(daemon):
-    c = HutchClient(sock_path=_TEST_SOCK)
-    await c.connect()
-    yield c
-    await c.close()
 
 
 @pytest.mark.asyncio
@@ -199,38 +171,3 @@ class TestCookiesAndStorage:
             pytest.skip("sessionStorage not available on data: URLs")
 
 
-@pytest.mark.asyncio
-class TestActionsViaRPC:
-
-    async def test_fill_and_click_rpc(self, client):
-        s = await client.create("act-rpc")
-        await s.goto(_FORM_PAGE)
-        await asyncio.sleep(0.2)
-        await s.fill("#user", "rpc-user")
-        state = await s.click("#submit-btn")
-        assert "url" in state
-
-    async def test_type_rpc(self, client):
-        s = await client.create("act-rpc2")
-        await s.goto(_FORM_PAGE)
-        await asyncio.sleep(0.2)
-        state = await s.type_text("#user", "typed")
-        assert "url" in state
-
-    async def test_select_option_rpc(self, client):
-        s = await client.create("act-rpc3")
-        await s.goto(_FORM_PAGE)
-        await asyncio.sleep(0.2)
-        state = await s.select_option("#role", "admin")
-        assert "url" in state
-
-    async def test_storage_rpc(self, client):
-        s = await client.create("act-rpc4")
-        await s.goto(_FORM_PAGE)
-        await asyncio.sleep(0.2)
-        try:
-            await s.set_storage("key1", "val1")
-            store = await s.storage()
-            assert store["localStorage"].get("key1") == "val1"
-        except Exception:
-            pytest.skip("localStorage not available on data: URLs")

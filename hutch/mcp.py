@@ -17,7 +17,6 @@ import asyncio
 import base64
 import json
 import logging
-import time
 from dataclasses import asdict
 
 log = logging.getLogger(__name__)
@@ -26,7 +25,7 @@ log = logging.getLogger(__name__)
 def create_mcp_server():
     """Create an MCP server wrapping Hutch session primitives."""
     from mcp.server import Server
-    from mcp.types import Tool, TextContent, ImageContent
+    from mcp.types import TextContent, Tool
 
     server = Server("hutch")
     _pool = None
@@ -102,7 +101,6 @@ def create_mcp_server():
             "pages": s.page_count,
             "headless": s.headless,
             "proxy": s.proxy.server if s.proxy else None,
-            "fingerprint": f"{s.fingerprint.viewport_width}x{s.fingerprint.viewport_height}",
             "tags": s.tags,
             "launcher": s.launcher,
             "browser": s.browser,
@@ -140,20 +138,18 @@ def create_mcp_server():
             Tool(
                 name="hutch_sessions",
                 description=(
-                    "Manage browser sessions. Actions: list (default), create, close, destroy, "
-                    "attach (join a browser hutch did not start: target chrome|brave|edge|port|url), "
-                    "detach (disconnect, leave it running), headed / headless (relaunch the same "
-                    "profile on/off screen; tabs, cookies and sessionStorage carry over), "
-                    "view (live view URL the human opens to watch and take over without a relaunch). "
-                    "A session the human opened with 'hutch browse' is joined automatically."
+                    "Manage browser sessions: real Google Chrome on a persistent profile, launched as a "
+                    "normal process. Actions: list (default), create, close, destroy, attach (join a "
+                    "browser hutch did not start: target chrome|brave|edge|port|url), detach (disconnect, "
+                    "leave it running). A session the human opened with 'hutch browse' is joined "
+                    "automatically."
                 ),
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["list", "create", "close", "destroy",
-                                     "attach", "detach", "headed", "headless", "view"],
+                            "enum": ["list", "create", "close", "destroy", "attach", "detach"],
                             "default": "list",
                             "description": "Operation to perform",
                         },
@@ -163,8 +159,8 @@ def create_mcp_server():
                         },
                         "headless": {
                             "type": "boolean",
-                            "default": True,
-                            "description": "Run headless (create only)",
+                            "default": False,
+                            "description": "Run without a window (create only); headed is the default",
                         },
                         "browser": {
                             "type": "string",
@@ -178,16 +174,6 @@ def create_mcp_server():
                             "type": "string",
                             "description": "Proxy URL e.g. http://127.0.0.1:8080 (create only)",
                         },
-                        "preset": {
-                            "type": "string",
-                            "description": "Fingerprint preset name (create only)",
-                        },
-                        "program": {
-                            "type": "string",
-                            "description": "Name that seeds a deterministic fingerprint (create only)",
-                        },
-                        "locale": {"type": "string", "description": "Locale override (create only)"},
-                        "timezone": {"type": "string", "description": "Timezone override (create only)"},
                         "ignore_https_errors": {
                             "type": "boolean",
                             "default": False,
@@ -210,23 +196,12 @@ def create_mcp_server():
                             "description": "Move, click, type and scroll with a person's timing "
                                            "instead of teleporting (create only)",
                         },
-                        "display": {
-                            "type": "string",
-                            "enum": ["auto", "real", "virtual"],
-                            "default": "auto",
-                            "description": "Headed browsers only: real opens on the desktop, virtual runs on a "
-                                           "private 1920x1080 Xvfb screen no window manager can resize "
-                                           "(create only)",
-                        },
                         "driver": {
                             "type": "string",
-                            "enum": ["playwright", "patchright", "cdp", "camoufox"],
-                            "default": "playwright",
-                            "description": "patchright leaves no CDP traces for bot detectors, "
-                                           "but shows no console messages. cdp is Hutch's own DevTools "
-                                           "client with no automation library: same clean traces, no "
-                                           "routing, mocking, request capture or aria snapshots. camoufox "
-                                           "is an experimental Firefox (create only)",
+                            "enum": ["patchright", "playwright"],
+                            "default": "patchright",
+                            "description": "patchright (default) leaves no CDP traces for bot detectors, "
+                                           "but shows no console messages (create only)",
                         },
                         "nav_timeout": {
                             "type": "integer",
@@ -619,7 +594,7 @@ def create_mcp_server():
                 description=(
                     "Run any session command by name when no dedicated hutch tool covers it: "
                     "low-level mouse/keyboard, cookies, headers, frames, storage, tracing, pdf, "
-                    "geolocation, media emulation, start_recording / stop_recording / replay and more. "
+                    "raw DevTools commands (cdp_send) and more. "
                     "command='help' lists every command with its signature; args are keyword arguments "
                     "by parameter name. Values like {{name}} in fill/type are typed from the human's "
                     "secret vault; secret values never appear in results."
@@ -679,7 +654,7 @@ def create_mcp_server():
                     "until=\"challenge\" (no challenge page or unanswered widget left on the tab), "
                     "until_gone / until_visible (a selector), until_url (a substring). Tell the "
                     "person what to do before calling; a headless session is shown with "
-                    "`hutch view NAME`. action=status shows whether a session is waiting; "
+                    "`hutch headed NAME`. action=status shows whether a session is waiting; "
                     "action=resume carries on."
                 ),
                 inputSchema={
@@ -719,7 +694,7 @@ def create_mcp_server():
                 for c in result]
 
     async def _dispatch(name: str, arguments: dict):
-        from mcp.types import TextContent, ImageContent
+        from mcp.types import ImageContent, TextContent
 
         # ------ hutch_sessions
         if name == "hutch_sessions":
@@ -738,22 +713,6 @@ def create_mcp_server():
                 if not sname:
                     return [TextContent(type="text", text="error: 'name' is required for create")]
 
-                fp = None
-                if arguments.get("preset"):
-                    from hutch.fingerprint import generate
-                    fp = generate(
-                        preset=arguments["preset"],
-                        locale=arguments.get("locale"),
-                        timezone=arguments.get("timezone"),
-                    )
-                elif arguments.get("program"):
-                    from hutch.fingerprint import generate_for_program
-                    fp = generate_for_program(
-                        arguments["program"],
-                        locale=arguments.get("locale"),
-                        timezone=arguments.get("timezone"),
-                    )
-
                 proxy = None
                 if arguments.get("proxy"):
                     from hutch.session import ProxyConfig
@@ -762,27 +721,19 @@ def create_mcp_server():
                 s = await pool.create(
                     sname,
                     proxy=proxy,
-                    fingerprint=fp,
-                    headless=arguments.get("headless", True),
+                    headless=arguments.get("headless", False),
                     ignore_https_errors=arguments.get("ignore_https_errors", False),
                     tags=arguments.get("tags", {}),
                     caido=arguments.get("caido", False),
                     browser=arguments.get("browser") or None,
                     block_private=arguments.get("block_private", False),
-                    driver=arguments.get("driver") or "playwright",
+                    driver=arguments.get("driver") or "patchright",
                     humanize=arguments.get("humanize", False),
-                    display=arguments.get("display") or "auto",
                     nav_timeout=arguments.get("nav_timeout"),
                 )
                 return [TextContent(type="text", text=_json(_session_info(s)))]
 
-            if action == "view":
-                sname = arguments.get("name")
-                if not sname:
-                    return [TextContent(type="text", text="error: 'name' is required for view")]
-                return [TextContent(type="text", text=await pool.view(sname))]
-
-            if action in ("attach", "detach", "headed", "headless"):
+            if action in ("attach", "detach"):
                 sname = arguments.get("name")
                 if not sname:
                     return [TextContent(type="text", text=f"error: 'name' is required for {action}")]
@@ -790,11 +741,9 @@ def create_mcp_server():
                     if not arguments.get("target"):
                         return [TextContent(type="text", text="error: 'target' is required for attach")]
                     s = await pool.attach(sname, arguments["target"])
-                elif action == "detach":
+                else:
                     s = await pool.get(sname)
                     await s.detach()
-                else:
-                    s = await pool.set_headless(sname, action == "headless")
                 info = _session_info(s)
                 if s.is_alive:
                     info["tabs"] = await s.pages()
@@ -864,7 +813,7 @@ def create_mcp_server():
         # ------ hutch_observe
         if name == "hutch_observe":
             session = await _get_session(arguments["session"])
-            if arguments.get("mode", "elements" if session.driver == "cdp" else "aria") == "aria":
+            if arguments.get("mode", "aria") == "aria":
                 snap = await session.aria_snapshot(
                     selector=arguments.get("selector"),
                     interactive=arguments.get("filter") == "interactive",

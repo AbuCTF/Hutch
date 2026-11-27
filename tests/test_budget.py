@@ -139,7 +139,3 @@ def test_gc_plans_and_removes_without_touching_running_profiles(tmp_path, monkey
     assert (base / "stopped" / "downloads" / "new.bin").exists()
     assert (arts / "s" / "notes.json").exists() and not (arts / "s" / "screenshots").exists()
     assert "freed" in capsys.readouterr().out
-
-
-def test_disk_cache_is_capped():
-    assert any(a.startswith("--disk-cache-size=") for a in browser.build_args("/p"))
