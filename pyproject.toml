@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hutch"
-version = "0.35.0"
+version = "0.36.0"
 description = "stealth browser orchestrator on real Chrome: persistent sessions, Cloudflare challenge clearing, MCP, CLI and Python API"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,7 +21,7 @@ dependencies = [
 stealth = ["playwright-stealth>=2.0"]
 mcp = ["mcp>=1.0,<2"]
 dev = ["pytest>=7.0", "pytest-asyncio>=1.0"]
-patchright = ["patchright>=1.55"]
+patchright = ["patchright==1.64.4"]
 camoufox = ["camoufox>=0.4"]
 all = ["hutch[stealth,mcp,patchright]"]
 
@@ -35,6 +35,9 @@ hutch-mcp = "hutch.mcp:main"
 
 [tool.setuptools.packages.find]
 include = ["hutch*"]
+
+[tool.setuptools.package-data]
+hutch = ["fenced_extension/*.json"]
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"

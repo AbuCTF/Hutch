@@ -19,17 +19,36 @@ at the same time.
 ### Fenced engine SPI (experimental)
 
 `hutch.engine` is a policy-blind engine boundary for security harnesses. It launches branded Chrome over
-the Patchright pipe, requires a mandatory per-session authenticated connection proxy, installs browser-wide Fetch interception before
-creating any context or page, and asks an injected authority for every HTTP request. The immutable session
+the Patchright pipe with a persistent profile and no emulated viewport. Its mandatory authenticated connection
+proxy starts held closed. The engine installs browser-wide Fetch interception, loads a static native WebSocket
+block, removes persisted web service workers, and only then opens the proxy; a setup failure is terminal and
+cannot race the first navigation. New service-worker scripts are failed at the native Fetch gate without
+replacing browser APIs or injecting page code. Every HTTP request is then submitted to the injected authority.
+The fenced extra pins Patchright 1.64.4 and filters its field-trial, background-throttling, forced-sRGB and
+feature-disable defaults (including `ThirdPartyStoragePartitioning`); `--disable-infobars` remains because an
+A/B showed that removing it exposed a 56-pixel control bar. Pipe transport keeps the single
+`AutomationControlled` mitigation. The reviewed DNR guard is loaded with
+`--enable-unsafe-extension-debugging`; a live A/B found no page-surface delta from that switch.
+The immutable session
 descriptor and canonical `EngineHello` manifest use `hutch-engine/1`; the frozen manifest fixture is kept in
 `tests/fixtures/engine_hello_v1.json`.
 
 The SPI does not make an approved target, scope, credential or mutation decision. Its current capability
-ceiling is deliberately small: health, GET/HEAD navigation, digest-only observation, bounded network metadata
+ceiling is deliberately small: health, navigation, digest-only observation, bounded network metadata
 and tab listing. It rejects TCP debugging, ambient desktop access, routing-header overrides and unsupported
-drivers. Chrome process-level background traffic may not create a page Fetch event, so fenced deployments
+drivers. `get_head_only` remains the default network mode. The separately signed `authority` mode admits only
+standard browser methods after the canonical origin check, then delegates exact CAPTCHA/challenge host, path,
+method, rate and header policy to the external authority. Service-worker scripts and unknown methods never
+reach that authority. Chrome process-level background traffic may not create a page Fetch event, so fenced deployments
 must enforce the mandatory proxy independently and fail closed there. Proxy credentials are supplied through
-the driver API, never Chrome's command line, and stripped before forwarding. Ordinary Hutch remains `local/unfenced`;
+the driver API, never Chrome's command line, and stripped before forwarding. Unmodified requests are continued
+without a CDP header override. Required program headers replace an existing field in place or append after
+Chrome's original ordered fields; dependency requests receive no session-wide marker. Verified request
+correlation IDs are bound to exact proxy endpoints before continuation, and the proxy records each already-vetted
+address cohort, staggered connection outcome and winner. DNS families are interleaved RFC-8305-style; the
+last winner is remembered per host and port for ten minutes (at most 256 entries), and every losing or late
+socket is closed. WebSockets remain denied in this release; an allow mode requires exact origin/path authority,
+revocation and separate review. Ordinary Hutch remains `local/unfenced`;
 there is no fallback from a fenced session to local mode.
 
 ### Install

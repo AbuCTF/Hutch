@@ -10,7 +10,7 @@ import pytest
 import pytest_asyncio
 
 from hutch import driver as _driver
-from hutch.netproxy import PrivateNetworkProxy, _Denied, _canonical_host
+from hutch.netproxy import PrivateNetworkProxy, _Denied, _canonical_host, _happy_order
 from hutch.pool import Pool
 
 _TEST_BASE = os.path.join(tempfile.gettempdir(), "hutch-test-netproxy-profiles")
@@ -116,6 +116,34 @@ async def test_plain_http_is_forwarded_to_the_checked_address():
 
 
 @pytest.mark.asyncio
+async def test_held_proxy_has_a_listener_but_zero_upstream_until_activation():
+    async with _Server("127.0.0.2") as server:
+        p = PrivateNetworkProxy(
+            resolver=_resolver({"public.test": [["127.0.0.2"]]}),
+            allow_ip=lambda ip: ip == "127.0.0.2")
+        await p.start(held=True)
+        try:
+            refused = await _through(
+                p, f"GET http://public.test:{server.port}/ HTTP/1.1\r\n"
+                   f"Host: public.test:{server.port}\r\n\r\n")
+            assert refused.startswith("HTTP/1.1 503")
+            assert not p.active and server.hits == 0
+            p.activate()
+            allowed = await _through(
+                p, f"GET http://public.test:{server.port}/ HTTP/1.1\r\n"
+                   f"Host: public.test:{server.port}\r\n\r\n")
+            assert allowed.startswith("HTTP/1.1 200")
+            assert p.active and server.hits == 1
+        finally:
+            await p.stop()
+
+
+def test_held_proxy_cannot_activate_before_it_is_listening():
+    with pytest.raises(RuntimeError, match="not listening"):
+        PrivateNetworkProxy().activate()
+
+
+@pytest.mark.asyncio
 async def test_rebinding_cannot_move_the_connection():
     # first answer passes the check; a second lookup would say loopback, but there is none
     async with _Server("127.0.0.2") as public, _Server("127.0.0.1") as internal:
@@ -175,9 +203,9 @@ async def test_endpoint_authority_precedes_literal_and_hostname_resolution():
         resolver=dns, allow_ip=lambda _ip: True,
         allow_endpoint=lambda host, port: (host, port) in allowed)
 
-    assert await p.vet("203.0.113.10", 443) == "203.0.113.10"
-    assert await p.vet("2001:db8::10", 443) == "2001:db8::10"
-    assert await p.vet("approved.test", 443) == "203.0.113.10"
+    assert await p.vet("203.0.113.10", 443) == ("203.0.113.10",)
+    assert await p.vet("2001:db8::10", 443) == ("2001:db8::10",)
+    assert await p.vet("approved.test", 443) == ("203.0.113.10",)
     assert dns.calls == ["approved.test"]
 
     for host in ("203.0.113.10", "2001:db8::10", "approved.test"):
@@ -197,12 +225,149 @@ async def test_endpoint_authority_canonicalizes_ipv6_and_mapped_ipv4():
     p = PrivateNetworkProxy(
         allow_ip=lambda _ip: True, fenced=True,
         allow_endpoint=lambda host, port: (host, port) in allowed)
-    assert await p.vet("2001:0DB8:0:0:0:0:0:10", 443) == "2001:db8::10"
-    assert await p.vet("::ffff:203.0.113.10", 443) == "203.0.113.10"
+    assert await p.vet("2001:0DB8:0:0:0:0:0:10", 443) == ("2001:db8::10",)
+    assert await p.vet("::ffff:203.0.113.10", 443) == ("203.0.113.10",)
     for host in ("2001:0db8:0:0::10", "::FFFF:CB00:710A"):
         with pytest.raises(_Denied):
             await p.vet(host, 8443)
     assert _canonical_host("APPROVED.TEST.") == "approved.test"
+
+
+def test_happy_eyeballs_order_interleaves_and_honours_family_memory():
+    addresses = ["2001:db8::1", "2001:db8::2", "203.0.113.1", "2001:db8::3"]
+    assert _happy_order(addresses) == [
+        "2001:db8::1", "203.0.113.1", "2001:db8::2", "2001:db8::3"]
+    assert _happy_order(addresses, 4) == [
+        "203.0.113.1", "2001:db8::1", "2001:db8::2", "2001:db8::3"]
+
+
+@pytest.mark.asyncio
+async def test_happy_eyeballs_falls_back_and_remembers_working_family(monkeypatch):
+    attempts = []
+    cancelled = asyncio.Event()
+
+    class Writer:
+        def __init__(self):
+            self.closed = False
+            self.waited = False
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            self.waited = True
+
+    async def open_connection(address, _port):
+        attempts.append(address)
+        if ":" in address:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        return object(), Writer()
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    monkeypatch.setattr("hutch.netproxy._HAPPY_EYEBALLS_DELAY", 0.001)
+    p = PrivateNetworkProxy(
+        connect_timeout=1, allow_ip=lambda _address: True,
+        resolver=_resolver({
+            "dual.test": [["2001:db8::1", "203.0.113.1"]],
+            "other.test": [["2001:db8::2", "203.0.113.2"]],
+        }))
+    p.note_authority("session:1", "https://dual.test/challenge")
+    result = await p._open(("2001:db8::1", "203.0.113.1"), 443, "dual.test")
+    assert attempts == ["2001:db8::1", "203.0.113.1"]
+    assert p._preferred_family[("dual.test", 443)][0] == 4
+    assert not result[1].closed
+    await asyncio.wait_for(cancelled.wait(), 1)
+    assert await p.vet("dual.test", 443) == ("203.0.113.1", "2001:db8::1")
+    assert await p.vet("dual.test", 8443) == ("2001:db8::1", "203.0.113.1")
+    assert await p.vet("other.test", 443) == ("2001:db8::2", "203.0.113.2")
+    audit = p.connection_audit[-1]
+    assert audit["authority_correlations"] == ("session:1",)
+    assert audit["vetted_addresses"] == ("2001:db8::1", "203.0.113.1")
+    assert audit["winner"] == "203.0.113.1" and audit["complete"]
+    assert {item["outcome"] for item in audit["attempts"]} >= {
+        "started", "winner", "cancelled"}
+
+    p._preferred_family[("dual.test", 443)] = (4, 0)
+    assert await p.vet("dual.test", 443) == ("2001:db8::1", "203.0.113.1")
+    for index in range(300):
+        p._remember_family(f"host-{index}.test", 443, 4)
+    assert len(p._preferred_family) == 256
+
+
+@pytest.mark.asyncio
+async def test_happy_eyeballs_closes_every_connected_loser(monkeypatch):
+    gate = asyncio.Event()
+    writers = {}
+
+    class Writer:
+        def __init__(self, address):
+            self.address = address
+            self.closed = False
+            self.waited = False
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            self.waited = True
+
+    async def open_connection(address, _port):
+        writer = writers.setdefault(address, Writer(address))
+        if ":" in address:
+            await gate.wait()
+        else:
+            gate.set()
+            await asyncio.sleep(0)
+        return object(), writer
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    monkeypatch.setattr("hutch.netproxy._HAPPY_EYEBALLS_DELAY", 0.001)
+    p = PrivateNetworkProxy(connect_timeout=1)
+    _reader, winner = await p._open(
+        ("2001:db8::1", "203.0.113.1"), 443, "dual.test")
+    losers = [writer for writer in writers.values() if writer is not winner]
+    assert len(losers) == 1 and losers[0].closed and losers[0].waited
+    assert not winner.closed
+    assert any(item["outcome"] == "connected_loser_closed"
+               for item in p.connection_audit[-1]["attempts"])
+
+
+@pytest.mark.asyncio
+async def test_happy_eyeballs_closes_a_late_socket_returned_during_cancellation(monkeypatch):
+    writers = {}
+
+    class Writer:
+        def __init__(self):
+            self.closed = False
+            self.waited = False
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            self.waited = True
+
+    async def open_connection(address, _port):
+        writer = writers.setdefault(address, Writer())
+        if ":" in address:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return object(), writer
+        return object(), writer
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    monkeypatch.setattr("hutch.netproxy._HAPPY_EYEBALLS_DELAY", 0.001)
+    p = PrivateNetworkProxy(connect_timeout=1)
+    _reader, winner = await p._open(
+        ("2001:db8::1", "203.0.113.1"), 443, "dual.test")
+    late = writers["2001:db8::1"]
+    assert not winner.closed and late.closed and late.waited
+    assert any(item["outcome"] == "cancelled"
+               for item in p.connection_audit[-1]["attempts"])
 
 
 @pytest.mark.asyncio

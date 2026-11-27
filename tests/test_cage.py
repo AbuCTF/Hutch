@@ -13,6 +13,7 @@ from hutch.cage import (
     NestedCage,
     _cage_environment,
     _grant_client,
+    _preconnected_outer,
     _validate_binary,
 )
 
@@ -123,3 +124,53 @@ def test_browser_environment_receives_only_private_nested_runtime(tmp_path):
         "HOME": "/confined", "XDG_RUNTIME_DIR": str(nested.parent),
         "LANG": "en_US.UTF-8", "WAYLAND_DISPLAY": nested.name,
     }
+
+
+def test_cage_can_share_its_supervisor_process_group():
+    standalone = NestedCage("/cage", "/runtime", client_uid=957)
+    fenced = NestedCage(
+        "/cage", "/runtime", client_uid=957, own_process_group=False)
+    assert standalone.own_process_group is True
+    assert fenced.own_process_group is False
+
+
+def test_preconnected_outer_fd_is_duplicated_connected_and_identity_bound(tmp_path):
+    path = tmp_path / "outer-wayland"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    listener.listen(1)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.connect(str(path))
+    peer, _address = listener.accept()
+    try:
+        inherited = _preconnected_outer(client.fileno(), owner_uid=os.geteuid())
+        try:
+            assert inherited.fileno() != client.fileno()
+            assert inherited.family == socket.AF_UNIX
+            assert inherited.getpeername() == str(path)
+        finally:
+            inherited.close()
+        assert client.fileno() >= 0
+        with pytest.raises(CageError, match="identity"):
+            _preconnected_outer(client.fileno(), owner_uid=os.geteuid() + 1)
+    finally:
+        peer.close()
+        client.close()
+        listener.close()
+
+
+def test_preconnected_outer_rejects_unconnected_and_non_socket_descriptors(tmp_path):
+    unconnected = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    regular = (tmp_path / "regular")
+    regular.write_text("not a socket")
+    descriptor = os.open(regular, os.O_RDONLY)
+    try:
+        with pytest.raises(CageError, match="not connected"):
+            # getpeername is the kernel-backed proof that SCM_RIGHTS did not
+            # carry an unconnected AF_UNIX socket.
+            _preconnected_outer(unconnected.fileno(), owner_uid=os.geteuid())
+        with pytest.raises(CageError, match="identity"):
+            _preconnected_outer(descriptor, owner_uid=os.geteuid())
+    finally:
+        os.close(descriptor)
+        unconnected.close()

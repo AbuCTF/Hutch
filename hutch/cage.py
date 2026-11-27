@@ -15,6 +15,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -103,6 +104,26 @@ def _group_identities(pgid: int) -> dict[int, int]:
     return identities
 
 
+def _descendant_identities(root: int) -> dict[int, int]:
+    rows: dict[int, tuple[int, int]] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = entry.joinpath("stat").read_text()
+            fields = raw[raw.rfind(")") + 2:].split()
+            rows[int(entry.name)] = (int(fields[1]), int(fields[19]))
+        except (FileNotFoundError, PermissionError, ValueError, IndexError):
+            continue
+    found, frontier = {int(root)}, {int(root)}
+    while frontier:
+        children = {pid for pid, (parent, _start) in rows.items()
+                    if parent in frontier} - found
+        found |= children
+        frontier = children
+    return {pid: rows[pid][1] for pid in found if pid in rows}
+
+
 def _validate_directory(path: Path, *, owner: int, label: str) -> None:
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or path.is_symlink():
@@ -123,6 +144,45 @@ def _validate_binary(path: Path, *, owner_uid: int | None, digest: str) -> None:
         raise CageError("Cage binary permissions are unsafe")
     if info.st_size != CAGE_SIZE or _sha256(path) != digest:
         raise CageError("Cage binary does not match the reviewed artifact")
+
+
+def _preconnected_outer(fd: int, *, owner_uid: int | None) -> socket.socket:
+    """Duplicate and validate an authority-supplied connected Wayland socket."""
+    descriptor = int(fd)
+    if descriptor < 3:
+        raise CageError("preconnected outer Wayland descriptor is invalid")
+    try:
+        info = os.fstat(descriptor)
+    except OSError as exc:
+        raise CageError("preconnected outer Wayland descriptor is unavailable") from exc
+    if not stat.S_ISSOCK(info.st_mode) or (
+            owner_uid is not None and info.st_uid != int(owner_uid)):
+        raise CageError("preconnected outer Wayland socket identity is unsafe")
+    duplicate = os.dup(descriptor)
+    connected = None
+    try:
+        connected = socket.socket(fileno=duplicate)
+        if connected.family != socket.AF_UNIX \
+                or connected.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
+            raise CageError("preconnected outer Wayland socket has the wrong type")
+        connected.getpeername()
+        if owner_uid is not None:
+            if not hasattr(socket, "SO_PEERCRED"):
+                raise CageError("outer Wayland peer credentials are unavailable")
+            credentials = connected.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _pid, peer_uid, _gid = struct.unpack("3i", credentials)
+            if peer_uid != int(owner_uid):
+                raise CageError("outer Wayland peer identity is unsafe")
+        return connected
+    except Exception as exc:
+        if connected is not None:
+            connected.close()
+        else:
+            os.close(duplicate)
+        if isinstance(exc, CageError):
+            raise
+        raise CageError("preconnected outer Wayland socket is not connected") from exc
 
 
 def _cage_environment(runtime: Path, outer_fd: int, width: int, height: int,
@@ -186,19 +246,22 @@ class NestedCage:
 
     def __init__(self, binary: str, runtime_root: str, *, client_uid: int,
                  width: int = 1920, height: int = 1080,
-                 expected_digest: str = CAGE_SHA256, binary_owner_uid: int | None = 0):
+                 expected_digest: str = CAGE_SHA256, binary_owner_uid: int | None = 0,
+                 own_process_group: bool = True):
         self.binary = Path(binary)
         self.runtime_root = Path(runtime_root)
         self.client_uid = int(client_uid)
         self.width, self.height = int(width), int(height)
         self.expected_digest = expected_digest
         self.binary_owner_uid = binary_owner_uid
+        self.own_process_group = bool(own_process_group)
         self._proc: subprocess.Popen | None = None
         self._log = None
         self._runtime: Path | None = None
         self._runtime_inode: int | None = None
         self._nested: Path | None = None
         self._pid_start: int | None = None
+        self._process_group: int | None = None
         self._group_members: dict[int, int] = {}
 
     @property
@@ -227,7 +290,9 @@ class NestedCage:
         return connected
 
     def start(self, *, timeout: float = 12.0,
-              source_environment: Mapping[str, str] | None = None) -> CageAttestation:
+              source_environment: Mapping[str, str] | None = None,
+              outer_fd: int | None = None,
+              outer_owner_uid: int | None = None) -> CageAttestation:
         if self.ready:
             return self.attestation()
         if not (800 <= self.width <= 7680 and 600 <= self.height <= 4320):
@@ -236,7 +301,8 @@ class NestedCage:
                          digest=self.expected_digest)
         _validate_directory(self.runtime_root, owner=os.geteuid(), label="nested runtime root")
         source = dict(source_environment or os.environ)
-        outer = self._outer_socket(source)
+        outer = (self._outer_socket(source) if outer_fd is None else
+                 _preconnected_outer(outer_fd, owner_uid=outer_owner_uid))
         try:
             runtime = Path(tempfile.mkdtemp(prefix="hutch-cage.", dir=self.runtime_root))
             os.chmod(runtime, 0o700)
@@ -249,9 +315,11 @@ class NestedCage:
             self._proc = subprocess.Popen(
                 [str(self.binary), "-x", "--", "/usr/bin/sleep", "infinity"],
                 env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=self._log, pass_fds=(outer.fileno(),), start_new_session=True,
+                stderr=self._log, pass_fds=(outer.fileno(),),
+                start_new_session=self.own_process_group,
                 close_fds=True, text=True)
             self._pid_start = _pid_start(self._proc.pid)
+            self._process_group = os.getpgid(self._proc.pid)
         except Exception:
             outer.close()
             self.stop()
@@ -268,7 +336,10 @@ class NestedCage:
                 self._nested = sockets[0]
                 try:
                     _grant_client(self.runtime_root, self._runtime, self._nested, self.client_uid)
-                    self._group_members = _group_identities(self._proc.pid)
+                    self._group_members = (
+                        _group_identities(self._proc.pid)
+                        if self.own_process_group
+                        else _descendant_identities(self._proc.pid))
                     return self.attestation()
                 except Exception:
                     self.stop()
@@ -339,13 +410,17 @@ class NestedCage:
         proc, pid_start = self._proc, self._pid_start
         self._unlock_runtime()
         if proc is not None and proc.poll() is None:
-            if _pid_start(proc.pid) != pid_start or os.getpgid(proc.pid) != proc.pid:
+            if _pid_start(proc.pid) != pid_start \
+                    or os.getpgid(proc.pid) != self._process_group \
+                    or (self.own_process_group and self._process_group != proc.pid):
                 raise CageError("nested Cage cleanup failed: process identity changed")
-            os.killpg(proc.pid, signal.SIGTERM)
+            (os.killpg(proc.pid, signal.SIGTERM) if self.own_process_group
+             else os.kill(proc.pid, signal.SIGTERM))
             try:
                 proc.wait(3)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                (os.killpg(proc.pid, signal.SIGKILL) if self.own_process_group
+                 else os.kill(proc.pid, signal.SIGKILL))
                 try:
                     proc.wait(3)
                 except subprocess.TimeoutExpired:
@@ -377,6 +452,7 @@ class NestedCage:
             self._log = None
         self._proc = None
         self._pid_start = None
+        self._process_group = None
         self._group_members = {}
 
     def __enter__(self):

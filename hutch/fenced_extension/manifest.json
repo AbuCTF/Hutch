@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Hutch Fenced Network Guard",
+  "version": "1.0.0",
+  "description": "Blocks protocols that the fenced request authority cannot inspect.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtcaqV0QACk+qkncOU1xl/9PHG+pDisgaLZCiWkC/Gwa6B2RAd4qGas1iE0d0UupuQjAZDApEtOdgw5bBJgtfQO6jouC3nWB3XSfm2YF2czQFqmbazHonXYHoBmhqNJVLBlVqLBg/PL3YRbrgkOS737EY22Lx2gQIX1Ab4M8xWfWqFbU7OmolNcrxio18K5e9RN1UmCWVrfb06LNvlpZPs6wJRRtW4YJqQRbWGBgAZs+fAN3e8sQMTVPtts6q+YEILEBUM6s/o/pYWwA05YEE5wEzjulCVKzbYqSp5sXDfsN3KeWdWENMEJTIST8fW8Bkmr8AraQKTpc+7O5BzaO5DQIDAQAB",
+  "permissions": [
+    "declarativeNetRequest"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "fenced_rules",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  }
+}
