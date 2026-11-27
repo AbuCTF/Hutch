@@ -10,7 +10,7 @@ import pytest
 import pytest_asyncio
 
 from hutch import driver as _driver
-from hutch.netproxy import PrivateNetworkProxy
+from hutch.netproxy import PrivateNetworkProxy, _Denied, _canonical_host
 from hutch.pool import Pool
 
 _TEST_BASE = os.path.join(tempfile.gettempdir(), "hutch-test-netproxy-profiles")
@@ -164,6 +164,59 @@ async def test_authenticated_proxy_rejects_other_local_callers_before_resolution
         assert dns.calls == []
     finally:
         await p.stop()
+
+
+@pytest.mark.asyncio
+async def test_endpoint_authority_precedes_literal_and_hostname_resolution():
+    dns = _resolver({"approved.test": [["203.0.113.10"]]})
+    allowed = {("203.0.113.10", 443), ("2001:db8::10", 443),
+               ("approved.test", 443)}
+    p = PrivateNetworkProxy(
+        resolver=dns, allow_ip=lambda _ip: True,
+        allow_endpoint=lambda host, port: (host, port) in allowed)
+
+    assert await p.vet("203.0.113.10", 443) == "203.0.113.10"
+    assert await p.vet("2001:db8::10", 443) == "2001:db8::10"
+    assert await p.vet("approved.test", 443) == "203.0.113.10"
+    assert dns.calls == ["approved.test"]
+
+    for host in ("203.0.113.10", "2001:db8::10", "approved.test"):
+        with pytest.raises(_Denied):
+            await p.vet(host, 8443)
+    assert dns.calls == ["approved.test"]
+
+
+def test_fenced_proxy_requires_exact_endpoint_authority():
+    with pytest.raises(ValueError, match="endpoint authority"):
+        PrivateNetworkProxy(fenced=True)
+
+
+@pytest.mark.asyncio
+async def test_endpoint_authority_canonicalizes_ipv6_and_mapped_ipv4():
+    allowed = {("2001:db8::10", 443), ("203.0.113.10", 443)}
+    p = PrivateNetworkProxy(
+        allow_ip=lambda _ip: True, fenced=True,
+        allow_endpoint=lambda host, port: (host, port) in allowed)
+    assert await p.vet("2001:0DB8:0:0:0:0:0:10", 443) == "2001:db8::10"
+    assert await p.vet("::ffff:203.0.113.10", 443) == "203.0.113.10"
+    for host in ("2001:0db8:0:0::10", "::FFFF:CB00:710A"):
+        with pytest.raises(_Denied):
+            await p.vet(host, 8443)
+    assert _canonical_host("APPROVED.TEST.") == "approved.test"
+
+
+@pytest.mark.asyncio
+async def test_bracketed_ipv6_connect_wrong_port_is_denied_before_resolution():
+    dns = _resolver({})
+    p = await PrivateNetworkProxy(
+        resolver=dns, allow_ip=lambda _ip: True,
+        allow_endpoint=lambda host, port: host == "2001:db8::10" and port == 443).start()
+    try:
+        reply = await _through(p, "CONNECT [2001:db8::10]:8443 HTTP/1.1\r\n\r\n")
+    finally:
+        await p.stop()
+    assert reply.startswith("HTTP/1.1 403")
+    assert dns.calls == []
 
 
 @pytest.mark.asyncio

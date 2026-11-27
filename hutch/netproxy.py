@@ -53,11 +53,27 @@ def _split_host_port(authority, default_port):
     return host, int(port) if port else default_port
 
 
+def _canonical_host(host):
+    value = str(host).rstrip(".").lower()
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return value
+    if address.version == 6 and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(address)
+
+
 class PrivateNetworkProxy:
-    def __init__(self, *, resolver=None, allow_ip=None, host="127.0.0.1", connect_timeout=15,
-                 username=None, password=None):
+    def __init__(self, *, resolver=None, allow_ip=None, allow_endpoint=None,
+                 host="127.0.0.1", connect_timeout=15,
+                 username=None, password=None, fenced=False):
+        if fenced and allow_endpoint is None:
+            raise ValueError("fenced proxy requires exact endpoint authority")
         self._resolve = resolver or _system_resolve
         self._allow_ip = allow_ip or is_public_ip
+        self._allow_endpoint = allow_endpoint
+        self._fenced = bool(fenced)
         self._connect_timeout = connect_timeout
         if (username is None) != (password is None):
             raise ValueError("proxy username and password must be supplied together")
@@ -90,7 +106,9 @@ class PrivateNetworkProxy:
 
     async def vet(self, host, port):
         """The address to connect to. Raises _Refused for non-public hosts, OSError when unresolvable."""
-        host = host.rstrip(".").lower()
+        host = _canonical_host(host)
+        if self._allow_endpoint is not None and not self._allow_endpoint(host, int(port)):
+            raise _Denied(host)
         if self.deny is not None and host and self.deny(host):
             raise _Denied(host)
         if not host or host == "localhost" or host.endswith(".localhost"):
