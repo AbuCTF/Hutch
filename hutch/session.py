@@ -91,6 +91,14 @@ _HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 
 _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
 
 
+_UNNAMED = re.compile(r'^- (?P<role>button|link|menuitem|tab|option) \[ref=(?P<ref>[\w]+)\](?P<rest>.*)$')
+
+
+def _is_web(page):
+    """A real web page, not about:blank, a new tab page or a browser-internal page."""
+    return page.url.startswith(("http://", "https://"))
+
+
 def _ref(selector):
     """Accept aria snapshot refs (e12, f1e3) anywhere a selector is expected."""
     if isinstance(selector, str) and _REF_RE.match(selector):
@@ -844,7 +852,8 @@ class Session:
         if not self._context:
             return None
         pages = [p for p in self._pages if not p.is_closed()]
-        for page in [self._focus, self._front] + pages[::-1]:
+        newest = [p for p in pages[::-1] if _is_web(p)] + [p for p in pages[::-1] if not _is_web(p)]
+        for page in [self._focus, self._front] + newest:
             if page is not None and not page.is_closed() and self._lease(page):
                 return page
         return None
@@ -924,9 +933,10 @@ class Session:
         if len(pages) < 2:
             return
         states = await asyncio.gather(*(visible(p) for p in pages))
-        ranked = sorted(zip(states, range(len(pages))), key=lambda x: (x[0][1], x[0][0], x[1]))
+        ranked = sorted(zip(states, range(len(pages))),
+                        key=lambda x: (_is_web(pages[x[1]]), x[0][1], x[0][0], x[1]))
         best = ranked[-1]
-        self._front = pages[best[1]] if best[0][0] else None
+        self._front = pages[best[1]] if best[0][0] or _is_web(pages[best[1]]) else None
 
     def cdp_endpoint(self):
         """The browser-level CDP websocket URL, or None when the browser is not running."""
@@ -1259,7 +1269,22 @@ class Session:
             delta = self._delta(page, page.url, snap)
             if diff and delta is not None:
                 return delta or "no changes"
-        return _snapshot.interactive(snap) if interactive else snap
+        return await self._name_unnamed(page, _snapshot.interactive(snap)) if interactive else snap
+
+    async def _name_unnamed(self, page, listing):
+        """Give icon-and-text buttons and links the visible text the accessibility name missed."""
+        lines = listing.splitlines()
+        for i, line in enumerate(lines):
+            m = _UNNAMED.match(line)
+            if not m or i > 400:
+                continue
+            try:
+                text = " ".join((await page.locator(f"aria-ref={m['ref']}").inner_text(timeout=800)).split())
+            except Exception:
+                continue
+            if text:
+                lines[i] = f'- {m["role"]} "{text[:80]}" [ref={m["ref"]}]{m["rest"].split(" near ", 1)[0]}'
+        return "\n".join(lines)
 
     async def annotated_screenshot(self, *, path=None):
         """Viewport screenshot with every actionable element boxed and labelled by its ref."""
