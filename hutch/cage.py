@@ -34,6 +34,11 @@ _DESKTOP_KEYS = {
     "SSH_AUTH_SOCK", "WAYLAND_SOCKET", "XAUTHORITY", "XDG_ACTIVATION_TOKEN",
     "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "XDG_SESSION_TYPE",
 }
+_OUTER_ATTESTATION_KEYS = {
+    "peer_pid", "peer_start", "peer_uid", "peer_gid", "peer_path",
+    "session_id", "session_leader", "compositor_unit",
+    "compositor_executable", "compositor_executable_sha256",
+}
 
 
 class CageError(RuntimeError):
@@ -132,7 +137,8 @@ def _validate_directory(path: Path, *, owner: int, label: str) -> None:
         raise CageError(f"{label} has unsafe ownership or permissions")
 
 
-def _validate_binary(path: Path, *, owner_uid: int | None, digest: str) -> None:
+def _validate_binary(path: Path, *, owner_uid: int | None, digest: str,
+                     expected_size: int | None = CAGE_SIZE) -> None:
     if not path.is_absolute():
         raise CageError("Cage binary path must be absolute")
     info = path.lstat()
@@ -142,12 +148,21 @@ def _validate_binary(path: Path, *, owner_uid: int | None, digest: str) -> None:
         raise CageError("Cage binary owner is not trusted")
     if stat.S_IMODE(info.st_mode) & 0o022 or not info.st_mode & stat.S_IXUSR:
         raise CageError("Cage binary permissions are unsafe")
-    if info.st_size != CAGE_SIZE or _sha256(path) != digest:
+    if (expected_size is not None and info.st_size != expected_size) \
+            or _sha256(path) != digest:
         raise CageError("Cage binary does not match the reviewed artifact")
 
 
-def _preconnected_outer(fd: int, *, owner_uid: int | None) -> socket.socket:
-    """Duplicate and validate an authority-supplied connected Wayland socket."""
+def _preconnected_outer(fd: int, *, owner_uid: int | None,
+                        attestation: Mapping[str, object] | None) -> socket.socket:
+    """Duplicate an authority-attested connection to the active compositor.
+
+    Socket type and uid alone are insufficient: an operator-uid process can pass
+    an anonymous socketpair or a connection to its own listener.  The root
+    authority therefore binds the descriptor to the active logind session and
+    compositor unit, and this lower-privilege handoff rechecks every kernel fact
+    that remains observable after the uid transition.
+    """
     descriptor = int(fd)
     if descriptor < 3:
         raise CageError("preconnected outer Wayland descriptor is invalid")
@@ -161,19 +176,41 @@ def _preconnected_outer(fd: int, *, owner_uid: int | None) -> socket.socket:
     duplicate = os.dup(descriptor)
     connected = None
     try:
+        if not isinstance(attestation, Mapping) \
+                or set(attestation) != _OUTER_ATTESTATION_KEYS:
+            raise CageError("outer Wayland authority attestation is required")
         connected = socket.socket(fileno=duplicate)
         if connected.family != socket.AF_UNIX \
                 or connected.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
             raise CageError("preconnected outer Wayland socket has the wrong type")
-        connected.getpeername()
-        if owner_uid is not None:
-            if not hasattr(socket, "SO_PEERCRED"):
-                raise CageError("outer Wayland peer credentials are unavailable")
-            credentials = connected.getsockopt(
-                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-            _pid, peer_uid, _gid = struct.unpack("3i", credentials)
-            if peer_uid != int(owner_uid):
-                raise CageError("outer Wayland peer identity is unsafe")
+        peer_path = connected.getpeername()
+        if not isinstance(peer_path, str) or not peer_path.startswith("/"):
+            raise CageError("outer Wayland peer path is not filesystem-bound")
+        if not hasattr(socket, "SO_PEERCRED"):
+            raise CageError("outer Wayland peer credentials are unavailable")
+        credentials = connected.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer_pid, peer_uid, peer_gid = struct.unpack("3i", credentials)
+        expected_uid = int(attestation["peer_uid"])
+        if owner_uid is not None and expected_uid != int(owner_uid):
+            raise CageError("outer Wayland authority owner mismatch")
+        if (peer_pid, peer_uid, peer_gid, peer_path) != (
+                int(attestation["peer_pid"]), expected_uid,
+                int(attestation["peer_gid"]), str(attestation["peer_path"])):
+            raise CageError("outer Wayland peer identity is unsafe")
+        if peer_pid <= 1 or _pid_start(peer_pid) != int(attestation["peer_start"]):
+            raise CageError("outer Wayland peer process identity changed")
+        session_id = str(attestation["session_id"])
+        unit = str(attestation["compositor_unit"])
+        executable = Path(str(attestation["compositor_executable"]))
+        executable_digest = str(attestation["compositor_executable_sha256"])
+        if not session_id.isdigit() or int(attestation["session_leader"]) <= 1 \
+                or not re.fullmatch(r"[A-Za-z0-9_.@-]{1,120}\.service", unit) \
+                or not re.fullmatch(r"[0-9a-f]{64}", executable_digest):
+            raise CageError("outer Wayland session attestation is malformed")
+        _validate_binary(
+            executable, owner_uid=0, digest=executable_digest,
+            expected_size=None)
         return connected
     except Exception as exc:
         if connected is not None:
@@ -292,7 +329,8 @@ class NestedCage:
     def start(self, *, timeout: float = 12.0,
               source_environment: Mapping[str, str] | None = None,
               outer_fd: int | None = None,
-              outer_owner_uid: int | None = None) -> CageAttestation:
+              outer_owner_uid: int | None = None,
+              outer_attestation: Mapping[str, object] | None = None) -> CageAttestation:
         if self.ready:
             return self.attestation()
         if not (800 <= self.width <= 7680 and 600 <= self.height <= 4320):
@@ -302,7 +340,9 @@ class NestedCage:
         _validate_directory(self.runtime_root, owner=os.geteuid(), label="nested runtime root")
         source = dict(source_environment or os.environ)
         outer = (self._outer_socket(source) if outer_fd is None else
-                 _preconnected_outer(outer_fd, owner_uid=outer_owner_uid))
+                 _preconnected_outer(
+                     outer_fd, owner_uid=outer_owner_uid,
+                     attestation=outer_attestation))
         try:
             runtime = Path(tempfile.mkdtemp(prefix="hutch-cage.", dir=self.runtime_root))
             os.chmod(runtime, 0o700)

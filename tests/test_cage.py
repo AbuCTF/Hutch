@@ -21,6 +21,24 @@ from hutch.cage import (
 ROOT = Path(__file__).parents[1]
 
 
+def outer_attestation(sock, path):
+    pid, uid, gid = __import__("struct").unpack(
+        "3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    raw = Path(f"/proc/{pid}/stat").read_text()
+    start = int(raw[raw.rfind(")") + 2:].split()[19])
+    # The root authority, not this lower-privilege recheck, binds peer_pid to
+    # the executable.  Use a root-owned fixture binary for the attested digest.
+    executable = Path("/usr/bin/python3").resolve()
+    return {
+        "peer_pid": pid, "peer_start": start, "peer_uid": uid,
+        "peer_gid": gid, "peer_path": str(path), "session_id": "2",
+        "session_leader": pid, "compositor_unit": "test-compositor.service",
+        "compositor_executable": str(executable),
+        "compositor_executable_sha256": hashlib.sha256(
+            executable.read_bytes()).hexdigest(),
+    }
+
+
 def test_vendor_manifest_pins_patch_and_artifact():
     vendor = ROOT / "vendor" / "cage"
     manifest = json.loads((vendor / "manifest.json").read_text())
@@ -143,7 +161,9 @@ def test_preconnected_outer_fd_is_duplicated_connected_and_identity_bound(tmp_pa
     client.connect(str(path))
     peer, _address = listener.accept()
     try:
-        inherited = _preconnected_outer(client.fileno(), owner_uid=os.geteuid())
+        attestation = outer_attestation(client, path)
+        inherited = _preconnected_outer(
+            client.fileno(), owner_uid=os.geteuid(), attestation=attestation)
         try:
             assert inherited.fileno() != client.fileno()
             assert inherited.family == socket.AF_UNIX
@@ -151,8 +171,13 @@ def test_preconnected_outer_fd_is_duplicated_connected_and_identity_bound(tmp_pa
         finally:
             inherited.close()
         assert client.fileno() >= 0
-        with pytest.raises(CageError, match="identity"):
-            _preconnected_outer(client.fileno(), owner_uid=os.geteuid() + 1)
+        with pytest.raises(CageError, match="owner|identity"):
+            _preconnected_outer(
+                client.fileno(), owner_uid=os.geteuid() + 1,
+                attestation=attestation)
+        with pytest.raises(CageError, match="attestation"):
+            _preconnected_outer(
+                client.fileno(), owner_uid=os.geteuid(), attestation=None)
     finally:
         peer.close()
         client.close()
@@ -168,9 +193,15 @@ def test_preconnected_outer_rejects_unconnected_and_non_socket_descriptors(tmp_p
         with pytest.raises(CageError, match="not connected"):
             # getpeername is the kernel-backed proof that SCM_RIGHTS did not
             # carry an unconnected AF_UNIX socket.
-            _preconnected_outer(unconnected.fileno(), owner_uid=os.geteuid())
+            _preconnected_outer(
+                unconnected.fileno(), owner_uid=os.geteuid(),
+                attestation={key: None for key in (
+                    "peer_pid", "peer_start", "peer_uid", "peer_gid", "peer_path",
+                    "session_id", "session_leader", "compositor_unit",
+                    "compositor_executable", "compositor_executable_sha256")})
         with pytest.raises(CageError, match="identity"):
-            _preconnected_outer(descriptor, owner_uid=os.geteuid())
+            _preconnected_outer(
+                descriptor, owner_uid=os.geteuid(), attestation=None)
     finally:
         os.close(descriptor)
         unconnected.close()
