@@ -78,14 +78,14 @@ def _load(args, name, *, create=False):
             s.proxy = _resolve_proxy(args)
             s.ignore_https_errors = s.ignore_https_errors or args.ignore_https_errors
             changed = True
-        if getattr(args, "block_private", False) and not s.block_private:
-            s.block_private, changed = True, True
+        if getattr(args, "block_private", None) is not None and args.block_private != s.block_private:
+            s.block_private, changed = args.block_private, True
         if getattr(args, "driver", None) and args.driver != s.driver:
             s.driver, changed = args.driver, True
         if getattr(args, "nav_timeout", None) and args.nav_timeout != s.nav_timeout:
             s.nav_timeout, changed = args.nav_timeout, True
-        if getattr(args, "humanize", False) and not s.humanize:
-            s.humanize, changed = True, True
+        if getattr(args, "humanize", None) is not None and args.humanize != s.humanize:
+            s.humanize, changed = args.humanize, True
         if changed:
             s._save_meta()
         return s
@@ -103,9 +103,9 @@ def _load(args, name, *, create=False):
         ignore_https_errors=getattr(args, "ignore_https_errors", False),
         tags=tags,
         browser=getattr(args, "browser", None),
-        block_private=getattr(args, "block_private", False),
+        block_private=bool(getattr(args, "block_private", False)),
         driver=getattr(args, "driver", None) or "patchright",
-        humanize=getattr(args, "humanize", False),
+        humanize=bool(getattr(args, "humanize", False)),
         nav_timeout=getattr(args, "nav_timeout", None),
     )
     print(f"created: {name}")
@@ -771,16 +771,18 @@ def main():
                        metavar="PORT", help="route through Caido, default port 8080")
         c.add_argument("--bypass", metavar="HOSTS", help="proxy bypass list")
         c.add_argument("--ignore-https-errors", action="store_true", help="ignore TLS errors")
-        c.add_argument("--block-private", action="store_true",
-                       help="refuse requests to loopback, private and other internal addresses (sticks to the profile)")
+        c.add_argument("--block-private", action=argparse.BooleanOptionalAction, default=None,
+                       help="refuse requests to loopback, private and other internal addresses through a local "
+                            "guard proxy; --no-block-private turns it off (sticks to the profile)")
         c.add_argument("--driver", choices=DRIVERS,
                        help="automation driver; patchright (default) leaves no CDP traces for bot "
                             "detectors (sticks to the profile)")
         c.add_argument("--nav-timeout", type=int, metavar="MS",
                        help="how long a navigation waits for the page to load, default 60000 "
                             "(sticks to the profile)")
-        c.add_argument("--humanize", action="store_true",
-                       help="move, click, type and scroll with a person's timing (sticks to the profile)")
+        c.add_argument("--humanize", action=argparse.BooleanOptionalAction, default=None,
+                       help="move, click, type and scroll with a person's timing; --no-humanize turns it off "
+                            "(sticks to the profile)")
         if tags:
             c.add_argument("--tag", action="append", metavar="K=V", help="attach metadata tag")
 
