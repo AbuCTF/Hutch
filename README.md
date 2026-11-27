@@ -16,6 +16,21 @@ at the same time.
 - **Guarded.** Image grids are never guessed, `forbids_bypass` sessions are never clicked, secrets are bound
   to domains and redacted from output, and a private-network block and a deny-list keep sessions off hosts you name.
 
+### Fenced engine SPI (experimental)
+
+`hutch.engine` is a policy-blind engine boundary for security harnesses. It launches branded Chrome over
+the Patchright pipe, requires a mandatory connection proxy, installs browser-wide Fetch interception before
+creating any context or page, and asks an injected authority for every HTTP request. The immutable session
+descriptor and canonical `EngineHello` manifest use `hutch-engine/1`; the frozen manifest fixture is kept in
+`tests/fixtures/engine_hello_v1.json`.
+
+The SPI does not make an approved target, scope, credential or mutation decision. Its current capability
+ceiling is deliberately small: health, GET/HEAD navigation, digest-only observation, bounded network metadata
+and tab listing. It rejects TCP debugging, ambient desktop access, routing-header overrides and unsupported
+drivers. Chrome process-level background traffic may not create a page Fetch event, so fenced deployments
+must enforce the mandatory proxy independently and fail closed there. Ordinary Hutch remains `local/unfenced`;
+there is no fallback from a fenced session to local mode.
+
 ### Install
 
 Requires Python 3.10+ and Google Chrome (Linux, macOS or Windows).

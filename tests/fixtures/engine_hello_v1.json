@@ -1,0 +1,1 @@
+{"build_digest":"0000000000000000000000000000000000000000000000000000000000000000","capabilities":["health.ping","nav.goto","observe.digest","observe.network","tabs.list"],"displays":["cage-nested","xvfb","headless-lab"],"drivers":["patchright-chrome"],"limits":{"max_frame_bytes":1000000,"max_tabs":1},"protocol":"hutch-engine/1"}
