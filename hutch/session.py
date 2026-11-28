@@ -102,7 +102,7 @@ WARM_SITES = (
     "https://en.wikipedia.org/wiki/Web_browser",
     "https://www.youtube.com/",
     "https://www.bbc.com/news",
-    "https://github.com/trending",
+    "https://www.theguardian.com/international",
     "https://stackoverflow.com/questions",
 )
 
@@ -2168,6 +2168,8 @@ class Session:
 
         A profile that has been used carries the cookies, history and cache an aged browser has, which
         reCAPTCHA and Cloudflare score better than a fresh one. Runs in a tab of its own and closes it.
+        The default sites are general ones that run no bug bounty program we test; every visit is also
+        recorded as a "warm" event, so warming is never unlogged traffic.
         Returns {"visited": [{url, title} or {url, error}], "seconds"}.
         """
         self._require_active()
@@ -2185,6 +2187,7 @@ class Session:
                     visited.append({"url": url, "title": (await page.title())[:80]})
                 except PlaywrightError as exc:
                     visited.append({"url": url, "error": type(exc).__name__})
+                self.events.emit("warm", **visited[-1])
         finally:
             with contextlib.suppress(*PlaywrightError):
                 await page.close()
