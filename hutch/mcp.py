@@ -632,8 +632,9 @@ def create_mcp_server():
                     "and classify each: bypassed (same answer as the owner, likely IDOR / broken "
                     "access control), enforced (denied, redirected, not found), check (differs, judge it). "
                     "Give the request by 'seq' from hutch_network, or method+url(+headers, body). "
-                    "scan: replay every API/page request the owner captured since 'since'. Only "
-                    "GET/HEAD/OPTIONS unless unsafe=true, because replays repeat side effects."
+                    "scan: replay every API/page request the owner captured since 'since' to 'hosts' "
+                    "(default: the host of the owner's active tab, so third-party calls are never replayed). "
+                    "Only GET/HEAD/OPTIONS unless unsafe=true, because replays repeat side effects."
                 ),
                 inputSchema={
                     "type": "object",
@@ -647,7 +648,9 @@ def create_mcp_server():
                         "headers": {"type": "object"},
                         "body": {"type": "string"},
                         "since": {"type": "integer", "default": 0},
-                        "host": {"type": "string", "description": "Limit scan to this host"},
+                        "hosts": {"type": "array", "items": {"type": "string"},
+                                  "description": "scan: hosts to replay (default: the owner's active tab host)"},
+                        "host": {"type": "string", "description": "scan: a single host (same as hosts=[host])"},
                         "anonymous": {"type": "boolean", "default": True},
                         "unsafe": {"type": "boolean", "default": False},
                         "noise": {"type": "object", "description": "Extra things to ignore when comparing: "
@@ -1265,7 +1268,7 @@ def create_mcp_server():
                     "noise": arguments.get("noise")}
             if arguments.get("action") == "scan":
                 reports = await pool.authz_scan(owner, others, since=arguments.get("since", 0),
-                                                host=arguments.get("host"), **opts)
+                                                host=arguments.get("host"), hosts=arguments.get("hosts"), **opts)
                 return [TextContent(type="text", text=authz.format_reports(reports))]
             if arguments.get("seq") is not None:
                 s = await pool.get(owner, launch=True)

@@ -1,3 +1,4 @@
+import asyncio
 import http.server
 import json
 import os
@@ -201,3 +202,34 @@ async def test_login_health(base, site):
         await s.auth_check()
     reloaded = Session.from_profile_dir(os.path.join(base, "alice"))
     assert reloaded.auth["probe"].endswith("/api/me") and reloaded.auth["last"]["state"] == "out"
+
+
+@pytest.mark.asyncio
+async def test_scan_never_replays_third_party_calls_by_default(base, site):
+    hits = []
+
+    class Tracker(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(204)
+            self.send_header("access-control-allow-origin", "*")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    tracker = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Tracker)
+    threading.Thread(target=tracker.serve_forever, daemon=True).start()
+    try:
+        async with Pool(base_dir=base) as pool:
+            alice = await _login(pool, "alice", site)
+            await _login(pool, "bob", site)
+            await alice._active_page().evaluate(
+                f"fetch('http://127.0.0.2:{tracker.server_address[1]}/collect').then(r => r.status)")
+            await asyncio.sleep(0.5)
+            assert hits == ["/collect"]
+            reports = await pool.authz_scan("alice", ["bob"])
+            assert hits == ["/collect"]
+            assert reports and all(r["url"].startswith(site) for r in reports)
+    finally:
+        tracker.shutdown()

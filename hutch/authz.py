@@ -134,19 +134,30 @@ async def replay(pool, owner, identities, request, *, anonymous=True, unsafe=Fal
             "baseline": base, "results": results, "verdict": verdict}
 
 
-async def scan(pool, owner, identities, *, since=0, host=None, anonymous=True, unsafe=False,
+async def scan(pool, owner, identities, *, since=0, host=None, hosts=None, anonymous=True, unsafe=False,
                limit=40, concurrency=3, noise=None):
-    """Replay the owner's captured API and page requests (safe methods unless unsafe)."""
+    """Replay the owner's captured API and page requests (safe methods unless unsafe).
+
+    Only requests to `hosts` are replayed; by default that is the host of the owner's active tab, so the
+    analytics, widget and CDN calls an app makes are never replayed as anyone.
+    """
     owner_s = await pool.get(owner, launch=True)
     if not owner_s.context:
         raise RuntimeError(f"session '{owner}' has no traffic capture")
+    hosts = set(hosts or ([host] if host else []))
+    if not hosts:
+        page = owner_s._active_page()
+        current = urlparse(page.url).hostname if page else None
+        if not current:
+            raise ValueError("no active app tab in the owner session; pass hosts")
+        hosts = {current}
     seen, todo = set(), []
     for e in owner_s.context.network.all():
         if e.seq <= since or not e.url.startswith("http") or _STATIC.search(e.url):
             continue
         if e.resource_type not in ("xhr", "fetch", "document"):
             continue
-        if host and urlparse(e.url).hostname != host:
+        if urlparse(e.url).hostname not in hosts:
             continue
         if e.method not in SAFE and not unsafe:
             continue
