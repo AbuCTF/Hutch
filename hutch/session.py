@@ -36,11 +36,11 @@ _log = logging.getLogger(__name__)
 DEFAULT_NAV_TIMEOUT = 60000
 
 
-_REQUEST_JS = """async ([url, method, headers, body, credentials, follow, max]) => {
+_REQUEST_JS = """async ([url, method, headers, body, credentials, max]) => {
     const started = performance.now();
     try {
         const r = await fetch(url, {method, headers, body: body === null ? undefined : body, credentials,
-                                    redirect: follow ? 'follow' : 'manual', cache: 'no-store'});
+                                    redirect: 'manual', cache: 'no-store'});
         const opaque = r.type === 'opaqueredirect';
         const text = opaque ? '' : await r.text();
         return {status: opaque ? null : r.status, url: r.url, redirected: r.redirected, headers: [...r.headers],
@@ -1219,14 +1219,16 @@ class Session:
         return await self.page_state()
 
     async def request(self, url=None, *, method=None, headers=None, body=None, seq=None, follow=True,
-                      credentials="include", limit=100_000, timeout=30000):
+                      hosts=(), credentials="include", limit=100_000, timeout=30000):
         """Send one request from the tab on its origin, like a repeater: real Chrome, its cookies, its CORS.
 
         ``seq`` starts from a captured request (method, url, headers, body); the other arguments override it,
         headers merging by name (a None value removes one). Headers a page may not set (cookie, host, origin,
         sec-*, ...) are left to the browser and listed under ``dropped``. Returns status, headers and body, plus
-        the ``seq`` of the request's own captured entry, whose raw view has what fetch hides (set-cookie names,
-        a redirect's location).
+        the ``seq`` of the request's own captured entry, whose raw view has what fetch hides (set-cookie names).
+        The browser never follows a redirect on its own: with ``follow`` Hutch follows one only while it stays on
+        the request's host (or one in ``hosts``), and a redirect anywhere else comes back unfollowed with its
+        status and location, so a request never reaches a host it was not sent to.
         """
         base = None
         if seq is not None:
@@ -1245,17 +1247,50 @@ class Session:
         if body is None and base is not None and method not in ("GET", "HEAD"):
             body = base.request_body
         target = urllib.parse.urlsplit(url)
+        allowed = {(target.scheme, target.netloc), *(("https", h) for h in hosts), *(("http", h) for h in hosts)}
         pages = [p for p in (self._context.pages if self._context else []) if p.url.startswith(("http://", "https://"))]
         same = [p for p in pages if urllib.parse.urlsplit(p.url)[:2] == target[:2]]
         page = same[-1] if same else self._require_page()
         self._last_activity = time.time()
         await self._remember_masked(page)
+        result = {"sent": {"method": method, "url": url, "headers": sendable, "body": body}, "dropped": dropped,
+                  "from_tab": page.url}
+        hops, here, verb, payload = [], url, method, body
+        for _ in range(11):
+            got, entry = await self._fetch_once(page, here, verb, sendable, payload, credentials, limit, timeout)
+            status = got.get("status") or (entry.status if entry else None)
+            location = (entry.response_headers or {}).get("location") if entry else None
+            if got.get("status") is not None or not location:
+                break
+            nxt = urllib.parse.urljoin(here, location)
+            if not follow or urllib.parse.urlsplit(nxt)[:2] not in allowed:
+                got = {**got, "status": status, "location": nxt}
+                if follow:
+                    got["note"] = f"redirect to {urllib.parse.urlsplit(nxt).netloc} not followed: another host"
+                break
+            hops.append({"status": status, "from": here, "to": nxt})
+            if status == 303 or (status in (301, 302) and verb not in ("GET", "HEAD")):
+                verb, payload = "GET", None
+            here = nxt
+        result.update(got)
+        if hops:
+            result["redirects"], result["url"] = hops, here
+        if "headers" in got:
+            result["headers"] = dict(got["headers"])
+            result["truncated"] = got["size"] > limit
+        if entry is not None:
+            result["seq"] = entry.seq
+        if not same:
+            result["note"] = result.get("note") or "sent from a tab on another origin, so the browser applied CORS"
+        return self.redact(result)
+
+    async def _fetch_once(self, page, url, method, headers, body, credentials, limit, timeout):
         start = max((e.seq for e in self.context.network.all()), default=0) if self.context else 0
         try:
             got = await asyncio.wait_for(page.evaluate(
-                _REQUEST_JS, [url, method, sendable, body, credentials, follow, limit]), timeout / 1000)
+                _REQUEST_JS, [url, method, headers, body, credentials, limit]), timeout / 1000)
         except asyncio.TimeoutError:
-            got = {"error": f"no response within {timeout} ms"}
+            return {"error": f"no response within {timeout} ms"}, None
         entry = None
         for _ in range(30 if "error" not in got else 0):
             entry = next((e for e in (self.context.network.since(start) if self.context else [])
@@ -1263,19 +1298,7 @@ class Session:
             if entry is not None and entry.status is not None:
                 break
             await asyncio.sleep(0.1)
-        result = {"sent": {"method": method, "url": url, "headers": sendable, "body": body}, "dropped": dropped,
-                  "from_tab": page.url, **got}
-        if "headers" in got:
-            result["headers"] = dict(got["headers"])
-            result["truncated"] = got["size"] > limit
-        if entry is not None:
-            result["seq"] = entry.seq
-            if result.get("status") is None and entry.status:
-                result["status"] = entry.status
-                result["location"] = (entry.response_headers or {}).get("location")
-        if not same:
-            result["note"] = "sent from a tab on another origin, so the browser applied CORS"
-        return self.redact(result)
+        return got, entry
 
     @_retry_on_disconnect
     async def evaluate(self, expression):
@@ -2267,7 +2290,8 @@ class Session:
         event (hutch_events) with the running counts, and the latest report is kept as `last_explore`, so an
         interrupted run still leaves what it found.
         Returns states, actions, coverage, every endpoint seen (with whether it ran), the held writes with
-        their class and outcome, the external links, and where a marker typed in one place showed up again.
+        their class and outcome, the external links, where a marker typed in one place showed up again, and the
+        API paths and GraphQL operations the page's scripts name that the app never requested (panel=routes).
         """
         from .explore.core import Budget, CanaryBook, Explorer
         from .explore.local import LocalAdapter
@@ -2312,8 +2336,12 @@ class Session:
             raise
         finally:
             await adapter.stop()
+        with contextlib.suppress(*_driver.ERRORS):
+            named = await _devtools.routes(page, self.context, limit=500)
+            self.last_explore["unrequested_routes"] = [r["path"] for r in named["routes"] if not r["requested"]][:40]
+            self.last_explore["graphql"] = named["graphql"]
         self.events.emit("explore", stop=self.last_explore["stop"], actions=explorer.actions)
-        return self.last_explore
+        return self.redact(self.last_explore)
 
     async def warm(self, *, sites=None, dwell=(5.0, 12.0)):
         """Browse a few everyday sites the way a person would: open, read, scroll.

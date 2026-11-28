@@ -392,8 +392,10 @@ def create_mcp_server():
                     "from a captured request; method, url, headers (merged by name, null removes) and body "
                     "override it. Headers a page may not set (cookie, host, origin, referer, user-agent, sec-*) "
                     "are left to the browser and listed under dropped. Returns status, headers, body (limit "
-                    "chars), ms, and the seq of the request's own captured entry; with follow=false a redirect "
-                    "comes back with its status and location. Keep url on the program's in-scope hosts."
+                    "chars), ms, and the seq of the request's own captured entry. The browser never follows a "
+                    "redirect itself: follow=true (default) follows one only while it stays on the request's host "
+                    "or one listed in hosts; a redirect anywhere else, or any with follow=false, comes back "
+                    "unfollowed with its status and location. Keep url on the program's in-scope hosts."
                 ),
                 inputSchema={
                     "type": "object",
@@ -404,7 +406,10 @@ def create_mcp_server():
                         "method": {"type": "string"},
                         "headers": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
                         "body": {"type": "string"},
-                        "follow": {"type": "boolean", "default": True, "description": "follow redirects"},
+                        "follow": {"type": "boolean", "default": True,
+                                   "description": "follow redirects that stay on the request's host or hosts"},
+                        "hosts": {"type": "array", "items": {"type": "string"},
+                                  "description": "other in-scope hosts a redirect may be followed to"},
                         "credentials": {"type": "string", "enum": ["include", "same-origin", "omit"],
                                         "default": "include", "description": "omit sends it without cookies"},
                         "limit": {"type": "integer", "default": 100000, "description": "max body chars"},
@@ -423,8 +428,10 @@ def create_mcp_server():
                     "(default: the tab's origin): links leaving it are not followed, writes to other origins are "
                     "not sent; pages, scripts and images still load from anywhere. Returns states, coverage, "
                     "every endpoint seen (method, path template, params, body keys, whether it ran, what "
-                    "triggered it), held writes with class and outcome, external links, and marker flows "
-                    "(where a value typed in one place showed up again). Stops at 'actions' or 'seconds'; each "
+                    "triggered it), held writes with class and outcome, external links, marker flows "
+                    "(where a value typed in one place showed up again), and unrequested_routes and graphql: "
+                    "API paths and operations the page's scripts name that the app never called, the first "
+                    "places to test for hidden endpoints and IDOR. Stops at 'actions' or 'seconds'; each "
                     "action is an 'explore' event in hutch_events, and an interrupted run's partial report is "
                     "kept as the session's last_explore. Open the app and sign in first."
                 ),
@@ -1094,6 +1101,7 @@ def create_mcp_server():
             result = await session.request(
                 arguments.get("url"), method=arguments.get("method"), headers=arguments.get("headers"),
                 body=arguments.get("body"), seq=arguments.get("seq"), follow=arguments.get("follow", True),
+                hosts=tuple(arguments.get("hosts") or ()),
                 credentials=arguments.get("credentials", "include"), limit=arguments.get("limit", 100_000))
             return [TextContent(type="text", text=_json(result))]
 

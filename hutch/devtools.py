@@ -44,7 +44,8 @@ MAPS_MAX = 20
 MAP_MAX = 30_000_000
 _FETCH_TEXT = """async ([url, max]) => {
     try {
-        const r = await fetch(url, {credentials: 'include'});
+        const r = await fetch(url, {credentials: 'include', redirect: 'manual'});
+        if (r.type === 'opaqueredirect') return {error: 'the map redirects elsewhere; not followed'};
         if (!r.ok) return {status: r.status};
         const text = await r.text();
         return {status: r.status, text: text.length > max ? null : text, size: text.length};

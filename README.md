@@ -91,7 +91,8 @@ Everything below is read from what Chrome already knows, so the page cannot tell
 - Repeater (`hutch_request`): resend a captured request (by `seq`) or a new one, with method, url, headers and
   body edited, from the session's tab on that origin, so it carries real Chrome's TLS, the tab's cookies and
   the app's CORS context. Headers a page may not set are left to the browser and listed; the response comes
-  back with status, headers and body, and a redirect is returned unfollowed when asked.
+  back with status, headers and body. The browser never follows a redirect itself: Hutch follows one only
+  while it stays on the request's host (or one you list), and returns any other unfollowed with its location.
 - Elements (`hutch_devtools panel=elements`): one element's attributes, box, computed styles and HTML.
 - Sources (`panel=sources`): the scripts a page loaded and the captured text of any of them.
 - Routes (`panel=routes`): the API paths, same-site URLs, GraphQL operations and source maps named in the

@@ -185,6 +185,7 @@ async def test_divs_with_listeners_and_delegated_pointer_rows_are_explored_and_r
         paths = {e["path"] for e in report["endpoints"] if e["method"] == "GET"}
         assert {"/api/ping", "/api/pong", "/api/button", "/api/plan?v"} <= paths, (paths, hits)
         assert "/api/plan?v=pro" in hits, hits
+        assert "/api/never-called" in report["unrequested_routes"], report
         routes = await session.devtools("routes")
         assert {"path": "/api/never-called", "requested": False} in [
             {k: r[k] for k in ("path", "requested")} for r in routes["routes"]], routes
