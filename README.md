@@ -75,12 +75,25 @@ Run several for several accounts.
 
 `hutch-mcp` serves the tools: `hutch_sessions`, `hutch_navigate`, `hutch_interact`, `hutch_observe`,
 `hutch_page_state`, `hutch_content`, `hutch_screenshot`, `hutch_evaluate`, `hutch_network`,
-`hutch_events`, `hutch_cookies`, `hutch_pages`, `hutch_handoff`, `hutch_auth` and `hutch_call`.
+`hutch_devtools`, `hutch_events`, `hutch_cookies`, `hutch_pages`, `hutch_handoff`, `hutch_auth` and
+`hutch_call`.
 
-- Network: every request with type, status, size and timing.
+Everything below is read from what Chrome already knows, so the page cannot tell it is being watched.
+
+- Network (`hutch_network`): every request with type, status, headers, captured text bodies, transfer
+  size, timing phases (dns, connect, tls, wait, download), server address, TLS details, redirect source,
+  frame, service-worker origin and the cookies each response set (names and attributes, never values).
+  Its `log` list is the browser's own console: failed loads, CSP and security violations, deprecations.
+- Elements (`hutch_devtools panel=elements`): one element's attributes, box, computed styles and HTML.
+- Sources (`panel=sources`): the scripts a page loaded and the captured text of any of them.
+- Application (`panel=application`): cookies, local and session storage, IndexedDB, CacheStorage, service
+  workers.
+- Performance (`panel=performance`): navigation and paint timings, resource totals by type.
+- WebSockets (`panel=websockets`): sockets and their frames.
+- HAR (`panel=har`): every captured request as a HAR 1.2 file.
 - JavaScript: `hutch_evaluate` runs in an isolated world the page cannot see, or in the page itself.
-- Console: listening to `console.*` needs `Runtime.enable`, which pages can detect, so console capture is
-  opt-in and belongs on pages you own or are debugging.
+- Page `console.*` calls need `Runtime.enable`, which pages can detect, so they are only captured with
+  `driver=playwright`, on pages you own.
 
 ## CLI
 

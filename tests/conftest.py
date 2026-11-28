@@ -1,4 +1,5 @@
-"""Test browsers never outlive the run: any Chrome on a test profile is killed with its whole group.
+"""Test browsers never outlive the run: a Chrome on a test profile that this run started, or that lost its
+starter, is killed with its whole group. Browsers owned by another live test run are left alone.
 
 Adapted from the CDP-test reaper in 6276dc9 so every test that launches Chrome is covered.
 """
@@ -19,6 +20,19 @@ _PREFIXES = tuple(os.fsencode(f"--user-data-dir={root}") for root in (
 ))
 
 
+def _ours_or_orphaned(pid):
+    """A browser this run started, or one whose starter is gone; never another live run's."""
+    with open(f"/proc/{pid}/stat") as f:
+        ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+    if ppid in (1, os.getpid()):
+        return True
+    try:
+        with open(f"/proc/{ppid}/comm") as f:
+            return f.read().strip() == "systemd"
+    except OSError:
+        return True
+
+
 def _browsers():
     if not sys.platform.startswith("linux"):
         return {}
@@ -30,7 +44,9 @@ def _browsers():
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 argv = f.read().split(b"\0")
-            if not any(arg.startswith(_PREFIXES) for arg in argv):
+            if not any(arg.startswith(_PREFIXES) for arg in argv) or any(a.startswith(b"--type=") for a in argv):
+                continue
+            if not _ours_or_orphaned(pid):
                 continue
             pgid = os.getpgid(pid)
         except (FileNotFoundError, PermissionError, ProcessLookupError):

@@ -16,6 +16,7 @@ from typing import Optional
 
 from . import browser as _browser
 from . import challenge as _challenge
+from . import devtools as _devtools
 from . import driver as _driver
 from . import human as _human
 from . import secrets as _secrets
@@ -1195,6 +1196,38 @@ class Session:
             }} catch(e) {}
             return {localStorage: ls, sessionStorage: ss};
         }""")
+
+    async def devtools(self, panel, *, selector=None, url=None, path=None, limit=None):
+        """A DevTools panel, read without touching the page's JavaScript world.
+
+        elements: one element (selector or ref) with attributes, box, computed styles and HTML.
+        sources: scripts the page loaded, or with ``url`` the captured text of one.
+        application: cookies, local and session storage, IndexedDB, CacheStorage, service workers.
+        performance: navigation and paint timings, resource totals by type.
+        websockets: sockets with their frames.
+        har: every captured request as a HAR 1.2 file at ``path`` (or the artifacts dir).
+        """
+        if panel not in _devtools.PANELS:
+            raise ValueError(f"panel must be one of {', '.join(_devtools.PANELS)}")
+        if panel == "har":
+            from hutch import __version__
+            from hutch.artifacts import ArtifactStore
+            entries = self.context.network.all() if self.context else []
+            data = _devtools.har(entries, version=__version__)
+            where = _devtools.write_har(data, path) if path else ArtifactStore().save_har(self.name, data).path
+            return {"path": where, "entries": len(entries)}
+        if panel == "websockets":
+            return _devtools.websockets(self.context, limit or 200)
+        page = self._require_page()
+        if panel == "elements":
+            if not selector:
+                raise ValueError("elements needs a selector or a ref")
+            return await _devtools.elements(page, _ref(selector))
+        if panel == "sources":
+            return await _devtools.sources(page, self.context, url=url, limit=limit or _devtools.SOURCE_MAX)
+        if panel == "application":
+            return await _devtools.application(page, self._context)
+        return await _devtools.performance(page)
 
     async def set_storage(self, key, value, *, session_storage=False):
         page = self._active_page()

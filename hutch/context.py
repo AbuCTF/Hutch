@@ -1,3 +1,4 @@
+import contextlib
 import fnmatch
 import os
 import time
@@ -21,6 +22,32 @@ class NetworkEntry:
     size: int = 0
     timestamp: float = 0.0
     phases: Optional[dict] = None
+    server: str | None = None
+    tls: dict | None = None
+    redirected_from: str | None = None
+    from_service_worker: bool = False
+    set_cookies: list | None = None
+    frame: str | None = None
+
+
+@dataclass
+class SocketEntry:
+    seq: int
+    url: str
+    opened: float
+    closed: float | None = None
+    sent: int = 0
+    received: int = 0
+
+
+@dataclass
+class FrameEntry:
+    seq: int
+    socket: int
+    direction: str
+    size: int
+    text: str | None = None
+    timestamp: float = 0.0
 
 
 @dataclass
@@ -80,6 +107,8 @@ _INTERNAL_SCHEMES = ("chrome://", "chrome-untrusted://", "chrome-extension://",
 
 _BODY_MAX = 65536
 _BODY_MAX_RESPONSE = 1_048_576  # 1 MB default for response body capture
+_SCRIPT_MAX = 8 * 1_048_576
+_FRAME_TEXT_MAX = 2048
 _BODY_BUDGET = int(float(os.environ.get("HUTCH_CAPTURE_MB", 64)) * 1_048_576)
 _CONSOLE_MAX = 16384
 _PENDING_MAX = 2000
@@ -114,6 +143,12 @@ def _should_capture_body(content_type):
     if ct.endswith(("+json", "+xml")):
         return True
     return False
+
+
+def _cookie_shape(raw):
+    """A Set-Cookie header as its name and attributes, never its value."""
+    parts = [p.strip() for p in raw.split(";")]
+    return {"name": parts[0].split("=", 1)[0].strip(), "attributes": [p for p in parts[1:] if p]}
 
 
 def _body_size(entry):
@@ -187,6 +222,8 @@ class Context:
         self.console = RingBuffer(console_cap)
         self.errors = RingBuffer(console_cap)
         self.navigations = RingBuffer(500)
+        self.websockets = RingBuffer(200)
+        self.frames = RingBuffer(2000)
         self._seq = 0
         self._pending = {}
         self._pages = set()
@@ -217,6 +254,7 @@ class Context:
         page.on("console", self._on_console)
         page.on("pageerror", self._on_error)
         page.on("framenavigated", self._on_navigation)
+        page.on("websocket", self._on_websocket)
 
     def _on_request(self, request):
         if request.url.startswith(_INTERNAL_SCHEMES):
@@ -260,16 +298,18 @@ class Context:
         entry.response_headers = dict(response.headers)
         entry.timing = (time.time() - entry.timestamp) * 1000
         entry.size = int(response.headers.get("content-length", 0))
+        await self._enrich(entry, response)
 
         # Capture response body for text-based content types within size limit
         content_type = response.headers.get("content-type", "")
+        cap = _SCRIPT_MAX if entry.resource_type == "script" else self._max_body_size
         if _should_capture_body(content_type):
             declared = int(response.headers.get("content-length", 0))
             # Skip only if content-length explicitly exceeds the cap
-            if declared <= 0 or declared <= self._max_body_size:
+            if declared <= 0 or declared <= cap:
                 try:
                     raw = await response.body()
-                    if raw is not None and len(raw) <= self._max_body_size:
+                    if raw is not None and len(raw) <= cap:
                         entry.response_body = raw.decode(
                             "utf-8", errors="replace")
                         entry.size = len(raw)
@@ -286,6 +326,50 @@ class Context:
             if len(self._answered) > _PENDING_MAX:
                 self._answered.pop(next(iter(self._answered)))
         self._emit("network", entry)
+
+    async def _enrich(self, entry, response):
+        """Where the answer came from: server address, TLS, redirect, frame, service worker, cookies set."""
+        request = response.request
+        with contextlib.suppress(Exception):
+            if request.redirected_from:
+                entry.redirected_from = request.redirected_from.url
+        with contextlib.suppress(Exception):
+            if request.frame.parent_frame:
+                entry.frame = request.frame.url
+        with contextlib.suppress(Exception):
+            entry.from_service_worker = bool(response.from_service_worker)
+        with contextlib.suppress(Exception):
+            addr = await response.server_addr()
+            if addr:
+                entry.server = f"{addr['ipAddress']}:{addr['port']}"
+        if entry.url.startswith("https:"):
+            with contextlib.suppress(Exception):
+                details = await response.security_details()
+                if details:
+                    entry.tls = {"protocol": details.get("protocol"), "issuer": details.get("issuer"),
+                                 "subject": details.get("subjectName"), "valid_to": details.get("validTo")}
+        with contextlib.suppress(Exception):
+            cookies = [_cookie_shape(h["value"]) for h in await response.headers_array()
+                       if h["name"].lower() == "set-cookie"]
+            if cookies:
+                entry.set_cookies = cookies
+
+    def _on_websocket(self, ws):
+        sock = SocketEntry(seq=self._next_seq(), url=ws.url, opened=time.time())
+        self.websockets.append(sock)
+        ws.on("framesent", lambda payload: self._frame(sock, "sent", payload))
+        ws.on("framereceived", lambda payload: self._frame(sock, "received", payload))
+        ws.on("close", lambda _ws: setattr(sock, "closed", time.time()))
+
+    def _frame(self, sock, direction, payload):
+        text = payload[:_FRAME_TEXT_MAX] if isinstance(payload, str) else None
+        size = len(payload.encode()) if isinstance(payload, str) else len(payload or b"")
+        if direction == "sent":
+            sock.sent += 1
+        else:
+            sock.received += 1
+        self.frames.append(FrameEntry(seq=self._next_seq(), socket=sock.seq, direction=direction,
+                                      size=size, text=text, timestamp=time.time()))
 
     async def _on_finished(self, request):
         """Chrome's own resource timing, split into phases, and the bytes that crossed the wire."""
@@ -433,6 +517,8 @@ class Context:
         self.console.clear()
         self.errors.clear()
         self.navigations.clear()
+        self.websockets.clear()
+        self.frames.clear()
         self._body_bytes = 0
         self._pending.clear()
         self._pages.clear()

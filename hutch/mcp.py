@@ -4,7 +4,7 @@ Sessions are real chromium processes reachable over CDP, so the MCP server, the 
 the CLI and a human's window can all work on the same profile at once.
 
 Tools: hutch_sessions, hutch_navigate, hutch_observe, hutch_interact,
-hutch_screenshot, hutch_page_state, hutch_network, hutch_cookies,
+hutch_screenshot, hutch_page_state, hutch_network, hutch_devtools, hutch_cookies,
 hutch_intercept, hutch_evaluate, hutch_content, hutch_diff, hutch_pages,
 hutch_health, hutch_auth, hutch_authz, hutch_call, hutch_events, hutch_handoff.
 
@@ -357,7 +357,10 @@ def create_mcp_server():
                     "Every request the page made, like DevTools' Network panel: method, URL, status, type, "
                     "request and response headers, bodies (text types), transfer size in bytes, and 'phases' "
                     "in milliseconds from Chrome's own timing (dns, connect, tls, wait = time to first byte, "
-                    "download, total). Filter by URL pattern or method; 'since' takes a seq for only what is new. "
+                    "download, total). Each answer also says where it came from: server (ip:port), tls (protocol, "
+                    "issuer, subject, valid_to), redirected_from, frame (for subframe requests), "
+                    "from_service_worker, and set_cookies (cookie names and attributes, never values). "
+                    "Filter by URL pattern or method; 'since' takes a seq for only what is new. "
                     "'log' holds the browser's own log lines like DevTools' Console: failed loads, CSP and "
                     "security violations, deprecations, interventions. Page console.* calls are not captured "
                     "under patchright, because listening to them is detectable; use driver=playwright on a "
@@ -373,6 +376,38 @@ def create_mcp_server():
                         "limit": {"type": "integer", "default": 50, "description": "Max entries to return"},
                     },
                     "required": ["session"],
+                },
+            ),
+            Tool(
+                name="hutch_devtools",
+                description=(
+                    "DevTools panels, read without touching the page's JavaScript (the page cannot see them). "
+                    "panel=elements: one element by selector or ref (e12) with its tag, attributes, bounding box, "
+                    "computed styles (display, visibility, opacity, position, z-index, pointer-events, colors, "
+                    "font-size), visible text and outerHTML (4 KB). "
+                    "panel=sources: every script the page loaded (url, status, size, whether its text was "
+                    "captured) plus the inline script count; with url, that script's captured text (limit chars). "
+                    "panel=application: cookies for the page's origin, localStorage, sessionStorage, IndexedDB "
+                    "databases, CacheStorage keys and service worker registrations; anything unreadable comes back "
+                    "as an error string. "
+                    "panel=performance: navigation timing, first-paint / first-contentful-paint / "
+                    "largest-contentful-paint, and resource counts and bytes by type. "
+                    "panel=websockets: each WebSocket with its frames (direction, size, first 2 KB of text). "
+                    "panel=har: writes every captured request as a HAR 1.2 file (to path, or the artifacts dir) "
+                    "and returns the path."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string", "description": "Session name"},
+                        "panel": {"type": "string",
+                                  "enum": ["elements", "sources", "application", "performance", "websockets", "har"]},
+                        "selector": {"type": "string", "description": "elements: CSS selector or snapshot ref"},
+                        "url": {"type": "string", "description": "sources: script URL whose text to return"},
+                        "path": {"type": "string", "description": "har: file to write"},
+                        "limit": {"type": "integer", "description": "sources: max chars; websockets: max frames per socket"},
+                    },
+                    "required": ["session", "panel"],
                 },
             ),
             # 8. cookies
@@ -994,6 +1029,13 @@ def create_mcp_server():
                 "total": len(entries),
                 "log": log,
             }))]
+
+        if name == "hutch_devtools":
+            session = await _get_session(arguments["session"])
+            result = await session.devtools(
+                arguments["panel"], selector=arguments.get("selector"), url=arguments.get("url"),
+                path=arguments.get("path"), limit=arguments.get("limit"))
+            return [TextContent(type="text", text=_json(result))]
 
         # ------ hutch_cookies
         if name == "hutch_cookies":
