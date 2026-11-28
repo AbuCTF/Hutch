@@ -1258,11 +1258,14 @@ class Session:
             return {localStorage: ls, sessionStorage: ss};
         }""")
 
-    async def devtools(self, panel, *, selector=None, url=None, path=None, limit=None):
+    async def devtools(self, panel, *, selector=None, url=None, path=None, limit=None, maps=False, hosts=()):
         """A DevTools panel, read without touching the page's JavaScript world.
 
         elements: one element (selector or ref) with attributes, box, computed styles and HTML.
         sources: scripts the page loaded, or with ``url`` the captured text of one.
+        routes: API paths, same-site URLs, GraphQL operations and source maps the page's scripts name, each
+            marked with whether the app has requested it yet; ``maps=True`` also reads the source maps on the
+            page's host (and ``hosts``) and searches the original files they carry.
         application: cookies, local and session storage, IndexedDB, CacheStorage, service workers.
         performance: navigation and paint timings, resource totals by type.
         websockets: sockets with their frames.
@@ -1281,15 +1284,17 @@ class Session:
             return self.redact(_devtools.websockets(self.context, limit or 200))
         page = self._require_page()
         await self._remember_masked(page)
-        return self.redact(await self._panel(page, panel, selector, url, limit))
+        return self.redact(await self._panel(page, panel, selector, url, limit, maps, hosts))
 
-    async def _panel(self, page, panel, selector, url, limit):
+    async def _panel(self, page, panel, selector, url, limit, maps=False, hosts=()):
         if panel == "elements":
             if not selector:
                 raise ValueError("elements needs a selector or a ref")
             return await _devtools.elements(page, _ref(selector))
         if panel == "sources":
             return await _devtools.sources(page, self.context, url=url, limit=limit or _devtools.SOURCE_MAX)
+        if panel == "routes":
+            return await _devtools.routes(page, self.context, limit=limit or 500, maps=maps, hosts=tuple(hosts or ()))
         if panel == "application":
             return await _devtools.application(page, self._context)
         return await _devtools.performance(page)

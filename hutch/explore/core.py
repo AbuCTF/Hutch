@@ -38,6 +38,7 @@ from hutch.explore.types import (
 )
 
 FILLABLE = frozenset({"textbox", "searchbox", "combobox", "spinbutton"})
+PRESSABLE = frozenset({"button", "clickable"})
 WEIGHTY = re.compile(
     r"setting|admin|account|profile|api[ _-]?key|token|secret|webhook|invite|share|member|role|permission|"
     r"export|import|upload|file|billing|payment|plan|integration|password|e-?mail|2fa|mfa|delete|transfer",
@@ -337,7 +338,7 @@ class Explorer:
                 self.ledger.mark(target, CellStatus.FIRED)
 
     async def _fire(self, current: StateKey, cell: CoverageCell, element: Element) -> StateKey:
-        if element.role == "button":
+        if element.role in PRESSABLE:
             await self._fill_rest(current)
         action: ExplorerAction = (
             Fill(element.ref, self.book.mint(cell)) if element.role in FILLABLE else Click(element.ref)

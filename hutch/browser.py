@@ -392,13 +392,19 @@ def headless_display(screen, desktop, *, touch=False, window_size=None):
 
 
 def forget_tabs(user_data_dir):
-    """Delete the saved session so Chrome has no tabs to reopen, whatever its startup setting says."""
+    """Delete the saved session so Chrome has no tabs to reopen, whatever its startup setting says.
+
+    Chrome keeps it in Sessions/ and, when its encrypted-session field trial is on, in Sessions_Encrypted/ too;
+    it restores from either, so every Sessions* folder is emptied.
+    """
     if not os.path.isdir(user_data_dir):
         return
     for profile in ("Default", *(d for d in os.listdir(user_data_dir) if d.startswith("Profile "))):
         root = os.path.join(user_data_dir, profile)
-        sessions = os.path.join(root, "Sessions")
-        saved = [os.path.join(sessions, f) for f in os.listdir(sessions)] if os.path.isdir(sessions) else []
+        if not os.path.isdir(root):
+            continue
+        folders = [os.path.join(root, d) for d in os.listdir(root) if d.startswith("Sessions")]
+        saved = [os.path.join(d, f) for d in folders if os.path.isdir(d) for f in os.listdir(d)]
         for path in saved + [os.path.join(root, n) for n in ("Current Session", "Current Tabs", "Last Session",
                                                              "Last Tabs")]:
             with contextlib.suppress(FileNotFoundError, IsADirectoryError):

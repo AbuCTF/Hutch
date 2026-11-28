@@ -51,12 +51,14 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 NUMBER = re.compile(r"\d+")
 MAX_CHECKPOINTS = 512
 MAX_ELEMENTS = 400
+MAX_CLICKABLES = 80
 MAX_VISIBLE_TEXT_BYTES = 64_000
 _INTERACTIVE_ROLES = frozenset({
     "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio",
     "switch", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "option",
     "spinbutton", "slider", "listbox",
 })
+_NOT_CONTROLS = frozenset({"html", "head", "body", "label", "option"})
 _CONSTRAINT_ATTRIBUTES = ("maxlength", "minlength", "pattern", "min", "max", "step")
 _ID_SEGMENT = re.compile(
     r"^(\d+|[0-9a-f]{12,}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|[A-Za-z0-9_.~-]{24,})$", re.I)
@@ -301,7 +303,7 @@ class LocalAdapter:
                 "responseHeaders": [{"name": "content-length", "value": "0"}], "body": ""})
 
     async def _send(self, method: str, params: Mapping | None = None) -> dict:
-        if method.split(".", 1)[0] not in ("DOM", "Accessibility"):
+        if method.split(".", 1)[0] not in ("DOM", "DOMSnapshot", "Accessibility"):
             raise AdapterError(f"forbidden page CDP command: {method}")
         if self._cdp is None or self._cdp_for is not self.page:
             self._cdp = await self.page.context.new_cdp_session(self.page)
@@ -335,7 +337,71 @@ class LocalAdapter:
             })
             if len(elements) >= MAX_ELEMENTS:
                 break
-        return elements
+        return elements + (await self._clickables({int(e["ref"][1:]) for e in elements}))[:MAX_ELEMENTS - len(elements)]
+
+    async def _clickables(self, controls: set[int]) -> list[dict]:
+        """Controls the accessibility tree does not call controls: elements with their own click listeners, and
+        the outermost element of a pointer-cursor region, where frameworks delegate handlers to the root. An
+        element that wraps a real control, or sits inside one, is not counted."""
+        snap = await self._send("DOMSnapshot.captureSnapshot", {"computedStyles": ["cursor", "visibility"]})
+        strings, doc = snap["strings"], snap["documents"][0]
+        nodes, layout = doc["nodes"], doc["layout"]
+        parents, backends = nodes["parentIndex"], nodes["backendNodeId"]
+        listening = set((nodes.get("isClickable") or {}).get("index") or ())
+        pointer, shown = {}, set()
+        for i, n in enumerate(layout["nodeIndex"]):
+            if n in pointer:
+                continue
+            cursor, visibility = ([strings[k] if k >= 0 else "" for k in layout["styles"][i]] + ["", ""])[:2]
+            pointer[n] = cursor == "pointer"
+            _, _, width, height = layout["bounds"][i]
+            if width > 0 and height > 0 and visibility != "hidden":
+                shown.add(n)
+        children: dict[int, list[int]] = {}
+        for n, parent in enumerate(parents):
+            children.setdefault(parent, []).append(n)
+        wraps, inside = set(), set()
+        for n, backend in enumerate(backends):
+            if backend in controls:
+                inside.add(n)
+                parent = parents[n]
+                while parent >= 0 and parent not in wraps:
+                    wraps.add(parent)
+                    parent = parents[parent]
+
+        def text(n: int) -> str:
+            out, stack = [], [n]
+            while stack and sum(map(len, out)) < 160:
+                node = stack.pop()
+                if nodes["nodeType"][node] == 3 and nodes["nodeValue"][node] >= 0:
+                    out.append(strings[nodes["nodeValue"][node]])
+                stack.extend(reversed(children.get(node, ())))
+            return " ".join(" ".join(out).split())[:160]
+
+        found, chosen = [], set()
+        for n in sorted(shown):
+            tag = strings[nodes["nodeName"][n]].lower()
+            if nodes["nodeType"][n] != 1 or tag in _NOT_CONTROLS or tag.startswith(":") or n in wraps:
+                continue
+            if not (n in listening or (pointer[n] and not pointer.get(parents[n], False))):
+                continue
+            ancestor = parents[n]
+            while ancestor >= 0 and ancestor not in inside and ancestor not in chosen:
+                ancestor = parents[ancestor]
+            if ancestor >= 0:
+                continue
+            flat = [strings[k] for k in (nodes["attributes"][n] or ())]
+            attributes = dict(zip(flat[::2], flat[1::2], strict=False))
+            name = attributes.get("aria-label") or attributes.get("title") or text(n)
+            chosen.add(n)
+            found.append({
+                "ref": f"n{backends[n]}", "role": "clickable", "name": name, "tag": tag, "input_type": None,
+                "field": attributes.get("id"), "disabled": False, "constraints": {},
+                "listeners": ("click",) if n in listening else None,
+            })
+            if len(found) >= MAX_CLICKABLES:
+                break
+        return found
 
     async def _text(self) -> str:
         root = (await self._send("DOM.getDocument", {"depth": 0}))["root"]["backendNodeId"]
@@ -367,7 +433,7 @@ class LocalAdapter:
         elements = tuple(
             Element(ref=ElementRef(e["ref"]), role=e["role"], name_template=name_template(e["name"]),
                     css_path=f"{e['tag']}[{e['field'] or ''}]", disabled=e["disabled"],
-                    input_type=e["input_type"], constraints=dict(e["constraints"]))
+                    input_type=e["input_type"], constraints=dict(e["constraints"]), listeners=e.get("listeners"))
             for e in found)
         seen = tuple(h for h, value in self.canaries.items() if value in text)
         return SurfaceSnapshot(origin=_origin(url), url_template=_path_template(url), url_digest=_digest(url),

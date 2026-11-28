@@ -135,3 +135,62 @@ async def test_an_interrupted_run_keeps_its_partial_report_and_progress_events()
     finally:
         await pool.stop()
         await app.stop()
+
+
+_WIDGETS = b"""<html><body><div id="root"><h1>Board</h1>
+<div class="card" onclick="fetch('/api/ping')">Ping card</div>
+<span class="row" style="cursor:pointer" data-go="/api/pong">Pong row</span>
+<button onclick="fetch('/api/button')">Real button</button></div>
+<script>
+document.getElementById('root').addEventListener('click', e => {
+  const go = e.target.closest('[data-go]'); if (go) fetch(go.dataset.go);
+});
+const later = '/api/never-called';
+</script><script src="/app.js"></script></body></html>"""
+_MAP = b'{"version":3,"sources":["src/admin.ts"],"sourcesContent":["fetch(`/api/hidden-admin/${id}`)"],"mappings":""}'
+
+
+@pytest.mark.asyncio
+async def test_divs_with_listeners_and_delegated_pointer_rows_are_explored_and_routes_list_the_rest():
+    import http.server
+    import threading
+
+    hits = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            kind, body = {"/app.js": ("text/javascript", b"window.ready = 1;\n//# sourceMappingURL=app.js.map"),
+                          "/app.js.map": ("application/json", _MAP)}.get(self.path, ("text/html", _WIDGETS))
+            if self.path.startswith("/api/"):
+                kind, body = "application/json", b"{}"
+            self.send_response(200)
+            self.send_header("content-type", kind)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    pool = Pool(base_dir=tempfile.mkdtemp(prefix="hutch-test-explore-"), max_sessions=1)
+    await pool.start()
+    try:
+        session = await pool.create("explore-widgets", headless=True)
+        await session.new_page()
+        await session.goto(f"http://127.0.0.2:{server.server_port}/")
+        report = await session.explore(actions=10)
+        paths = {e["path"] for e in report["endpoints"] if e["method"] == "GET"}
+        assert {"/api/ping", "/api/pong", "/api/button"} <= paths, (paths, hits)
+        routes = await session.devtools("routes")
+        assert {"path": "/api/never-called", "requested": False} in [
+            {k: r[k] for k in ("path", "requested")} for r in routes["routes"]], routes
+        assert "/app.js.map" not in hits and "original_files" not in routes
+        routes = await session.devtools("routes", maps=True)
+        assert "/app.js.map" in hits and routes["original_files"] == ["src/admin.ts"], routes
+        assert {"path": "/api/hidden-admin/{}", "requested": False} in [
+            {k: r[k] for k in ("path", "requested")} for r in routes["routes"]], routes
+    finally:
+        await pool.stop()
+        server.shutdown()

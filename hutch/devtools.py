@@ -9,10 +9,11 @@ import contextlib
 import datetime
 import json
 import os
+import re
 from dataclasses import asdict
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit
 
-PANELS = ("elements", "sources", "application", "performance", "websockets", "har")
+PANELS = ("elements", "sources", "routes", "application", "performance", "websockets", "har")
 STYLE = ("display", "visibility", "opacity", "position", "z-index", "pointer-events", "color",
          "background-color", "font-size")
 HTML_MAX = 4096
@@ -29,6 +30,26 @@ _INSPECT = """(el, props) => {
 }""".replace("HTML_MAX", str(HTML_MAX))
 
 _INLINE = """() => Array.from(document.scripts).filter(s => !s.src).map(s => (s.textContent || '').length)"""
+_INLINE_TEXT = """() => Array.from(document.scripts).filter(s => !s.src).map(s => s.textContent || '')"""
+
+_LITERAL = re.compile(r"""(["'`])((?:https?:)?/[^"'`\s<>]{1,300}?)\1""")
+_STATIC = re.compile(r"\.(?:m?js|css|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|otf|eot|map|mp[34]|webm|wasm)(?:[?#]|$)",
+                     re.IGNORECASE)
+_GQL_TEXT = re.compile(r"\b(query|mutation|subscription)\s+([A-Za-z_]\w*)\s*[({]")
+_GQL_AST = re.compile(r'"?operation"?\s*:\s*"(query|mutation|subscription)"\s*,\s*"?name"?\s*:\s*\{\s*"?kind"?\s*:'
+                      r'\s*"Name"\s*,\s*"?value"?\s*:\s*"(\w+)"')
+_SOURCE_MAP = re.compile(r"[#@]\s*sourceMappingURL=([^\s'\"*]+)")
+SCRIPTS_MAX = 80
+MAPS_MAX = 20
+MAP_MAX = 30_000_000
+_FETCH_TEXT = """async ([url, max]) => {
+    try {
+        const r = await fetch(url, {credentials: 'include'});
+        if (!r.ok) return {status: r.status};
+        const text = await r.text();
+        return {status: r.status, text: text.length > max ? null : text, size: text.length};
+    } catch (e) { return {error: String(e)}; }
+}"""
 
 _APPLICATION = """async () => {
     const out = {};
@@ -138,6 +159,115 @@ async def sources(page, context, *, url=None, limit=SOURCE_MAX):
                                    "frame": None})
     inline = await page.evaluate(_INLINE)
     return {"external": list(latest.values()), "inline": {"count": len(inline), "bytes": sum(inline)}}
+
+
+def _site(host):
+    return ".".join(host.split(".")[-2:])
+
+
+def _template(path):
+    return re.sub(r"\$\{[^}]*\}", "{}", path.split("?", 1)[0].split("#", 1)[0])
+
+
+def _requested(template, paths):
+    if template.endswith("/") and template != "/":
+        return any(p.startswith(template) for p in paths)
+    pattern = re.compile("^" + re.escape(template).replace(r"\{\}", "[^/]+") + "/?$")
+    return any(pattern.match(p) for p in paths)
+
+
+async def _read_map(page, ref, script_text):
+    """A source map's JSON, from a data: URI in the script or fetched through the page like DevTools does."""
+    if ref == "inline":
+        match = re.search(r"sourceMappingURL=data:[^,]*?(;base64)?,([^\s'\"*]+)", script_text or "")
+        if not match:
+            return None, "no inline map"
+        raw = match.group(2)
+        text = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "replace") if match.group(1) else raw
+    else:
+        got = await page.evaluate(_FETCH_TEXT, [ref, MAP_MAX])
+        if not got.get("text"):
+            return None, got.get("error") or (f"status {got['status']}" if got.get("status", 200) != 200
+                                               else f"larger than {MAP_MAX} bytes")
+        text = got["text"]
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None, "not JSON"
+    return (data, None) if isinstance(data, dict) else (None, "not a source map")
+
+
+async def routes(page, context, *, limit=500, maps=False, hosts=()):
+    """Endpoints the page's scripts name, whether or not the app has called them yet.
+
+    Path and URL literals, GraphQL operations and source maps, read from captured script text, the browser
+    cache and inline scripts. Each route is marked with whether the browser has requested it; unrequested ones
+    come first. With ``maps``, source maps on the page's host (or one in ``hosts``) are read too, the way
+    DevTools fetches them, and the original sources they carry are searched the same way.
+    """
+    host = urlsplit(page.url).hostname or ""
+    entries = context.network.all() if context else []
+    texts = {e.url: e.response_body for e in entries if e.resource_type == "script" and e.response_body is not None}
+    for url, _ in (await _cached_scripts(page))[:SCRIPTS_MAX]:
+        if url not in texts and len(texts) < SCRIPTS_MAX and (text := await _cached_scripts(page, url)) is not None:
+            texts[url] = text
+    for i, text in enumerate(await page.evaluate(_INLINE_TEXT)):
+        texts[f"{page.url}#inline-{i + 1}"] = text
+    found_maps = {}
+    for e in entries:
+        headers = e.response_headers or {}
+        if e.resource_type == "script" and (header := headers.get("sourcemap") or headers.get("x-sourcemap")):
+            found_maps[e.url, urljoin(e.url, header)] = None
+    for script, text in texts.items():
+        for match in _SOURCE_MAP.finditer(text):
+            target = match.group(1)
+            found_maps[script, "inline" if target.startswith("data:") else urljoin(script, target)] = None
+    sourcemaps = [{"script": script, "map": ref} for script, ref in found_maps]
+    scripts, files, map_errors = len(texts), set(), {}
+    if maps:
+        allowed = {host, *hosts}
+        readable = [m for m in sourcemaps if m["map"] == "inline" or urlsplit(m["map"]).hostname in allowed]
+        for m in readable[:MAPS_MAX]:
+            key = m["map"] if m["map"] != "inline" else f"{m['script']} (inline)"
+            data, error = await _read_map(page, m["map"], texts.get(m["script"]))
+            if error:
+                map_errors[key] = error
+                continue
+            sources, contents = data.get("sources") or [], data.get("sourcesContent") or []
+            for i, name in enumerate(sources):
+                if not isinstance(name, str) or "node_modules" in name:
+                    continue
+                files.add(name)
+                if i < len(contents) and isinstance(contents[i], str):
+                    texts[f"{key}!{name}"] = contents[i]
+    found, urls, others, gql = {}, set(), set(), {"query": set(), "mutation": set(), "subscription": set()}
+    for script, text in texts.items():
+        for kind, name in (*_GQL_TEXT.findall(text), *_GQL_AST.findall(text)):
+            gql[kind].add(name)
+        for _, literal in _LITERAL.findall(text):
+            if _STATIC.search(literal) or "\\" in literal or not re.search(r"[A-Za-z]", literal):
+                continue
+            if literal.startswith(("http", "//")):
+                parts = urlsplit(literal if literal.startswith("http") else "https:" + literal)
+                if not parts.hostname or "." not in parts.hostname:
+                    continue
+                if _site(parts.hostname) != _site(host):
+                    others.add(parts.hostname)
+                    continue
+                urls.add(f"{parts.scheme}://{parts.netloc}{_template(parts.path) or '/'}")
+                literal = parts.path
+            if literal and literal != "/":
+                found.setdefault(_template(literal), set()).add(script)
+    paths = {urlsplit(e.url).path for e in entries if _site(urlsplit(e.url).hostname or "") == _site(host)}
+    listed = sorted(({"path": path, "requested": _requested(path, paths), "in": sorted(where)[:3]}
+                     for path, where in found.items()), key=lambda r: (r["requested"], r["path"]))
+    out = {"scripts": scripts, "routes": listed[:limit], "total": len(listed), "urls": sorted(urls)[:limit],
+           "hosts": sorted(others), "graphql": {k: sorted(v) for k, v in gql.items() if v},
+           "sourcemaps": sourcemaps[:limit]}
+    if maps:
+        out["original_files"] = sorted(files)[:limit]
+        out["map_errors"] = map_errors
+    return out
 
 
 async def application(page, browser_context):

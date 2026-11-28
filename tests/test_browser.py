@@ -196,3 +196,13 @@ def test_a_fixed_port_is_published_for_the_files_readers(tmp_path):
         assert browser.read_endpoint(str(tmp_path)) == (port, f"ws://127.0.0.1:{port}/devtools/browser/abc")
     finally:
         server.shutdown()
+
+
+def test_forget_tabs_empties_every_sessions_folder_and_keeps_session_storage(tmp_path):
+    files = ["Default/Sessions/Tabs_1", "Default/Sessions_Encrypted/Tabs_2", "Profile 1/Sessions_Encrypted/Session_3",
+             "Default/Session Storage/000003.log", "Default/Current Session"]
+    for name in files:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x")
+    browser.forget_tabs(str(tmp_path))
+    assert [n for n in files if (tmp_path / n).exists()] == ["Default/Session Storage/000003.log"]

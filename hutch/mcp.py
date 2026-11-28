@@ -418,6 +418,11 @@ def create_mcp_server():
                     "font-size), visible text and outerHTML (4 KB). "
                     "panel=sources: every script the page loaded (url, status, size, whether its text was "
                     "captured) plus the inline script count; with url, that script's captured text (limit chars). "
+                    "panel=routes: the API paths, same-site URLs, GraphQL operations and source maps named in "
+                    "the page's scripts (captured, cached and inline), each path marked requested or not, "
+                    "unrequested first, plus the third-party hosts the scripts mention; maps=true also reads "
+                    "the source maps on the page's host (and any in hosts, which must be in scope) the way "
+                    "DevTools does, lists the original files and searches their code too. "
                     "panel=application: cookies for the page's origin, localStorage, sessionStorage, IndexedDB "
                     "databases, CacheStorage keys and service worker registrations; anything unreadable comes back "
                     "as an error string. "
@@ -432,11 +437,16 @@ def create_mcp_server():
                     "properties": {
                         "session": {"type": "string", "description": "Session name"},
                         "panel": {"type": "string",
-                                  "enum": ["elements", "sources", "application", "performance", "websockets", "har"]},
+                                  "enum": ["elements", "sources", "routes", "application", "performance",
+                                           "websockets", "har"]},
                         "selector": {"type": "string", "description": "elements: CSS selector or snapshot ref"},
                         "url": {"type": "string", "description": "sources: script URL whose text to return"},
                         "path": {"type": "string", "description": "har: file to write"},
-                        "limit": {"type": "integer", "description": "sources: max chars; websockets: max frames per socket"},
+                        "maps": {"type": "boolean", "default": False,
+                                 "description": "routes: also read source maps and search the original files"},
+                        "hosts": {"type": "array", "items": {"type": "string"},
+                                  "description": "routes: other in-scope hosts whose source maps may be read"},
+                        "limit": {"type": "integer", "description": "sources: max chars; routes: max entries; websockets: max frames per socket"},
                     },
                     "required": ["session", "panel"],
                 },
@@ -1080,7 +1090,8 @@ def create_mcp_server():
             session = await _get_session(arguments["session"])
             result = await session.devtools(
                 arguments["panel"], selector=arguments.get("selector"), url=arguments.get("url"),
-                path=arguments.get("path"), limit=arguments.get("limit"))
+                path=arguments.get("path"), limit=arguments.get("limit"), maps=bool(arguments.get("maps")),
+                hosts=arguments.get("hosts") or ())
             return [TextContent(type="text", text=_json(result))]
 
         # ------ hutch_cookies

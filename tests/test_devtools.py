@@ -155,3 +155,68 @@ def test_sources_lists_scripts_and_returns_captured_text():
     assert missing["captured"] is False and missing["status"] == 200
     early = asyncio.run(devtools.sources(_Page(), context, url="https://a.test/early.js"))
     assert early["cached"] is True and early["text"] == "fetch('/api/x')"
+
+
+class _RoutesPage(_Page):
+    url = "https://app.a.test/home"
+
+    async def evaluate(self, _expression, *args, **kw):
+        return ['window.cfg = {api: "https://api.a.test/v2/", sentry: "https://o1.ingest.sentry.io/api/9/"}']
+
+
+def test_routes_lists_what_scripts_name_and_marks_what_ran():
+    bundle = ("fetch('/api/x'); fetch(`/api/users/${id}/orders?page=1`); get('/api/admin/flags');"
+              "const logo = '/img/logo.svg'; const re = '/\\\\d+/'; post(\"/internal/\");"
+              'gql`mutation DeleteProject($id: ID!) { deleteProject(id: $id) }`;'
+              '{"kind":"OperationDefinition","operation":"query","name":{"kind":"Name","value":"Viewer"}}'
+              "\n//# sourceMappingURL=app.js.map")
+    context = Context()
+    context.network.append(NetworkEntry(seq=1, method="GET", url="https://app.a.test/static/app.js",
+                                        resource_type="script", status=200, response_body=bundle))
+    for seq, url in enumerate(("https://app.a.test/api/users/7/orders", "https://app.a.test/internal/ping"), 2):
+        context.network.append(NetworkEntry(seq=seq, method="GET", url=url, resource_type="fetch", status=200))
+    found = asyncio.run(devtools.routes(_RoutesPage(), context))
+    ran = {r["path"]: r["requested"] for r in found["routes"]}
+    assert ran == {"/api/x": False, "/api/users/{}/orders": True, "/api/admin/flags": False,
+                   "/internal/": True, "/v2/": False}, ran
+    assert [r["path"] for r in found["routes"]][:3] == ["/api/admin/flags", "/api/x", "/v2/"]
+    assert found["urls"] == ["https://api.a.test/v2/"] and found["hosts"] == ["o1.ingest.sentry.io"]
+    assert found["graphql"] == {"query": ["Viewer"], "mutation": ["DeleteProject"]}
+    assert found["sourcemaps"] == [{"script": "https://app.a.test/static/app.js",
+                                    "map": "https://app.a.test/static/app.js.map"}]
+    assert found["scripts"] == 3
+
+
+def test_routes_reads_source_maps_on_the_page_host_only():
+    import base64 as b64
+
+    inline_map = json.dumps({"sources": ["src/boot.ts"], "sourcesContent": ["fetch('/api/boot/config')"]})
+    fetched = []
+
+    class Page(_Page):
+        url = "https://app.a.test/home"
+
+        async def evaluate(self, expression, arg=None, **kw):
+            if expression == devtools._FETCH_TEXT:
+                fetched.append(arg[0])
+                return {"status": 200, "text": json.dumps({
+                    "sources": ["webpack:///src/admin/Flags.tsx", "webpack:///node_modules/react/index.js"],
+                    "sourcesContent": ["api.delete(`/api/admin/flags/${id}`)", "fetch('/api/react')"]})}
+            return ["boot()\n//# sourceMappingURL=data:application/json;base64,"
+                    + b64.b64encode(inline_map.encode()).decode()]
+
+    context = Context()
+    for seq, url in enumerate(("https://app.a.test/static/app.js", "https://cdn.other.test/lib.js"), 1):
+        context.network.append(NetworkEntry(seq=seq, method="GET", url=url, resource_type="script", status=200,
+                                            response_body="x()\n//# sourceMappingURL=" + url.rsplit("/", 1)[1] + ".map"))
+    found = asyncio.run(devtools.routes(Page(), context, maps=True))
+    assert fetched == ["https://app.a.test/static/app.js.map"]
+    assert found["original_files"] == ["src/boot.ts", "webpack:///src/admin/Flags.tsx"]
+    ran = {r["path"]: r for r in found["routes"]}
+    assert set(ran) == {"/api/admin/flags/{}", "/api/boot/config", "/api/x"}, ran
+    assert ran["/api/admin/flags/{}"]["in"] == ["https://app.a.test/static/app.js.map!webpack:///src/admin/Flags.tsx"]
+    assert found["map_errors"] == {}
+    plain = asyncio.run(devtools.routes(Page(), context))
+    assert "original_files" not in plain and len(fetched) == 1
+    assert {m["map"] for m in plain["sourcemaps"]} == {
+        "https://app.a.test/static/app.js.map", "https://cdn.other.test/lib.js.map", "inline"}

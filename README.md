@@ -90,6 +90,10 @@ Everything below is read from what Chrome already knows, so the page cannot tell
   Its `log` list is the browser's own console: failed loads, CSP and security violations, deprecations.
 - Elements (`hutch_devtools panel=elements`): one element's attributes, box, computed styles and HTML.
 - Sources (`panel=sources`): the scripts a page loaded and the captured text of any of them.
+- Routes (`panel=routes`): the API paths, same-site URLs, GraphQL operations and source maps named in the
+  page's scripts, each path marked with whether the app has requested it yet, unrequested first. With
+  `maps=true` it reads the source maps on the page's host (and any `hosts` you add) the way DevTools does,
+  lists the original files and searches their code too.
 - Application (`panel=application`): cookies, local and session storage, IndexedDB, CacheStorage, service
   workers.
 - Performance (`panel=performance`): navigation and paint timings, resource totals by type.
@@ -107,7 +111,8 @@ every snapshot, network body, DevTools panel, HAR file and command result.
 
 ### Explorer
 
-`hutch_explore` (or `session.explore()`) maps the app on the active tab like a tester: every control clicked, every
+`hutch_explore` (or `session.explore()`) maps the app on the active tab like a tester: every control clicked (including
+divs and rows that only have a click listener or a pointer cursor, which the accessibility tree misses), every
 field filled with a unique marker, every write held in the browser and classified before it may leave.
 `writes="none"` (default) refuses them all, so the app is mapped without being changed; `writes="own"` lets creates
 and updates of your own data through and still refuses deletes, sign-outs and password or email changes. It reports
