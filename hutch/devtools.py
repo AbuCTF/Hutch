@@ -4,6 +4,8 @@ Nothing here touches the page's JavaScript world: network data comes from the re
 watches, and every read of the page runs in Patchright's isolated world, which the page cannot see.
 """
 
+import base64
+import contextlib
 import datetime
 import json
 import os
@@ -79,14 +81,45 @@ async def elements(page, selector):
     return {**await found.first.evaluate(_INSPECT, list(STYLE), timeout=10000), "matches": count}
 
 
+async def _cached_scripts(page, url=None):
+    """Scripts in the frames' resource trees, the list DevTools shows for files loaded before it opened.
+
+    Without url, (url, size) for each; with url, that script's text from the browser's cache, or None.
+    """
+    cdp = await page.context.new_cdp_session(page)
+    try:
+        await cdp.send("Page.enable")
+        stack, scripts = [(await cdp.send("Page.getResourceTree"))["frameTree"]], []
+        while stack:
+            node = stack.pop()
+            stack.extend(node.get("childFrames") or [])
+            scripts += [(node["frame"]["id"], r) for r in node.get("resources") or [] if r.get("type") == "Script"]
+        if url is None:
+            return [(r["url"], r.get("contentSize")) for _, r in scripts]
+        frame = next((f for f, r in scripts if r["url"] == url), None)
+        if frame is None:
+            return None
+        body = await cdp.send("Page.getResourceContent", {"frameId": frame, "url": url})
+        if body.get("base64Encoded"):
+            return base64.b64decode(body["content"]).decode("utf-8", "replace")
+        return body["content"]
+    finally:
+        with contextlib.suppress(Exception):
+            await cdp.detach()
+
+
 async def sources(page, context, *, url=None, limit=SOURCE_MAX):
-    """Scripts the page loaded, or the text of one of them from the captured response."""
+    """Scripts the page loaded, or the text of one: from the captured response, else from the browser cache."""
     entries = context.network.all() if context else []
     if url:
         hit = next((e for e in reversed(entries) if e.url == url and e.response_body is not None), None)
         if hit is None:
             hit = next((e for e in reversed(entries) if e.url == url), None)
-            reason = "not captured (binary type, over the size cap, or loaded before the session watched)"
+            text = await _cached_scripts(page, url)
+            if text is not None:
+                return {"url": url, "captured": False, "cached": True, "status": hit.status if hit else None,
+                        "size": len(text), "text": text[:limit], "truncated": len(text) > limit}
+            reason = "not captured and not in the page's resource tree"
             return {"url": url, "captured": False, "status": hit.status if hit else None, "error": reason}
         body = hit.response_body
         return {"url": url, "captured": True, "status": hit.status, "size": hit.size,
@@ -100,6 +133,9 @@ async def sources(page, context, *, url=None, limit=SOURCE_MAX):
             continue
         latest[e.url] = {"url": e.url, "status": e.status, "size": e.size,
                          "captured": e.response_body is not None, "frame": e.frame}
+    for script, size in await _cached_scripts(page):
+        latest.setdefault(script, {"url": script, "status": None, "size": size, "captured": False, "cached": True,
+                                   "frame": None})
     inline = await page.evaluate(_INLINE)
     return {"external": list(latest.values()), "inline": {"count": len(inline), "bytes": sum(inline)}}
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 from dataclasses import asdict
@@ -757,7 +758,11 @@ def create_mcp_server():
         if trailer:
             result = list(result) + [TextContent(type="text", text=trailer)]
         from hutch import secrets
-        return [TextContent(type="text", text=secrets.redact(c.text)) if c.type == "text" else c
+        masked = ()
+        if sname and _pool is not None:
+            with contextlib.suppress(KeyError):
+                masked = (await _pool.get(sname))._masked
+        return [TextContent(type="text", text=secrets.redact(c.text, masked)) if c.type == "text" else c
                 for c in result]
 
     async def _dispatch(name: str, arguments: dict):
@@ -1022,7 +1027,7 @@ def create_mcp_server():
                 page = session._active_page()
                 if page:
                     try:
-                        result["dom"] = await page.aria_snapshot(mode="ai")
+                        result["dom"] = await session._aria(page)
                     except Exception:
                         result["dom"] = None
 

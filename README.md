@@ -95,6 +95,10 @@ Everything below is read from what Chrome already knows, so the page cannot tell
 - Page `console.*` calls need `Runtime.enable`, which pages can detect, so they are only captured with
   `driver=playwright`, on pages you own.
 
+Secrets stay out of what an agent reads. Values typed as `{{name}}` come back as `{{name}}`, and the value of any
+password, one-time-code, CSS-masked or credential-named field on the page comes back as `[masked]`, in every
+snapshot, network body, DevTools panel, HAR file and command result.
+
 ### Explorer
 
 `hutch_explore` (or `session.explore()`) maps the app on the active tab like a tester: every control clicked, every
@@ -102,7 +106,8 @@ field filled with a unique marker, every write held in the browser and classifie
 `writes="none"` (default) refuses them all, so the app is mapped without being changed; `writes="own"` lets creates
 and updates of your own data through and still refuses deletes, sign-outs and password or email changes. It reports
 states, endpoints and whether each ran, held writes with their class, external links, and where a marker typed in
-one place showed up again.
+one place showed up again. The tab never leaves the app: links and redirects to another origin, and links that
+open a new tab, are answered with 204 No Content and listed under `external`.
 
 ## CLI
 

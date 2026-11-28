@@ -208,6 +208,13 @@ class Explorer:
 
     async def run(self) -> Report:
         current, _ = await self._enter(await self.adapter.observe_surface(), 0)
+        try:
+            stop = await self._explore(current)
+        except RuntimeError as exc:
+            stop = f"error: {exc}"
+        return self.report(stop)
+
+    async def _explore(self, current: StateKey) -> str:
         dry_rounds = 0
         stop = "budget"
         while self.actions < self.budget.actions:
@@ -241,7 +248,7 @@ class Explorer:
                     continue
                 current, element = cell.state, fresh
             current = await self._fire(current, cell, element)
-        return self.report(stop)
+        return stop
 
     def report(self, stop: str) -> Report:
         return Report(

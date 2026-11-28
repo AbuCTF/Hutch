@@ -1,6 +1,7 @@
 """Secrets agents can type but never read: {{name}} placeholders, bound to domains, redacted from output."""
 
 import base64
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -175,12 +176,27 @@ def placeholder_for(value):
     return None
 
 
-def redact(text):
-    """Put placeholders back wherever a secret value appears in output."""
-    if not isinstance(text, str):
-        return text
-    pairs = {entry["value"]: "{{" + name + "}}" for name, entry in _load().items()}
-    return scrub(text, pairs)
+def redact(value, masked=()):
+    """Output with each stored secret put back as its {{name}} and each masked value as [masked].
+
+    value may be a string or any nest of dicts and lists of them.
+    """
+    pairs = {v: "[masked]" for v in masked}
+    pairs.update({entry["value"]: "{{" + name + "}}" for name, entry in _load().items() if entry.get("value")})
+    return _deep(value, pairs) if pairs else value
+
+
+def _deep(value, pairs):
+    if isinstance(value, str):
+        return scrub(value, pairs)
+    if isinstance(value, dict):
+        return {k: _deep(v, pairs) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_deep(v, pairs) for v in value]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.replace(value, **{f.name: _deep(getattr(value, f.name), pairs)
+                                             for f in dataclasses.fields(value) if f.init})
+    return value
 
 
 def scrub(text, pairs):

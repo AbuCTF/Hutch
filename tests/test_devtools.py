@@ -107,7 +107,32 @@ def test_har_without_phases_keeps_required_timings_non_negative():
     assert "serverIPAddress" not in har
 
 
+_TREE = {"frame": {"id": "F1"}, "resources": [
+    {"url": "https://a.test/early.js", "type": "Script", "contentSize": 14},
+    {"url": "https://a.test/s.css", "type": "Stylesheet"}], "childFrames": []}
+
+
+class _CDP:
+    async def send(self, method, params=None):
+        if method == "Page.getResourceTree":
+            return {"frameTree": _TREE}
+        if method == "Page.getResourceContent":
+            assert params == {"frameId": "F1", "url": "https://a.test/early.js"}
+            return {"content": "fetch('/api/x')", "base64Encoded": False}
+        return {}
+
+    async def detach(self):
+        pass
+
+
+class _Context:
+    async def new_cdp_session(self, _page):
+        return _CDP()
+
+
 class _Page:
+    context = _Context()
+
     async def evaluate(self, _expression, *args, **kw):
         return [10, 20]
 
@@ -120,10 +145,13 @@ def test_sources_lists_scripts_and_returns_captured_text():
     context.network.append(NetworkEntry(seq=3, method="GET", url="https://a.test/app.js", resource_type="script",
                                         status=0))
     listing = asyncio.run(devtools.sources(_Page(), context))
-    assert [(s["url"], s["captured"]) for s in listing["external"]] == [
-        ("https://a.test/app.js", True), ("https://a.test/big.js", False)]
+    assert [(s["url"], s["captured"], s.get("cached", False)) for s in listing["external"]] == [
+        ("https://a.test/app.js", True, False), ("https://a.test/big.js", False, False),
+        ("https://a.test/early.js", False, True)]
     assert listing["inline"] == {"count": 2, "bytes": 30}
     one = asyncio.run(devtools.sources(_Page(), context, url="https://a.test/app.js", limit=5))
     assert one["text"] == "let a" and one["truncated"] is True
     missing = asyncio.run(devtools.sources(_Page(), context, url="https://a.test/big.js"))
     assert missing["captured"] is False and missing["status"] == 200
+    early = asyncio.run(devtools.sources(_Page(), context, url="https://a.test/early.js"))
+    assert early["cached"] is True and early["text"] == "fetch('/api/x')"

@@ -3,8 +3,11 @@
 Observation reads the accessibility tree and DOM over a page CDP session, never page script. Clicks and
 typing are native input events. A context route holds every write: reads continue at once, any other method
 waits until the Explorer resolves it, and anything but ALLOW aborts it inside the browser. `allowed_origins` is
-the app's edge, not a filter: pages, scripts and images from anywhere load as usual, but a top-level navigation
-to another origin is not followed (it is recorded as an external link) and a write to another origin is not sent.
+the app's edge, not a filter: pages, scripts and images from anywhere load as usual, but the tab never leaves it.
+A link or script navigation to another origin, and a redirect from an app URL to another origin (seen at the
+response stage, before the browser follows it), are answered with 204 No Content so the tab stays where it is; a
+link that opens a new tab is answered the same way and the tab closed. Each is recorded. A write to another
+origin is not sent.
 With `writes="none"` every write is recorded and refused, so an app can be mapped without changing it.
 Raw URLs and input values stay inside the adapter and the resolver.
 """
@@ -151,6 +154,13 @@ class _Held:
     decided: asyncio.Future
 
 
+def _safe_origin(url: str) -> str:
+    try:
+        return _origin(url)
+    except AdapterError:
+        return url.split(":", 1)[0] + ":"
+
+
 class LocalAdapter:
     def __init__(self, page, role: Role, resolver: InputResolver, *,
                  allowed_origins: Iterable[str] | Callable[[str], bool] | None = None,
@@ -176,12 +186,27 @@ class LocalAdapter:
         self._checkpoints: dict[str, str] = {}
         self._return: str | None = None
         self._cdp = self._cdp_for = None
+        self._guard = self._main_frame = None
+        self._tasks: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         await self.page.context.route("**/*", self._route)
+        if self._allows is None:
+            return
+        self.page.context.on("page", self._on_tab)
+        self._guard = await self.page.context.new_cdp_session(self.page)
+        self._main_frame = (await self._guard.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+        self._guard.on("Fetch.requestPaused", self._on_document)
+        await self._guard.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Response"}]})
 
     async def stop(self) -> None:
         await self.page.context.unroute("**/*", self._route)
+        if self._guard is not None:
+            self.page.context.remove_listener("page", self._on_tab)
+            with contextlib.suppress(*_driver.ERRORS):
+                await self._guard.send("Fetch.disable")
+                await self._guard.detach()
+            self._guard = None
         for held in self._held.values():
             if not held.decided.done():
                 held.decided.set_result(Disposition.DENY)
@@ -194,13 +219,20 @@ class LocalAdapter:
             await route.continue_()
             return
         method = request.method.upper()
+        if self._allows is not None and request.is_navigation_request():
+            frame = self._frame_of(request)
+            why = ("new tab" if frame is None or frame.page is not self.page else
+                   "external link" if frame == self.page.main_frame and not self._allows(origin) else None)
+            if why:
+                self.blocked.append({"method": method, "origin": origin, "path_template": _path_template(url), "why": why})
+                await route.fulfill(status=204, body="")
+                return
         if self._allows is not None and not self._allows(origin):
-            leaving = request.is_navigation_request() and request.frame == self.page.main_frame
-            if not leaving and method in SAFE_METHODS:
+            if method in SAFE_METHODS:
                 await route.continue_()
                 return
             self.blocked.append({"method": method, "origin": origin, "path_template": _path_template(url),
-                                 "why": "external link" if leaving else "write to another origin"})
+                                 "why": "write to another origin"})
             await route.abort("blockedbyclient")
             return
         rid = RequestId(f"local:{self._next}")
@@ -223,6 +255,50 @@ class LocalAdapter:
             await route.continue_()
         else:
             await route.abort("blockedbyclient")
+
+    @staticmethod
+    def _frame_of(request):
+        try:
+            return request.frame
+        except _driver.ERRORS:
+            return None
+
+    def _outside(self, url: str) -> bool:
+        try:
+            return not self._allows(_origin(url))
+        except AdapterError:
+            return True
+
+    def _on_tab(self, page) -> None:
+        task = asyncio.ensure_future(self._close_tab(page))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _close_tab(self, page) -> None:
+        with contextlib.suppress(*_driver.ERRORS):
+            if await page.opener() is self.page:
+                await page.close()
+
+    def _on_document(self, event: dict) -> None:
+        task = asyncio.ensure_future(self._check_document(event))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _check_document(self, event: dict) -> None:
+        headers = {h["name"].lower(): h["value"] for h in event.get("responseHeaders") or []}
+        status = event.get("responseStatusCode") or 0
+        target = urllib.parse.urljoin(event["request"]["url"], headers.get("location", ""))
+        leaving = (event.get("frameId") == self._main_frame and 300 <= status < 400 and "location" in headers
+                   and self._outside(target))
+        with contextlib.suppress(*_driver.ERRORS):
+            if not leaving:
+                await self._guard.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+                return
+            self.blocked.append({"method": event["request"]["method"], "origin": _safe_origin(target),
+                                 "path_template": _path_template(target), "why": "redirect off the app"})
+            await self._guard.send("Fetch.fulfillRequest", {
+                "requestId": event["requestId"], "responseCode": 204,
+                "responseHeaders": [{"name": "content-length", "value": "0"}], "body": ""})
 
     async def _send(self, method: str, params: Mapping | None = None) -> dict:
         if method.split(".", 1)[0] not in ("DOM", "Accessibility"):
@@ -330,7 +406,11 @@ class LocalAdapter:
     async def _goto(self, url: str) -> None:
         if self._allows is not None and not self._allows(_origin(url)):
             raise AdapterError("checkpoint origin is no longer allowed")
-        await self.page.goto(url, wait_until="domcontentloaded")
+        try:
+            await self.page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        except _driver.TIMEOUTS:
+            if self.page.url != url:
+                raise AdapterError("the page did not come back within 60s") from None
 
     async def perform(self, action: ExplorerAction) -> ActionOutcome:
         before = self.page.url

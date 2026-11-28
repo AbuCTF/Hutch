@@ -94,6 +94,24 @@ _HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 
 _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
 
 
+_MASKED_JS = """() => {
+    const out = [];
+    const hint = /passw|passcode|passphrase|secret|token|api.?key|otp|one.?time|mfa|2fa|private.?key|bearer/i;
+    const walk = root => {
+        for (const e of root.querySelectorAll('*')) {
+            if (e.shadowRoot) walk(e.shadowRoot);
+            if (!(e.tagName === 'TEXTAREA' || (e.tagName === 'INPUT' && e.type !== 'hidden')) || !e.value) continue;
+            const auto = e.getAttribute('autocomplete') || '';
+            const css = getComputedStyle(e).webkitTextSecurity;
+            const words = [e.name, e.id, auto, e.getAttribute('aria-label'), e.placeholder].join(' ');
+            if (e.type === 'password' || (css && css !== 'none') || /password|one-time-code|cc-number|cc-csc/i.test(auto)
+                || hint.test(words)) out.push(e.value);
+        }
+    };
+    walk(document);
+    return out;
+}"""
+
 _UNNAMED = re.compile(r'^- (?P<role>button|link|menuitem|tab|option) \[ref=(?P<ref>[\w]+)\](?P<rest>.*)$')
 
 
@@ -245,6 +263,7 @@ class Session:
         self._agent_pages = weakref.WeakSet()
         self._target_ids = weakref.WeakKeyDictionary()
         self._seen = weakref.WeakKeyDictionary()
+        self._masked = set()
         self._front = None
         self._hosts = {}
         self._owner = f"{os.getpid()}-{os.urandom(3).hex()}"
@@ -1022,7 +1041,7 @@ class Session:
             url = page.url
             title = await page.title()
             try:
-                dom = await page.aria_snapshot(mode="ai")
+                dom = await self._aria(page)
             except Exception:
                 pass
             if screenshot:
@@ -1059,7 +1078,7 @@ class Session:
         )
         self.context._last_cookies = list(cookies)
         self._snapshot_cursor = self.context.cursor
-        return snap
+        return self.redact(snap)
 
     async def diff(self, since=None):
         if not self.context:
@@ -1175,7 +1194,8 @@ class Session:
         if not page:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
-        return await page.evaluate(expression, **_driver.main_world(page))
+        await self._remember_masked(page)
+        return self.redact(await page.evaluate(expression, **_driver.main_world(page)))
 
     @_retry_on_disconnect
     async def wait_for(self, selector=None, *, state="visible",
@@ -1244,12 +1264,16 @@ class Session:
             from hutch import __version__
             from hutch.artifacts import ArtifactStore
             entries = self.context.network.all() if self.context else []
-            data = _devtools.har(entries, version=__version__)
+            data = self.redact(_devtools.har(entries, version=__version__))
             where = _devtools.write_har(data, path) if path else ArtifactStore().save_har(self.name, data).path
             return {"path": where, "entries": len(entries)}
         if panel == "websockets":
-            return _devtools.websockets(self.context, limit or 200)
+            return self.redact(_devtools.websockets(self.context, limit or 200))
         page = self._require_page()
+        await self._remember_masked(page)
+        return self.redact(await self._panel(page, panel, selector, url, limit))
+
+    async def _panel(self, page, panel, selector, url, limit):
         if panel == "elements":
             if not selector:
                 raise ValueError("elements needs a selector or a ref")
@@ -1308,7 +1332,7 @@ class Session:
         self._last_activity = time.time()
         dom = None
         try:
-            dom = await page.aria_snapshot(mode="ai")
+            dom = await self._aria(page)
         except Exception:
             pass
         url = page.url
@@ -1337,13 +1361,27 @@ class Session:
         """
         page = self._require_page()
         if selector:
-            snap = await page.locator(_ref(selector)).aria_snapshot(mode="ai")
+            snap = await self._aria(page, page.locator(_ref(selector)))
         else:
-            snap = await page.aria_snapshot(mode="ai")
+            snap = await self._aria(page)
             delta = self._delta(page, page.url, snap)
             if diff and delta is not None:
                 return delta or "no changes"
         return await self._name_unnamed(page, _snapshot.interactive(snap)) if interactive else snap
+
+    async def _aria(self, page, target=None, **kwargs):
+        await self._remember_masked(page)
+        return self.redact(await (target or page).aria_snapshot(mode="ai", **kwargs))
+
+    async def _remember_masked(self, page):
+        """Values in password, one-time-code, CSS-masked and credential-named fields, read in an isolated world."""
+        for frame in page.frames[:20]:
+            with contextlib.suppress(*_driver.ERRORS):
+                self._masked.update(v for v in await frame.evaluate(_MASKED_JS) if len(v) >= 4)
+
+    def redact(self, value):
+        """Output as an agent may see it: stored secrets as {{name}}, values seen in masked fields as [masked]."""
+        return _secrets.redact(value, self._masked)
 
     async def _name_unnamed(self, page, listing):
         """Give icon-and-text buttons and links the visible text the accessibility name missed."""
@@ -1363,7 +1401,7 @@ class Session:
     async def annotated_screenshot(self, *, path=None):
         """Viewport screenshot with every actionable element boxed and labelled by its ref."""
         page = self._require_page()
-        snap = await page.aria_snapshot(mode="ai", boxes=True)
+        snap = await self._aria(page, boxes=True)
         size = await page.evaluate("[innerWidth, innerHeight]")
         items = [b for b in _snapshot.boxes(snap)
                  if b["x"] < size[0] and b["y"] < size[1] and b["x"] + b["w"] > 0 and b["y"] + b["h"] > 0]
@@ -1558,7 +1596,8 @@ class Session:
     @_retry_on_disconnect
     async def content(self):
         page = self._require_page()
-        return await page.content()
+        await self._remember_masked(page)
+        return self.redact(await page.content())
 
     @_retry_on_disconnect
     async def inner_text(self, selector):

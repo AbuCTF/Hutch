@@ -83,4 +83,5 @@ async def call(session, name, args=None, positional=()):
     result = method(*positional, **(args or {}))
     if inspect.isawaitable(result):
         result = await result
-    return plain(result)
+    redact = getattr(session, "redact", None)
+    return redact(plain(result)) if redact else plain(result)
