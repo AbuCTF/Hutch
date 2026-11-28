@@ -166,6 +166,14 @@ def _site(host):
     return ".".join(host.split(".")[-2:])
 
 
+def _join(base, ref):
+    """urljoin, or None for a reference no URL parser accepts (a bundle's "http://[" + host + "]")."""
+    try:
+        return urljoin(base, ref)
+    except ValueError:
+        return None
+
+
 def _template(path):
     return re.sub(r"\$\{[^}]*\}", "{}", path.split("?", 1)[0].split("#", 1)[0])
 
@@ -217,12 +225,14 @@ async def routes(page, context, *, limit=500, maps=False, hosts=()):
     found_maps = {}
     for e in entries:
         headers = e.response_headers or {}
-        if e.resource_type == "script" and (header := headers.get("sourcemap") or headers.get("x-sourcemap")):
-            found_maps[e.url, urljoin(e.url, header)] = None
+        if e.resource_type == "script" and (header := headers.get("sourcemap") or headers.get("x-sourcemap")) \
+                and (ref := _join(e.url, header)):
+            found_maps[e.url, ref] = None
     for script, text in texts.items():
         for match in _SOURCE_MAP.finditer(text):
             target = match.group(1)
-            found_maps[script, "inline" if target.startswith("data:") else urljoin(script, target)] = None
+            if ref := "inline" if target.startswith("data:") else _join(script, target):
+                found_maps[script, ref] = None
     sourcemaps = [{"script": script, "map": ref} for script, ref in found_maps]
     scripts, files, map_errors = len(texts), set(), {}
     if maps:
@@ -249,7 +259,10 @@ async def routes(page, context, *, limit=500, maps=False, hosts=()):
             if _STATIC.search(literal) or "\\" in literal or not re.search(r"[A-Za-z]", literal):
                 continue
             if literal.startswith(("http", "//")):
-                parts = urlsplit(literal if literal.startswith("http") else "https:" + literal)
+                try:
+                    parts = urlsplit(literal if literal.startswith("http") else "https:" + literal)
+                except ValueError:
+                    continue
                 if not parts.hostname or "." not in parts.hostname:
                     continue
                 if _site(parts.hostname) != _site(host):

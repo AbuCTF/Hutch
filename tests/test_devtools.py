@@ -220,3 +220,15 @@ def test_routes_reads_source_maps_on_the_page_host_only():
     assert "original_files" not in plain and len(fetched) == 1
     assert {m["map"] for m in plain["sourcemaps"]} == {
         "https://app.a.test/static/app.js.map", "https://cdn.other.test/lib.js.map", "inline"}
+
+
+def test_routes_skips_literals_no_url_parser_accepts():
+    bundle = ('const u = "http://[" + host + "]"; const w = "//[locale]/x"; const v = "https://[id]/a";'
+              "fetch('/api/ok')\n//# sourceMappingURL=//[bad")
+    context = Context()
+    context.network.append(NetworkEntry(seq=1, method="GET", url="https://app.a.test/static/app.js",
+                                        resource_type="script", status=200, response_body=bundle,
+                                        response_headers={"sourcemap": "http://[x"}))
+    found = asyncio.run(devtools.routes(_RoutesPage(), context))
+    assert "/api/ok" in {r["path"] for r in found["routes"]}
+    assert found["sourcemaps"] == []

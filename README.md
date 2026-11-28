@@ -118,9 +118,11 @@ Everything below is read from what Chrome already knows, so the page cannot tell
   `driver=playwright`, on pages you own.
 
 Secrets stay out of what an agent reads. Values typed as `{{name}}` come back as `{{name}}`, and the value of any
-password, one-time-code, CSS-masked or credential-named field on the page comes back as `[masked]`, and so does any
-value held under a credential-named key (`apiKey`, `token`, `secret`, `password`, `Authorization`, `Cookie` and
-the like) in a JSON or form body or a header list. Once seen, a value stays masked everywhere for the session: in
+password, one-time-code, CSS-masked or credential-named field on the page comes back as `[masked]`. A field with no
+label of its own counts when the text a person would read as its label names a secret (API Key, Client secret), and
+so does a key-shaped value, in a field or shown as text, under a label naming a key or secret or beside a rotate,
+regenerate or reveal button. So does any value held under a credential-named key (`apiKey`, `token`, `secret`,
+`password`, `Authorization`, `Cookie` and the like) in a JSON or form body or a header list. Once seen, a value stays masked everywhere for the session: in
 every snapshot, network body, DevTools panel, HAR file and command result.
 
 ### Explorer

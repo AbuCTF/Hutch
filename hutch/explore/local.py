@@ -69,14 +69,18 @@ class AdapterError(RuntimeError):
 
 
 def _origin(url: str) -> str:
-    parsed = urllib.parse.urlsplit(str(url))
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+        port = parsed.port
+    except ValueError as e:
+        raise AdapterError(f"URL does not parse: {e}") from None
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise AdapterError("URL must be absolute HTTP(S)")
     if parsed.username or parsed.password:
         raise AdapterError("URL userinfo is forbidden")
     host = parsed.hostname.encode("idna").decode("ascii").lower()
     default = 80 if parsed.scheme == "http" else 443
-    port = parsed.port or default
+    port = port or default
     return f"{parsed.scheme}://{host}" + ("" if port == default else f":{port}")
 
 
@@ -289,7 +293,10 @@ class LocalAdapter:
     async def _check_document(self, event: dict) -> None:
         headers = {h["name"].lower(): h["value"] for h in event.get("responseHeaders") or []}
         status = event.get("responseStatusCode") or 0
-        target = urllib.parse.urljoin(event["request"]["url"], headers.get("location", ""))
+        try:
+            target = urllib.parse.urljoin(event["request"]["url"], headers.get("location", ""))
+        except ValueError:
+            target = "invalid:"
         leaving = (event.get("frameId") == self._main_frame and 300 <= status < 400 and "location" in headers
                    and self._outside(target))
         with contextlib.suppress(*_driver.ERRORS):

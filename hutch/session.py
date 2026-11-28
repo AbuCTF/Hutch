@@ -117,16 +117,52 @@ _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
 
 _MASKED_JS = """() => {
     const out = [];
-    const hint = /passw|passcode|passphrase|secret|token|api.?key|otp|one.?time|mfa|2fa|private.?key|bearer/i;
+    const hint = /passw|passcode|passphrase|secret|token|api.?key|access.?key|otp|one.?time|mfa|2fa|private.?key|bearer|credential/i;
+    const keyword = /\\bkeys?\\b/i;
+    const verbs = /^(rotate|regenerate|roll|revoke|reveal|show|hide)\\b/i;
+    const fields = 'input:not([type=hidden]),textarea,select';
+    const text = n => (n.nodeType === 1 ? n.innerText || n.textContent || '' : n.nodeType === 3 ? n.textContent : '').trim();
+    const keyish = v => v.length >= 16 && v.length <= 512 && !/[\\s@]/.test(v) && /[a-z]/i.test(v) && /\\d/.test(v);
+    const before = e => {
+        for (let n = e, depth = 0; n.parentElement && depth < 4; n = n.parentElement, depth++)
+            for (let s = n.previousSibling; s; s = s.previousSibling) {
+                if (s.nodeType === 1 && (s.matches(fields) || s.querySelector(fields))) return '';
+                const t = text(s);
+                if (t) return t.slice(-60);
+            }
+        return '';
+    };
+    const managed = e => {
+        for (let n = e.parentElement, depth = 0; n && depth < 3; n = n.parentElement, depth++) {
+            if (n.querySelectorAll(fields).length > (e.matches(fields) ? 1 : 0)) return false;
+            for (const b of n.querySelectorAll('button,[role=button]'))
+                if (verbs.test(b.getAttribute('aria-label') || b.title || text(b))) return true;
+        }
+        return false;
+    };
+    const labelled = e => [e.getAttribute('aria-label'), e.placeholder, e.title, ...[...(e.labels || [])].map(text),
+        ...(e.getAttribute('aria-labelledby') || '').split(/\\s+/).map(id => {
+            const l = id && e.getRootNode().getElementById(id);
+            return l ? text(l) : '';
+        })].join(' ').trim();
     const walk = root => {
         for (const e of root.querySelectorAll('*')) {
             if (e.shadowRoot) walk(e.shadowRoot);
-            if (!(e.tagName === 'TEXTAREA' || (e.tagName === 'INPUT' && e.type !== 'hidden')) || !e.value) continue;
-            const auto = e.getAttribute('autocomplete') || '';
-            const css = getComputedStyle(e).webkitTextSecurity;
-            const words = [e.name, e.id, auto, e.getAttribute('aria-label'), e.placeholder].join(' ');
-            if (e.type === 'password' || (css && css !== 'none') || /password|one-time-code|cc-number|cc-csc/i.test(auto)
-                || hint.test(words)) out.push(e.value);
+            if (e.tagName === 'TEXTAREA'
+                || (e.tagName === 'INPUT' && !/^(hidden|submit|button|reset|image|checkbox|radio|file|range|color)$/.test(e.type))) {
+                if (!e.value) continue;
+                const auto = e.getAttribute('autocomplete') || '';
+                const css = getComputedStyle(e).webkitTextSecurity;
+                const named = labelled(e);
+                if (e.type === 'password' || (css && css !== 'none') || /password|one-time-code|cc-number|cc-csc/i.test(auto)
+                    || hint.test([e.name, e.id, auto, named].join(' ')) || (!named && hint.test(before(e)))
+                    || (keyish(e.value) && (keyword.test(named || before(e)) || managed(e)))) out.push(e.value);
+            } else if (!e.childElementCount && !/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT|TITLE|OPTION|TEXTAREA)$/.test(e.tagName)) {
+                const v = e.textContent.trim();
+                if (!keyish(v)) continue;
+                const label = before(e);
+                if (hint.test(label) || keyword.test(label) || managed(e)) out.push(v);
+            }
         }
     };
     walk(document);
@@ -1553,7 +1589,12 @@ class Session:
         return self.redact(await (target or page).aria_snapshot(mode="ai", **kwargs))
 
     async def _remember_masked(self, page):
-        """Values in password, one-time-code, CSS-masked and credential-named fields, read in an isolated world."""
+        """Values in password, one-time-code, CSS-masked and credential-named fields, read in an isolated world.
+
+        A field with no label of its own counts when the text a person would read as its label (API Key, Client
+        secret) names a secret, and so does a key-shaped value, in a field or as text, under such a label or beside
+        a rotate, regenerate or reveal button.
+        """
         for frame in page.frames[:20]:
             with contextlib.suppress(*_driver.ERRORS):
                 self._masked.update(v for v in await frame.evaluate(_MASKED_JS) if len(v) >= 4)
@@ -1575,7 +1616,7 @@ class Session:
                 continue
             if text:
                 lines[i] = f'- {m["role"]} "{text[:80]}" [ref={m["ref"]}]{m["rest"].split(" near ", 1)[0]}'
-        return "\n".join(lines)
+        return self.redact("\n".join(lines))
 
     async def annotated_screenshot(self, *, path=None):
         """Viewport screenshot with every actionable element boxed and labelled by its ref."""

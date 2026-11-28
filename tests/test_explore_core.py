@@ -168,3 +168,24 @@ def test_a_time_budget_stops_the_run_and_every_action_is_reported():
     assert report.stop == "frontier" and steps == list(range(1, report.actions + 1))
     report, _ = explore(App(), budget=Budget(seconds=1e-9))
     assert report.stop == "time" and report.actions == 0
+
+
+def test_a_redirect_to_a_location_no_parser_accepts_is_held_not_left_hanging():
+    from hutch.explore.local import LocalAdapter
+
+    class Guard:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, method, params):
+            self.sent.append((method, params.get("responseCode")))
+
+    adapter = LocalAdapter(None, t.Role("member"), None, allowed_origins=["https://app.a.test"])
+    adapter._guard, adapter._main_frame = Guard(), "F"
+    for location in ("http://[", "https://app.a.test:99999/x", "https://[id]/a"):
+        asyncio.run(adapter._check_document({
+            "requestId": location, "frameId": "F", "responseStatusCode": 302,
+            "request": {"url": "https://app.a.test/go", "method": "GET"},
+            "responseHeaders": [{"name": "Location", "value": location}]}))
+    assert adapter._guard.sent == [("Fetch.fulfillRequest", 204)] * 3
+    assert [b["why"] for b in adapter.blocked] == ["redirect off the app"] * 3
