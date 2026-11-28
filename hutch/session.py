@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import time
+import urllib.parse
 import weakref
 from collections import deque
 from dataclasses import dataclass
@@ -2119,6 +2120,48 @@ class Session:
         if waiting and state != SessionState.PAUSED.value:
             state, reason = SessionState.PAUSED.value, waiting.get("reason")
         return state, reason, waiting
+
+    async def explore(self, *, origins=None, actions=60, writes="none", role="user", plateau=12):
+        """Map the app on the active tab the way a tester would, and say what it does.
+
+        Every control is clicked and every field filled with a unique marker; each write the page makes is
+        held in the browser and classified before it may leave. writes="none" (default) refuses them all, so
+        the app is mapped without being changed; writes="own" lets creates and updates of your own data
+        through and still refuses deletes, sign-outs, password and email changes and anything unrecognised.
+        origins is the app's edge (default: the tab's origin): links leaving it are not followed and writes
+        to other origins are not sent; pages, scripts and images still load from anywhere.
+        Returns states, actions, coverage, every endpoint seen (with whether it ran), the held writes with
+        their class and outcome, the external links, and where a marker typed in one place showed up again.
+        """
+        from .explore.core import Budget, CanaryBook, Explorer
+        from .explore.local import LocalAdapter
+        from .explore.types import Role
+
+        page = self._require_page()
+        here = urllib.parse.urlsplit(page.url)
+        if here.scheme not in ("http", "https"):
+            raise RuntimeError("open the app on the active tab first")
+        book = CanaryBook()
+        adapter = LocalAdapter(page, Role(role), book.resolver(),
+                               allowed_origins=origins or [f"{here.scheme}://{here.netloc}"],
+                               canaries=book.issued(), writes=writes)
+        await adapter.start()
+        started = time.time()
+        try:
+            report = await Explorer(adapter, book=book, budget=Budget(actions=actions, plateau=plateau)).run()
+        finally:
+            await adapter.stop()
+        return {
+            "stop": report.stop, "actions": report.actions, "states": report.states, "seconds": round(time.time() - started),
+            "coverage": report.coverage, "writes": writes,
+            "endpoints": [{"method": e.method, "origin": e.origin, "path": e.url_template, "ran": e.executed,
+                           "params": sorted(e.param_names), "body_keys": sorted(e.body_keys),
+                           "triggers": sorted(e.triggers)[:5]} for e in report.endpoints],
+            "held": [{"class": c.value, "outcome": d.value} for _, c, d in report.held],
+            "external": adapter.blocked,
+            "marker_flows": [{"typed_into": f.source.element_template, "seen_on": f.seen_in} for f in report.flows],
+            "untested": len(report.untested),
+        }
 
     async def warm(self, *, sites=None, dwell=(5.0, 12.0)):
         """Browse a few everyday sites the way a person would: open, read, scroll.

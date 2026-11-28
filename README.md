@@ -75,7 +75,7 @@ Run several for several accounts.
 
 `hutch-mcp` serves the tools: `hutch_sessions`, `hutch_navigate`, `hutch_interact`, `hutch_observe`,
 `hutch_page_state`, `hutch_content`, `hutch_screenshot`, `hutch_evaluate`, `hutch_network`,
-`hutch_devtools`, `hutch_events`, `hutch_cookies`, `hutch_pages`, `hutch_handoff`, `hutch_auth` and
+`hutch_devtools`, `hutch_explore`, `hutch_events`, `hutch_cookies`, `hutch_pages`, `hutch_handoff`, `hutch_auth` and
 `hutch_call`.
 
 Everything below is read from what Chrome already knows, so the page cannot tell it is being watched.
@@ -94,6 +94,15 @@ Everything below is read from what Chrome already knows, so the page cannot tell
 - JavaScript: `hutch_evaluate` runs in an isolated world the page cannot see, or in the page itself.
 - Page `console.*` calls need `Runtime.enable`, which pages can detect, so they are only captured with
   `driver=playwright`, on pages you own.
+
+### Explorer
+
+`hutch_explore` (or `session.explore()`) maps the app on the active tab like a tester: every control clicked, every
+field filled with a unique marker, every write held in the browser and classified before it may leave.
+`writes="none"` (default) refuses them all, so the app is mapped without being changed; `writes="own"` lets creates
+and updates of your own data through and still refuses deletes, sign-outs and password or email changes. It reports
+states, endpoints and whether each ran, held writes with their class, external links, and where a marker typed in
+one place showed up again.
 
 ## CLI
 

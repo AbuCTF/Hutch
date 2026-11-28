@@ -2,8 +2,10 @@
 
 Observation reads the accessibility tree and DOM over a page CDP session, never page script. Clicks and
 typing are native input events. A context route holds every write: reads continue at once, any other method
-waits until the Explorer resolves it, and anything but ALLOW aborts it inside the browser. Requests to an
-origin outside `allowed_origins` are aborted and recorded, a stand-in for the scope proxy in front of Chrome.
+waits until the Explorer resolves it, and anything but ALLOW aborts it inside the browser. `allowed_origins` is
+the app's edge, not a filter: pages, scripts and images from anywhere load as usual, but a top-level navigation
+to another origin is not followed (it is recorded as an external link) and a write to another origin is not sent.
+With `writes="none"` every write is recorded and refused, so an app can be mapped without changing it.
 Raw URLs and input values stay inside the adapter and the resolver.
 """
 
@@ -153,7 +155,10 @@ class LocalAdapter:
     def __init__(self, page, role: Role, resolver: InputResolver, *,
                  allowed_origins: Iterable[str] | Callable[[str], bool] | None = None,
                  canaries: Mapping[InputHandle, str] | None = None, settle_ms: int = 800,
-                 hold_wait_ms: int = 1500, hold_seconds: float = 120) -> None:
+                 hold_wait_ms: int = 1500, hold_seconds: float = 120, writes: str = "own") -> None:
+        if writes not in ("own", "none"):
+            raise ValueError("writes is 'own' or 'none'")
+        self.writes = writes
         self.page, self.role, self.resolver = page, role, resolver
         if allowed_origins is None or callable(allowed_origins):
             self._allows = allowed_origins
@@ -190,7 +195,12 @@ class LocalAdapter:
             return
         method = request.method.upper()
         if self._allows is not None and not self._allows(origin):
-            self.blocked.append({"method": method, "origin": origin, "path_template": _path_template(url)})
+            leaving = request.is_navigation_request() and request.frame == self.page.main_frame
+            if not leaving and method in SAFE_METHODS:
+                await route.continue_()
+                return
+            self.blocked.append({"method": method, "origin": origin, "path_template": _path_template(url),
+                                 "why": "external link" if leaving else "write to another origin"})
             await route.abort("blockedbyclient")
             return
         rid = RequestId(f"local:{self._next}")
@@ -361,11 +371,13 @@ class LocalAdapter:
         if held is None or held.decided.done():
             return RequestOutcome(id=request_id, asked=disposition, applied=Disposition.DENY,
                                   reason="no longer held")
-        held.decided.set_result(disposition)
-        self.resolved.append((request_id, disposition, proposed_class))
-        if disposition is Disposition.ALLOW:
+        applied = Disposition.DENY if self.writes == "none" else disposition
+        held.decided.set_result(applied)
+        self.resolved.append((request_id, applied, proposed_class))
+        if applied is Disposition.ALLOW:
             await asyncio.sleep(self.settle_ms / 1000)
-        return RequestOutcome(id=request_id, asked=disposition, applied=disposition)
+        return RequestOutcome(id=request_id, asked=disposition, applied=applied,
+                              reason="writes=none" if applied is not disposition else "")
 
     async def checkpoint(self) -> Checkpoint:
         if not self._on_page():

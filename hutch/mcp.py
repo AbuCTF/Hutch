@@ -379,6 +379,33 @@ def create_mcp_server():
                 },
             ),
             Tool(
+                name="hutch_explore",
+                description=(
+                    "Map the app on the session's active tab like a tester: every control clicked, every field "
+                    "filled with a unique marker, each write held in the browser and classified before it may "
+                    "leave. writes=none (default) refuses every write, so the app is mapped without being "
+                    "changed; writes=own lets creates/updates of your own data through and refuses deletes, "
+                    "sign-outs, password/email changes and anything unrecognised. origins is the app's edge "
+                    "(default: the tab's origin): links leaving it are not followed, writes to other origins are "
+                    "not sent; pages, scripts and images still load from anywhere. Returns states, coverage, "
+                    "every endpoint seen (method, path template, params, body keys, whether it ran, what "
+                    "triggered it), held writes with class and outcome, external links, and marker flows "
+                    "(where a value typed in one place showed up again). Open the app and sign in first."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string", "description": "Session name"},
+                        "origins": {"type": "array", "items": {"type": "string"},
+                                    "description": "the app's origins, e.g. [\"https://dash.example.com\"]"},
+                        "actions": {"type": "integer", "default": 60, "description": "action budget"},
+                        "writes": {"type": "string", "enum": ["none", "own"], "default": "none"},
+                        "role": {"type": "string", "default": "user", "description": "label for this account"},
+                    },
+                    "required": ["session"],
+                },
+            ),
+            Tool(
                 name="hutch_devtools",
                 description=(
                     "DevTools panels, read without touching the page's JavaScript (the page cannot see them). "
@@ -1029,6 +1056,13 @@ def create_mcp_server():
                 "total": len(entries),
                 "log": log,
             }))]
+
+        if name == "hutch_explore":
+            session = await _get_session(arguments["session"])
+            result = await session.explore(
+                origins=arguments.get("origins"), actions=arguments.get("actions", 60),
+                writes=arguments.get("writes", "none"), role=arguments.get("role", "user"))
+            return [TextContent(type="text", text=_json(result))]
 
         if name == "hutch_devtools":
             session = await _get_session(arguments["session"])
