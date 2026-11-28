@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import json
 import re
+import shutil
 import tempfile
 import time
 
@@ -99,7 +100,8 @@ async def echo(page, url):
 
 
 async def main(args):
-    pool = Pool(base_dir=tempfile.mkdtemp(prefix="hutch-selftest-"), max_sessions=1)
+    base = tempfile.mkdtemp(prefix="hutch-selftest-")
+    pool = Pool(base_dir=base, max_sessions=1)
     await pool.start()
     session = await pool.create("selftest", headless=False)
     page = await session.new_page()
@@ -130,6 +132,7 @@ async def main(args):
                 report.setdefault("echo", {})[url] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
     finally:
         await pool.stop()
+        shutil.rmtree(base, ignore_errors=True)
     report["seconds"] = round(time.time() - report["started"], 1)
     rows = [(k, v) for k, v in report.items() if isinstance(v, dict) and "pass" in v]
     for name, value in rows:

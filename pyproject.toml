@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hutch"
-version = "0.37.19"
+version = "0.37.20"
 description = "real Google Chrome, driven: persistent profiles launched as a normal process, MCP, CLI and Python API"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -36,3 +36,5 @@ include = ["hutch*"]
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1

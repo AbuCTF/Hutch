@@ -154,3 +154,53 @@ async def test_tabs_close_shuts_the_listed_tabs_only(base, monkeypatch, capsys):
             await cli.cmd_tabs(None, args)
     finally:
         app.server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hutch_call_tab_drives_the_tab_an_agent_holds(base, monkeypatch, capsys):
+    import argparse
+
+    from hutch import cli
+
+    app = _Polls()
+    info = await _person_browser(base, monkeypatch, app, ["mail"])
+
+    async def call(cmd, *values, tab=None):
+        async with Pool(base_dir=base) as pool:
+            await cli.cmd_call(pool, argparse.Namespace(name="shared", base_dir=base, cmd=cmd, args=list(values),
+                                                        tab=tab))
+        return capsys.readouterr().out
+
+    try:
+        async with Pool(base_dir=base) as pool:
+            agent = await pool.get("shared", launch=True)
+            await agent.goto(f"{app.base}/work")
+            capsys.readouterr()
+            await cli.cmd_tabs(None, argparse.Namespace(name="shared", base_dir=base, close=None))
+            listing = capsys.readouterr().out.splitlines()
+            assert [line for line in listing if "(agent: shared, pid" in line] == [
+                line for line in listing if "/work" in line]
+            await call("goto", f"{app.base}/moved", tab="agent")
+            assert await _page_urls(info) == ["about:blank", "mail", "moved"]
+            mail = next(i for i, line in enumerate(listing) if "/mail" in line)
+            assert "mail" in await call("evaluate", "document.title", tab=str(mail))
+        with pytest.raises(SystemExit, match="no agent holds a tab"):
+            await call("evaluate", "1", tab="agent")
+    finally:
+        app.server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_networkidle_on_a_page_that_never_goes_quiet_returns_with_a_note(base):
+    import time
+
+    app = _Polls()
+    try:
+        async with Pool(base_dir=base) as pool:
+            s = await pool.create("busy", headless=True)
+            started = time.monotonic()
+            state = await s.goto(f"{app.base}/busy", wait_until="networkidle", timeout=4000)
+            assert time.monotonic() - started < 12 and "still busy" in state["note"], state
+            assert "note" not in await s.reload()
+    finally:
+        app.server.shutdown()

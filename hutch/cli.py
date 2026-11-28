@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -147,7 +148,8 @@ async def cmd_browse(_pool, args):
             print(f"{s.name}: already running {_mode(st)}")
         return
     st = _launch(s, headless=args.headless, url=args.url)
-    print(f"{s.name}: running {_mode(st)}, pid {st['pid']}")
+    where = "" if st.get("headless") else os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or ""
+    print(f"{s.name}: running {_mode(st)}{f' on display {where}' if where else ''}, pid {st['pid']}")
     if args.wait:
         await browser.wait_exit(s.profile_dir, st["pid"], timeout=float("inf"))
 
@@ -298,8 +300,8 @@ async def cmd_tabs(_pool, args):
             raise SystemExit(f"hutch: {e}")
     if not ws:
         raise SystemExit(f"hutch: {args.name} is not running")
-    targets = (await browser.cdp_call(ws, "Target.getTargets"))["targetInfos"]
-    pages = [t for t in targets if t["type"] == "page"]
+    pages = await _page_targets(ws)
+    held = _holders(_load(args, args.name).profile_dir) if args.name in _profiles(args) else {}
     if args.close:
         if bad := [i for i in args.close if not 0 <= i < len(pages)]:
             raise SystemExit(f"hutch: no tab {bad[0]} (there are {len(pages)})")
@@ -308,9 +310,46 @@ async def cmd_tabs(_pool, args):
             print(f"closed [{i}] {pages[i]['url']}")
         return
     for i, t in enumerate(pages):
-        print(f"[{i}] {_truncate(t.get('title') or '-', 40):<40} {t['url']}")
+        lease = held.get(t["targetId"])
+        by = f"  (agent: {lease.get('session')}, pid {lease.get('pid')})" if lease else ""
+        print(f"[{i}] {_truncate(t.get('title') or '-', 40):<40} {t['url']}{by}")
     if not pages:
         print("no tabs")
+
+
+async def _page_targets(ws):
+    return [t for t in (await browser.cdp_call(ws, "Target.getTargets"))["targetInfos"] if t["type"] == "page"]
+
+
+def _holders(profile_dir):
+    """Tabs a live agent holds: target id to its lease (session, pid)."""
+    held, root = {}, os.path.join(profile_dir, "hutch_leases")
+    for tid in os.listdir(root) if os.path.isdir(root) else ():
+        with contextlib.suppress(OSError, ValueError):
+            with open(os.path.join(root, tid)) as f:
+                lease = json.load(f)
+            if browser._pid_alive(lease.get("pid")):
+                held[tid] = lease
+    return held
+
+
+async def _tab_target(s, tab):
+    """The target id of tab N as `hutch tabs` numbers it, or of the one tab another agent holds ('agent')."""
+    st = browser.status(s.profile_dir)
+    ws = st and st["ws"]
+    if not ws:
+        raise SystemExit(f"hutch: {s.name} is not running")
+    pages = await _page_targets(ws)
+    if tab != "agent":
+        if not tab.isdigit() or int(tab) >= len(pages):
+            raise SystemExit(f"hutch: no tab {tab} (there are {len(pages)}; see hutch tabs {s.name})")
+        return pages[int(tab)]["targetId"]
+    open_ids = [t["targetId"] for t in pages]
+    held = [tid for tid, lease in _holders(s.profile_dir).items() if tid in open_ids and lease.get("owner") != s._owner]
+    if len(held) != 1:
+        raise SystemExit(f"hutch: {'no agent holds a tab' if not held else 'several agents hold tabs'} on {s.name}; "
+                         f"pick one by number from hutch tabs {s.name}")
+    return held[0]
 
 
 async def cmd_attach(_pool, args):
@@ -407,6 +446,8 @@ async def cmd_call(pool, args):
     if not s.endpoint and not browser.status(s.profile_dir):
         _launch(s, headless=True)
     s = await pool.get(args.name, launch=True)
+    if args.tab is not None:
+        await s.use_tab(await _tab_target(s, args.tab))
     result = await commands.call(s, args.cmd, kw, positional)
     if isinstance(result, dict) and "dom" in result:
         print(f"{result.get('url', '')}  {result.get('title', '')}")
@@ -866,6 +907,8 @@ def main():
 
     c = _sub("call")
     c.add_argument("name", help="session name, or help")
+    c.add_argument("--tab", help="drive this tab: its number in hutch tabs, or 'agent' for the tab another agent "
+                                 "(an MCP server) holds; put it before the command")
     c.add_argument("cmd", nargs="?", help="command, or help")
     c.add_argument("args", nargs=argparse.REMAINDER, help="values, key=value strings, key:=json")
     c.set_defaults(func=cmd_call)

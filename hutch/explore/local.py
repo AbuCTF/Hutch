@@ -160,6 +160,13 @@ class _Held:
     decided: asyncio.Future
 
 
+def _allowed(origin: str) -> str:
+    try:
+        return _origin(origin)
+    except AdapterError:
+        raise AdapterError(f"{origin!r} is not an http(s) origin; give one origin or a list of them") from None
+
+
 def _safe_origin(url: str) -> str:
     try:
         return _origin(url)
@@ -179,7 +186,8 @@ class LocalAdapter:
         if allowed_origins is None or callable(allowed_origins):
             self._allows = allowed_origins
         else:
-            origins = frozenset(allowed_origins)
+            origins = frozenset(_allowed(o) for o in ([allowed_origins] if isinstance(allowed_origins, str)
+                                                       else allowed_origins))
             self._allows = origins.__contains__
         self.canaries = canaries if canaries is not None else {}
         self.settle_ms, self.hold_wait_ms, self.hold_seconds = settle_ms, hold_wait_ms, hold_seconds

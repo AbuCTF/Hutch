@@ -181,9 +181,12 @@ _CREDENTIAL_KEY = re.compile(r"(?:api[_-]?key|apikey|secret|passw(?:or)?d|pwd|to
                              r"authorization|cookie|session[_-]?id|sessionid|sid)$", re.IGNORECASE)
 
 
+_USERINFO = re.compile(r"[a-z][a-z0-9+.-]*://[^\s/?#@:'\"<>]*:([^\s/?#@'\"<>]+)@", re.IGNORECASE)
+
+
 def credentials_in(value, found=None, depth=0):
     """Values held under credential-named keys anywhere in value: dicts, {name, value} header and cookie
-    lists, and JSON or form-encoded text inside strings."""
+    lists, JSON or form-encoded text inside strings, and the password in a URL's user:password@."""
     from urllib.parse import parse_qsl
     found = set() if found is None else found
     if depth > 12:
@@ -205,6 +208,9 @@ def credentials_in(value, found=None, depth=0):
             credentials_in(getattr(value, f.name), found, depth + 1)
     elif isinstance(value, str):
         text = value.strip()
+        if "://" in text and "@" in text and len(text) < 5_000_000:
+            for match in _USERINFO.finditer(text):
+                _keep(match.group(1), found)
         if text[:1] in "{[" and len(text) < 5_000_000:
             with contextlib.suppress(ValueError):
                 credentials_in(json.loads(text), found, depth + 1)

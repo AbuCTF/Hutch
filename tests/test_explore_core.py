@@ -189,3 +189,16 @@ def test_a_redirect_to_a_location_no_parser_accepts_is_held_not_left_hanging():
             "responseHeaders": [{"name": "Location", "value": location}]}))
     assert adapter._guard.sent == [("Fetch.fulfillRequest", 204)] * 3
     assert [b["why"] for b in adapter.blocked] == ["redirect off the app"] * 3
+
+
+def test_allowed_origins_are_one_origin_or_a_list_and_nothing_else():
+    import pytest
+
+    from hutch.explore.local import AdapterError, LocalAdapter
+
+    one = LocalAdapter(None, t.Role("member"), None, allowed_origins="https://App.a.test:443/")
+    assert one._allows("https://app.a.test") and not one._allows("https://b.test")
+    listed = LocalAdapter(None, t.Role("member"), None, allowed_origins=["https://a.test", "http://b.test:8080"])
+    assert listed._allows("http://b.test:8080") and not listed._allows("http://b.test")
+    with pytest.raises(AdapterError, match="not an http"):
+        LocalAdapter(None, t.Role("member"), None, allowed_origins=list('["https://a.test"]'))

@@ -41,7 +41,9 @@ its own.
 On a visible browser Hutch did not start (an attached one, or a window left open for a person), an agent works in
 a tab of its own and never in the person's tabs. The next run reuses that tab when no other agent holds it, so tabs
 do not pile up across runs, and only the tabs the agent drives are watched (network, log, websockets), since every
-watched tab costs work on each request. `hutch tabs <name>` lists a browser's tabs and `--close N ...` closes them.
+watched tab costs work on each request. `hutch tabs <name>` lists a browser's tabs and the agent holding each, and
+`--close N ...` closes them. `hutch call <name> --tab agent <cmd>` (or `--tab N`) drives the tab an agent such as the
+MCP server holds.
 
 Each profile refuses extensions the operating system pushes into every Chrome (KDE's Plasma integration,
 vendor add-ons), so no outside script runs in its pages. Stopping a pool closes the browsers it started,
@@ -110,6 +112,9 @@ Everything below is read from what Chrome already knows, so the page cannot tell
 - WebSockets (`panel=websockets`): sockets and their frames.
 - HAR (`panel=har`): every captured request as a HAR 1.2 file.
 - JavaScript: `hutch_evaluate` runs in an isolated world the page cannot see, or in the page itself.
+- Big pages: the page state an action returns stops at 30,000 characters; `hutch_content` and `hutch_evaluate` take
+  `path` to write a whole page or result to a file. `networkidle` waits at most 10 s after load, since a page that
+  holds a connection open (a listen channel, a chat widget) never goes quiet, and says so.
 - Challenges (`hutch_call clear_challenge`): passes a Turnstile or reCAPTCHA checkbox the way a person does and
   reports `clear`, `passed` or `grid-required`; another vendor's challenge on screen (hCaptcha, Arkose,
   DataDome, HUMAN press-and-hold, GeeTest, AWS WAF and more) comes back `unsupported` with its name, and
@@ -140,7 +145,7 @@ open a new tab, are answered with 204 No Content and listed under `external`.
 
 ```
 hutch browse <name> [url]    open a persistent browser
-hutch call <name> <cmd> ...  run any session command (hutch call help)
+hutch call <name> <cmd> ...  run any session command (hutch call help); --tab N|agent picks the tab
 hutch ps / stop / clone / profile export|import / tabs / attach / doctor / gc
 ```
 

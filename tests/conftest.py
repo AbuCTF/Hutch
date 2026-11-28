@@ -1,11 +1,15 @@
 """Test browsers never outlive the run: a Chrome on a test profile that this run started, or that lost its
 starter, is killed with its whole group. Browsers owned by another live test run are left alone.
 
+Nor do their profiles: each test's temp files live in a folder of their own, removed when the test ends, under
+one folder for the run, removed once its browsers are gone. /tmp is often memory, and profiles are big.
+
 Adapted from the CDP-test reaper in 6276dc9 so every test that launches Chrome is covered.
 """
 
 import contextlib
 import os
+import shutil
 import signal
 import sys
 import tempfile
@@ -70,8 +74,24 @@ def reap():
     return _browsers()
 
 
+@pytest.fixture(scope="session")
+def run_tmp(tmp_path_factory):
+    tmp_path_factory.getbasetemp()
+    root = tempfile.mkdtemp(prefix="hutch-test-run-")
+    yield root
+    shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def test_tmp(run_tmp):
+    tempfile.tempdir = tempfile.mkdtemp(dir=run_tmp)
+    yield
+    here, tempfile.tempdir = tempfile.tempdir, None
+    shutil.rmtree(here, ignore_errors=True)
+
+
 @pytest.fixture(scope="session", autouse=True)
-def no_stray_browsers():
+def no_stray_browsers(run_tmp):
     reap()
     yield
     survivors = reap()

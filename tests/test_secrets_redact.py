@@ -43,3 +43,11 @@ def test_credential_named_fields_are_masked_in_bodies_headers_and_forms(monkeypa
     assert "Docs Site" in text and "application/json" in text and '"tokenCount": 4' in text
     assert key in seen
     assert secrets.redact("later: " + key, masked=seen) == "later: [masked]"
+
+
+def test_a_password_in_url_userinfo_is_masked_and_remembered():
+    learn = set()
+    out = secrets.redact({"urls": ["https://default:pk_live_abcdef123456@ampcode.com/actors"]}, (), learn=learn)
+    assert out == {"urls": ["https://default:[masked]@ampcode.com/actors"]}
+    assert secrets.redact("again: pk_live_abcdef123456", learn) == "again: [masked]"
+    assert secrets.redact("mail user@host.test, http://host.test/a@b", ()) == "mail user@host.test, http://host.test/a@b"

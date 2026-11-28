@@ -65,6 +65,7 @@ async def test_masked_values_never_reach_output():
         await session.new_page()
         await session.goto(f"http://127.0.0.2:{server.server_port}/")
         outputs = {
+            "inner_text": await commands.call(session, "inner_text", positional=["body"]),
             "aria": await session.aria_snapshot(),
             "interactive": await session.aria_snapshot(interactive=True),
             "page_state": await session.page_state(),

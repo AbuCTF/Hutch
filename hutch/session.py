@@ -109,6 +109,7 @@ _WS_FRAME_CAP = 200    # max frames stored per WebSocket connection
 _WS_PAYLOAD_MAX = 4096  # truncation limit for individual frame payloads
 _WS_CONN_CAP = 100    # connections kept; reconnecting SPAs open many
 _MANY_TABS = 15       # more open tabs than this make an attach slow; say so
+_QUIET_MAX = 10_000   # ms; a page holding a connection open (a listen channel, a chat widget) never goes quiet
 _HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 window
 
 
@@ -199,6 +200,11 @@ def _command_solver():
             return {"error": err.decode(errors="replace")[-200:] or "the solver printed no json"}
 
     return run
+
+
+def _loaded(wait_until):
+    """What a navigation itself waits for; networkidle is waited for after it, with a limit."""
+    return "load" if wait_until == "networkidle" else wait_until
 
 
 def _is_web(page):
@@ -1096,6 +1102,18 @@ class Session:
             self._release(tid)
 
 
+    async def use_tab(self, target_id):
+        """Drive the tab with this target id from now on, even one another agent holds: asked for by name."""
+        await asyncio.gather(*(self._target_jobs[p] for p in self._pages if p in self._target_jobs))
+        page = next((p for p in self._pages if not p.is_closed() and self._target_ids.get(p) == target_id), None)
+        if page is None:
+            raise RuntimeError(f"session '{self.name}' has no tab {target_id}")
+        self._claim(page)
+        if not self._lease(page):
+            self._leased[target_id] = page
+        self._focus = page
+        return page
+
     def release_tab(self, index=None):
         """Let other agents drive this tab (the active one by default)."""
         pages = [p for p in self._pages if not p.is_closed()]
@@ -1238,13 +1256,26 @@ class Session:
         self._last_url = url
         for attempt in range(max(0, retries) + 1):
             try:
-                await page.goto(url, wait_until=wait_until, timeout=timeout or self.nav_timeout)
+                await page.goto(url, wait_until=_loaded(wait_until), timeout=timeout or self.nav_timeout)
                 break
             except _driver.TIMEOUTS as exc:
                 if attempt >= retries:
                     raise
                 _log.warning("session '%s': %s did not load (%s), trying again", self.name, url, exc)
-        return await self.page_state()
+        return await self._settled(page, wait_until, timeout)
+
+    async def _settled(self, page, wait_until, timeout=None):
+        """Page state once loaded; networkidle waits at most _QUIET_MAX, since some pages never go quiet."""
+        note = None
+        if wait_until == "networkidle":
+            limit = min(timeout or self.nav_timeout, _QUIET_MAX)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=limit)
+            except _driver.TIMEOUTS:
+                note = (f"loaded, but the network was still busy after {limit // 1000} s (the page holds a "
+                        "connection open); this is the page as it stands")
+        state = await self.page_state()
+        return {**state, "note": note} if note else state
 
     @_retry_on_disconnect
     async def click(self, selector, *, wait_after="networkidle", timeout=5000):
@@ -1703,20 +1734,20 @@ class Session:
     @_retry_on_disconnect
     async def go_back(self, *, wait_until="load"):
         page = self._require_page()
-        resp = await page.go_back(wait_until=wait_until)
-        return await self.page_state()
+        await page.go_back(wait_until=_loaded(wait_until))
+        return await self._settled(page, wait_until)
 
     @_retry_on_disconnect
     async def go_forward(self, *, wait_until="load"):
         page = self._require_page()
-        resp = await page.go_forward(wait_until=wait_until)
-        return await self.page_state()
+        await page.go_forward(wait_until=_loaded(wait_until))
+        return await self._settled(page, wait_until)
 
     @_retry_on_disconnect
     async def reload(self, *, wait_until="load"):
         page = self._require_page()
-        await page.reload(wait_until=wait_until)
-        return await self.page_state()
+        await page.reload(wait_until=_loaded(wait_until))
+        return await self._settled(page, wait_until)
 
     # --- interaction ---
 
@@ -1822,22 +1853,26 @@ class Session:
     @_retry_on_disconnect
     async def inner_text(self, selector):
         page = self._require_page()
-        return await page.inner_text(_ref(selector))
+        await self._remember_masked(page)
+        return self.redact(await page.inner_text(_ref(selector)))
 
     @_retry_on_disconnect
     async def inner_html(self, selector):
         page = self._require_page()
-        return await page.inner_html(_ref(selector))
+        await self._remember_masked(page)
+        return self.redact(await page.inner_html(_ref(selector)))
 
     @_retry_on_disconnect
     async def text_content(self, selector):
         page = self._require_page()
-        return await page.text_content(_ref(selector))
+        await self._remember_masked(page)
+        return self.redact(await page.text_content(_ref(selector)))
 
     @_retry_on_disconnect
     async def get_attribute(self, selector, name):
         page = self._require_page()
-        return await page.get_attribute(_ref(selector), name)
+        await self._remember_masked(page)
+        return self.redact(await page.get_attribute(_ref(selector), name))
 
     @_retry_on_disconnect
     async def input_value(self, selector):
@@ -2391,8 +2426,10 @@ class Session:
         held in the browser and classified before it may leave. writes="none" (default) refuses them all, so
         the app is mapped without being changed; writes="own" lets creates and updates of your own data
         through and still refuses deletes, sign-outs, password and email changes and anything unrecognised.
-        origins is the app's edge (default: the tab's origin): links leaving it are not followed and writes
-        to other origins are not sent; pages, scripts and images still load from anywhere.
+        origins is the app's edge (default: the tab's origin), one origin or a list (from the cli:
+        origins=https://app.example or origins:='["https://app.example", "https://api.example"]'): links
+        leaving it are not followed and writes to other origins are not sent; pages, scripts and images still
+        load from anywhere.
         Stops at `actions` actions or `seconds` seconds, whichever comes first. Each action is an "explore"
         event (hutch_events) with the running counts, and the latest report is kept as `last_explore`, so an
         interrupted run still leaves what it found.
@@ -2408,6 +2445,8 @@ class Session:
         here = urllib.parse.urlsplit(page.url)
         if here.scheme not in ("http", "https"):
             raise RuntimeError("open the app on the active tab first")
+        if isinstance(origins, str):
+            origins = json.loads(origins) if origins.lstrip().startswith("[") else [origins]
         book = CanaryBook()
         adapter = LocalAdapter(page, Role(role), book.resolver(),
                                allowed_origins=origins or [f"{here.scheme}://{here.netloc}"],

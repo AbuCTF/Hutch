@@ -18,9 +18,12 @@ import base64
 import contextlib
 import json
 import logging
+import os
 from dataclasses import asdict
 
 log = logging.getLogger(__name__)
+
+STATE_MAX = 30_000  # chars of page state after an action; a big app's diff can be 100k, more than a tool result holds
 
 
 def create_mcp_server():
@@ -113,16 +116,30 @@ def create_mcp_server():
         }
 
     def _state(result) -> str:
-        """Page state after an action: url, title and only what changed on the page."""
+        """Page state after an action: url, title and only what changed on the page, cut at STATE_MAX."""
         if not isinstance(result, dict) or "dom" not in result:
             return _json(result)
         head = f"{result.get('url', '')} — {result.get('title', '')}"
+        if result.get("note"):
+            head += f"\nnote: {result['note']}"
         if result.get("changes") is not None:
-            return head + ("\nchanges:\n" + result["changes"] if result["changes"] else "\nno changes")
-        return head + ("\n" + result["dom"] if result.get("dom") else "")
+            body = "\nchanges:\n" + result["changes"] if result["changes"] else "\nno changes"
+        else:
+            body = "\n" + result["dom"] if result.get("dom") else ""
+        if len(body) > STATE_MAX:
+            cut = body[:STATE_MAX].rsplit("\n", 1)[0]
+            body = (f"{cut}\n... {body.count(chr(10)) - cut.count(chr(10))} more lines not shown; read a part "
+                    "with hutch_observe selector=<ref or css>, or save the page with hutch_content path=<file>")
+        return head + body
 
     def _json(obj) -> str:
         return json.dumps(obj, indent=2, default=_serialize)
+
+    def _save(path, text) -> dict:
+        path = os.path.abspath(os.path.expanduser(path))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return {"path": path, "chars": len(text)}
 
     def _serialize(obj):
         if isinstance(obj, bytes):
@@ -569,6 +586,8 @@ def create_mcp_server():
                         "expression": {"type": "string", "description": "JavaScript expression to evaluate"},
                         "frame_name": {"type": "string", "description": "Evaluate in a named iframe instead of main frame"},
                         "frame_url": {"type": "string", "description": "Evaluate in an iframe matched by URL"},
+                        "path": {"type": "string", "description": "Write the result to this file (absolute path) "
+                                 "as JSON and return only its size, for results too big to read inline"},
                     },
                     "required": ["session", "expression"],
                 },
@@ -591,6 +610,8 @@ def create_mcp_server():
                             "default": "text",
                             "description": "Output format",
                         },
+                        "path": {"type": "string", "description": "Write the whole content to this file "
+                                 "(absolute path) and return only its size; inline content stops at 50000 chars"},
                     },
                     "required": ["session"],
                 },
@@ -1247,6 +1268,8 @@ def create_mcp_server():
                 result = await session.evaluate(expression)
 
             state = await _page_state(session)
+            if arguments.get("path"):
+                return [TextContent(type="text", text=_json({**_save(arguments["path"], _json(result)), **state}))]
             return [TextContent(type="text", text=_json({
                 "result": result, **state,
             }))]
@@ -1269,6 +1292,8 @@ def create_mcp_server():
                     text = await session.inner_text("body")
 
             state = await _page_state(session)
+            if arguments.get("path"):
+                return [TextContent(type="text", text=_json({**_save(arguments["path"], text or ""), **state}))]
             return [TextContent(type="text", text=_json({
                 "content": text[:50000],
                 "truncated": len(text) > 50000,

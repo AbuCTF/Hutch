@@ -91,3 +91,31 @@ async def test_mcp_call_tool(tmp_path):
         res = await client.call_tool("hutch_call", {"session": "m", "command": "click", "args": {"x": 1}})
         assert "error" in res.content[0].text and "click(selector" in res.content[0].text
         await client.call_tool("hutch_sessions", {"action": "close", "name": "m"})
+
+
+@pytest.mark.asyncio
+async def test_mcp_cuts_a_big_page_state_and_saves_content_whole(tmp_path):
+    pytest.importorskip("mcp")
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    base = str(tmp_path / "profiles")
+    params = StdioServerParameters(command=sys.executable, args=["-m", "hutch.mcp"],
+                                   env={**os.environ, "HUTCH_BASE_DIR": base})
+    grow = ("<button onclick=\"for (let i = 0; i < 3000; i++) document.body.append("
+            "Object.assign(document.createElement('p'), {textContent: 'line ' + i}))\">grow</button>")
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as client:
+        await client.initialize()
+        await client.call_tool("hutch_sessions", {"action": "create", "name": "big", "headless": True})
+        await client.call_tool("hutch_call", {"session": "big", "command": "set_content", "args": {"html": grow}})
+        res = await client.call_tool("hutch_interact", {"session": "big", "action": "click", "selector": "button"})
+        text = res.content[0].text
+        assert len(text) < 31_000 and "more lines not shown" in text and "line 2999" not in text, text[-300:]
+        saved = tmp_path / "page.txt"
+        res = await client.call_tool("hutch_content", {"session": "big", "path": str(saved)})
+        assert json.loads(res.content[0].text)["path"] == str(saved)
+        assert "line 2999" in saved.read_text()
+        res = await client.call_tool("hutch_evaluate", {"session": "big", "path": str(tmp_path / "n.json"),
+                                                        "expression": "document.querySelectorAll('p').length"})
+        assert json.loads((tmp_path / "n.json").read_text()) == 3000
+        await client.call_tool("hutch_sessions", {"action": "close", "name": "big"})
