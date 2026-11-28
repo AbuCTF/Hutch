@@ -34,6 +34,97 @@ TURNSTILE = re.compile(r"https://challenges\.cloudflare\.com/cdn-cgi/challenge-p
 RECAPTCHA = re.compile(r"https://www\.(google|recaptcha)\.(com|net)/recaptcha/(api2|enterprise)/anchor")
 RECAPTCHA_GRID = re.compile(r"https://www\.(google|recaptcha)\.(com|net)/recaptcha/(api2|enterprise)/bframe")
 
+# Challenge vendors besides the two cleared here, from the 2026-11-27 catalog. Only signals that name the vendor:
+# (vendor, interactive, frame url, script url, DOM selector, cookie name prefixes). An interactive vendor whose
+# frame or element is on screen blocks the page; scripts and cookies alone only say it is present.
+def _host(*names):
+    return re.compile("|".join(re.escape(n) for n in names))
+
+
+VENDORS = (
+    ("hcaptcha", True, _host("hcaptcha.com"), _host("js.hcaptcha.com"),
+     "div.h-captcha[data-sitekey], textarea[name=h-captcha-response]", ()),
+    ("arkose", True, _host("arkoselabs.com", "funcaptcha.com"), _host("arkoselabs.com", "funcaptcha.com"),
+     "input[name=fc-token]", ()),
+    ("datadome", True, _host("captcha-delivery.com"), _host("js.datadome.co", "captcha-delivery.com"), None,
+     ("datadome",)),
+    ("human", True, None, _host("px-cloud.net", "px-cdn.net", "perimeterx.net"), "#px-captcha",
+     ("_px3", "_pxhd", "_pxvid")),
+    ("aws-waf", True, _host("awswaf.com"), _host("awswaf.com"), None, ("aws-waf-token",)),
+    ("geetest", True, _host("geetest.com"), _host("geetest.com", "gcaptcha4.js"), None, ()),
+    ("mtcaptcha", True, None, _host("mtcaptcha.com"), "div.mtcaptcha", ()),
+    ("yandex-smartcaptcha", True, None, _host("captcha.yandexcloud.net"), "div.smart-captcha", ()),
+    ("captchafox", True, None, _host("captchafox.com"), "div.captchafox", ()),
+    ("procaptcha", True, None, _host("prosopo.io"), "div.procaptcha", ()),
+    ("tencent", True, None, _host("captcha.qcloud.com", "captcha.qq.com"), None, ()),
+    ("amazon", True, None, None, "form[action='/errors/validateCaptcha']", ()),
+    ("vk", True, _host("not_robot_captcha"), _host("not_robot_captcha"), "#not-robot-captcha-checkbox", ()),
+    ("friendly-captcha", False, None, _host("frcapi.com", "friendlycaptcha"),
+     "div.frc-captcha, input[name=frc-captcha-response]", ()),
+    ("altcha", False, None, None, "altcha-widget", ()),
+    ("cap", False, None, _host("@cap.js/widget"), "cap-widget", ()),
+    ("akamai", False, None, _host("/_bm/_orchestration_/"), None, ("_abck", "bm_sz", "sec_cpt")),
+    ("kasada", False, None, re.compile(r"/[0-9a-f-]{36}/[0-9a-f-]{36}/(?:ips|p)\.js"), None, ("KP_UIDz",)),
+    ("imperva", False, None, _host("_Incapsula_Resource"), None, ("visid_incap_", "incap_ses_", "nlbi_")),
+)
+
+
+_CDP_FAILURES = (*_driver.ERRORS, NotImplementedError, KeyError, TypeError)
+
+
+async def detect(surf):
+    """Every challenge vendor the page shows signs of, read over DevTools without scripting the page.
+
+    ``[{vendor, interactive, visible, signals}]``; ``visible`` means its frame or element has a box on screen.
+    """
+
+    async def ask(method, params=None, default=None):
+        try:
+            return await surf.send(method, params)
+        except _CDP_FAILURES:
+            return default
+
+    if await ask("DOM.enable", default=False) is False:
+        return []
+    root = ((await ask("DOM.getDocument", {"depth": 0}, {})).get("root") or {}).get("nodeId")
+    if root is None:
+        return []
+    frames = [f.get("url", "") for f in [*await surf.child_frames(), *await surf.local_frames()]]
+
+    async def select(selector):
+        return (await ask("DOM.querySelectorAll", {"nodeId": root, "selector": selector}, {})).get("nodeIds") or []
+
+    async def shown(node_id):
+        try:
+            box = await _quad_box(surf.send, nodeId=node_id)
+        except _CDP_FAILURES:
+            return False
+        return box["width"] > 0 and box["height"] > 0
+
+    scripts = []
+    for node in (await select("script[src]"))[:200]:
+        flat = (await ask("DOM.getAttributes", {"nodeId": node}, {})).get("attributes") or []
+        scripts += [value for name, value in zip(flat[::2], flat[1::2], strict=False) if name == "src"]
+    url = (await surf.info()).get("url", "")
+    cookies = [c["name"] for c in (await ask("Network.getCookies", {"urls": [url]}, {})).get("cookies") or []]
+    found = []
+    for vendor, interactive, frame_re, script_re, selector, cookie_names in VENDORS:
+        signals, visible = [], False
+        for frame in frames:
+            if frame_re and frame_re.search(frame):
+                signals.append(f"frame {frame.split('?')[0][:120]}")
+                visible = True
+        if script_re:
+            signals += [f"script {src.split('?')[0][:120]}" for src in scripts if script_re.search(src)][:3]
+        if selector and (nodes := await select(selector)):
+            signals.append(f"element {selector}")
+            visible = visible or any([await shown(n) for n in nodes[:5]])
+        signals += [f"cookie {name}" for name in cookies if cookie_names and name.startswith(cookie_names)]
+        if signals:
+            found.append({"vendor": vendor, "interactive": interactive, "visible": visible, "signals": signals})
+    return found
+
+
 # the answer a widget leaves in the page once it is passed
 _TOKEN_JS = """(() => {
   const best = (sel) => Array.from(document.querySelectorAll(sel)).map(e => (e.value || '').length)
@@ -394,6 +485,11 @@ async def clear(surf, *, timeout=60.0, forbids_bypass=False, settle=4.0, rng=Non
                     time ran out), so there was nothing to judge: not the same as ``clear``
     ``solved``      with ``solver``: the widget could not be cleared in the browser (a grid, or it never
                     settled) and the solver's token was put in the page
+    ``unsupported`` another vendor's challenge is on screen (hCaptcha, Arkose, DataDome, HUMAN press-and-hold,
+                    GeeTest, AWS WAF, ...); ``kind`` names it and nothing was touched
+
+    ``clear`` and ``unsupported`` carry ``vendors``, every challenge vendor the page shows signs of (see
+    :func:`detect`), when there are any.
 
     ``solver`` is an async callable, see :func:`solve`. Without one, a grid stops at ``grid-required``.
     """
@@ -449,7 +545,13 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
             if last_seen and time.monotonic() - last_seen > settle:
                 return done("passed", clicked=clicks > 0)
             if not last_seen and time.monotonic() - started > settle * 2 and loaded:
-                return done("clear")
+                found = await detect(surf)
+                blocking = [v for v in found if v["interactive"] and v["visible"]]
+                if blocking:
+                    emit("challenge", status="unsupported", vendor=blocking[0]["vendor"])
+                    return done("unsupported", kind=blocking[0]["vendor"], vendors=found,
+                                reason="a challenge Hutch does not clear; hand it to a person (handoff)")
+                return done("clear", **({"vendors": found} if found else {}))
             await asyncio.sleep(0.5)
             continue
         ready = [w for w in shown if w["checkbox"]]

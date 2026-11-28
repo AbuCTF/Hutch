@@ -71,6 +71,12 @@ class TestRingBuffer:
         assert len(results) == 1
         assert results[0].url == "/b"
 
+    def test_query_types(self):
+        rb = RingBuffer(10)
+        for seq, kind in enumerate(("document", "script", "fetch", "image", "xhr"), 1):
+            rb.append(NetworkEntry(seq=seq, method="GET", url=f"/{kind}", resource_type=kind))
+        assert [e.url for e in rb.query(types={"fetch", "xhr", "document"})] == ["/document", "/fetch", "/xhr"]
+
     def test_query_status_range(self):
         rb = RingBuffer(10)
         rb.append(NetworkEntry(seq=1, method="GET", url="/a", status=200))

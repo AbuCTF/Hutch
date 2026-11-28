@@ -181,6 +181,8 @@ class RingBuffer:
                 results = [e for e in results if e.seq > val]
             elif key == "method":
                 results = [e for e in results if getattr(e, "method", "") == val.upper()]
+            elif key == "types":
+                results = [e for e in results if getattr(e, "resource_type", None) in val]
             elif key == "level":
                 results = [e for e in results if getattr(e, "level", "") == val]
             elif key == "status":

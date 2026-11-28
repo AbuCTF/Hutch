@@ -373,6 +373,11 @@ def create_mcp_server():
                         "session": {"type": "string", "description": "Session name"},
                         "pattern": {"type": "string", "description": "URL glob pattern filter"},
                         "method": {"type": "string", "description": "HTTP method filter (GET, POST, etc.)"},
+                        "types": {"type": "array", "items": {"type": "string"},
+                                  "description": "resource types to keep, e.g. [\"fetch\", \"xhr\", \"document\"]"},
+                        "brief": {"type": "boolean", "default": False,
+                                  "description": "one line per request (seq, method, url, status, type, size, ms), "
+                                                 "no headers or bodies; read one in full with since=seq-1 limit=1"},
                         "since": {"type": "integer", "description": "Cursor position -- only entries after this"},
                         "limit": {"type": "integer", "default": 50, "description": "Max entries to return"},
                     },
@@ -1101,9 +1106,15 @@ def create_mcp_server():
                 pattern=arguments.get("pattern"),
                 method=arguments.get("method"),
                 since=arguments.get("since"),
+                types=set(arguments["types"]) if arguments.get("types") else None,
             )
             limit = arguments.get("limit", 50)
-            serialized = [asdict(e) for e in entries[:limit]]
+            if arguments.get("brief"):
+                serialized = [{"seq": e.seq, "method": e.method, "url": e.url, "status": e.status,
+                               "type": e.resource_type, "size": e.size, "ms": round(e.timing or 0),
+                               "body": e.request_body is not None} for e in entries[:limit]]
+            else:
+                serialized = [asdict(e) for e in entries[:limit]]
             log = [asdict(e) for e in session.context.console.since(arguments.get("since") or 0)][-limit:]
             state = await _page_state(session)
             return [TextContent(type="text", text=_json({

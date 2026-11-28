@@ -2350,8 +2350,11 @@ class Session:
 
         For accounts a site's rules let you create. Handles a Cloudflare Turnstile checkbox
         (managed, or the full-page check) and a reCAPTCHA v2 box; waits for the widget to settle and
-        returns {"status": "clear" | "passed" | "grid-required" | "hitl" | "timeout" | "load-failed",
-        "kind", "seconds", "clicks"}. ``clear`` means the page loaded and showed no challenge;
+        returns {"status": "clear" | "passed" | "grid-required" | "hitl" | "timeout" | "load-failed" |
+        "unsupported", "kind", "seconds", "clicks"}. ``clear`` means the page loaded and showed no challenge;
+        ``unsupported`` that another vendor's challenge is on screen (hCaptcha, Arkose, DataDome, HUMAN
+        press-and-hold, GeeTest, AWS WAF, ...), named in ``kind`` and left untouched for a person. Both carry
+        ``vendors``, every challenge vendor the page shows signs of, when there are any;
         ``load-failed`` means it never loaded (an error page, or still loading when the time ran out),
         so nothing could be judged. An image grid is not attempted: the status is "grid-required" and the page is left
         as it is, unless a ``solver`` is given (or ``HUTCH_SOLVER`` names a command): then a grid, or a widget

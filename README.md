@@ -104,6 +104,10 @@ Everything below is read from what Chrome already knows, so the page cannot tell
 - WebSockets (`panel=websockets`): sockets and their frames.
 - HAR (`panel=har`): every captured request as a HAR 1.2 file.
 - JavaScript: `hutch_evaluate` runs in an isolated world the page cannot see, or in the page itself.
+- Challenges (`hutch_call clear_challenge`): passes a Turnstile or reCAPTCHA checkbox the way a person does and
+  reports `clear`, `passed` or `grid-required`; another vendor's challenge on screen (hCaptcha, Arkose,
+  DataDome, HUMAN press-and-hold, GeeTest, AWS WAF and more) comes back `unsupported` with its name, and
+  every vendor the page shows signs of (Akamai, Kasada and Imperva sensors included) is listed.
 - Page `console.*` calls need `Runtime.enable`, which pages can detect, so they are only captured with
   `driver=playwright`, on pages you own.
 

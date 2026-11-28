@@ -214,3 +214,58 @@ async def test_an_error_page_the_document_gives_away_fails_at_once(monkeypatch):
     Script(monkeypatch, tokens={"ready": "complete", "errorPage": True})
     out = await challenge.clear(challenge.Surface(), timeout=30, settle=0.1)
     assert out["status"] == "load-failed" and out["seconds"] < 2
+
+
+_NODES = {"script[src]": [10, 11], "div.h-captcha[data-sitekey], textarea[name=h-captcha-response]": [20]}
+_SRCS = {10: "https://js.hcaptcha.com/1/api.js?onload=go",
+         11: "https://shop.test/149e9513-01fa-4fb0-aad4-566afd725d1b/2d206a39-8ed7-437e-a3be-862e0f06eea3/ips.js"}
+
+
+class _Vendors(challenge.Surface):
+    """A login page with an hCaptcha checkbox, Akamai's sensor cookie and a Kasada tenant script."""
+
+    def __init__(self, frames=("https://newassets.hcaptcha.com/captcha/v1/a1/static/hcaptcha.html#frame=checkbox",)):
+        self.frames, self.scripted, self.nodes, self.srcs = list(frames), False, dict(_NODES), _SRCS
+
+    async def send(self, method, params=None):
+        if method == "Runtime.evaluate":
+            self.scripted = True
+        return {
+            "DOM.getDocument": {"root": {"nodeId": 1}},
+            "DOM.querySelectorAll": {"nodeIds": self.nodes.get((params or {}).get("selector"), [])},
+            "DOM.getAttributes": {"attributes": ["src", self.srcs.get((params or {}).get("nodeId"), "")]},
+            "DOM.getBoxModel": {"model": {"content": [0, 0, 300, 0, 300, 78, 0, 78]}},
+            "Network.getCookies": {"cookies": [{"name": "_abck"}, {"name": "KP_UIDz"}, {"name": "session"}]},
+        }.get(method, {})
+
+    async def child_frames(self):
+        return []
+
+    async def local_frames(self):
+        return [{"id": "F2", "url": url, "local": True} for url in self.frames]
+
+    async def info(self):
+        return {"title": "Sign in", "url": "https://shop.test/login"}
+
+
+@pytest.mark.asyncio
+async def test_detect_names_every_vendor_and_whether_it_blocks():
+    surf = _Vendors()
+    found = {v["vendor"]: v for v in await challenge.detect(surf)}
+    assert not surf.scripted
+    assert set(found) == {"hcaptcha", "akamai", "kasada"}, found
+    assert found["hcaptcha"]["interactive"] and found["hcaptcha"]["visible"]
+    assert [s.split()[0] for s in found["hcaptcha"]["signals"]] == ["frame", "script", "element"]
+    assert found["akamai"] == {"vendor": "akamai", "interactive": False, "visible": False, "signals": ["cookie _abck"]}
+    assert found["kasada"]["signals"][-1] == "cookie KP_UIDz" and not found["kasada"]["interactive"]
+
+
+@pytest.mark.asyncio
+async def test_a_challenge_hutch_cannot_clear_is_unsupported_not_clear(monkeypatch):
+    Script(monkeypatch)
+    out = await challenge.clear(_Vendors(), timeout=5, settle=0.1)
+    assert out["status"] == "unsupported" and out["kind"] == "hcaptcha" and out["clicks"] == 0, out
+    quiet = _Vendors(frames=())
+    quiet.nodes = {}
+    out = await challenge.clear(quiet, timeout=5, settle=0.1)
+    assert out["status"] == "clear" and {v["vendor"] for v in out["vendors"]} == {"akamai", "kasada"}, out
