@@ -20,6 +20,7 @@ class NetworkEntry:
     timing: float = 0.0
     size: int = 0
     timestamp: float = 0.0
+    phases: Optional[dict] = None
 
 
 @dataclass
@@ -163,6 +164,21 @@ class RingBuffer:
         self._buf.clear()
 
 
+def _phases(timing):
+    """Milliseconds per phase from Playwright's request.timing (each mark is relative to startTime, -1 when absent)."""
+    def span(start, end):
+        a, b = timing.get(start, -1), timing.get(end, -1)
+        return round(b - a, 1) if a >= 0 and b >= a else None
+    return {
+        "dns": span("domainLookupStart", "domainLookupEnd"),
+        "connect": span("connectStart", "connectEnd"),
+        "tls": span("secureConnectionStart", "connectEnd"),
+        "wait": span("requestStart", "responseStart"),
+        "download": span("responseStart", "responseEnd"),
+        "total": round(timing["responseEnd"], 1) if timing.get("responseEnd", -1) >= 0 else None,
+    }
+
+
 class Context:
 
     def __init__(self, network_cap=1000, console_cap=500,
@@ -179,6 +195,8 @@ class Context:
         self._max_body_size = max_body_size
         self._body_budget = body_budget
         self._body_bytes = 0
+        self._answered = {}
+        self._finished_early = {}
 
     def _next_seq(self):
         self._seq += 1
@@ -195,6 +213,7 @@ class Context:
         page.on("request", self._on_request)
         page.on("response", self._on_response)
         page.on("requestfailed", self._on_request_failed)
+        page.on("requestfinished", self._on_finished)
         page.on("console", self._on_console)
         page.on("pageerror", self._on_error)
         page.on("framenavigated", self._on_navigation)
@@ -260,7 +279,48 @@ class Context:
                     pass
 
         self._add_network(entry)
+        if self._finished_early.pop(response.request, None):
+            await self._finish(entry, response.request)
+        else:
+            self._answered[response.request] = entry
+            if len(self._answered) > _PENDING_MAX:
+                self._answered.pop(next(iter(self._answered)))
         self._emit("network", entry)
+
+    async def _on_finished(self, request):
+        """Chrome's own resource timing, split into phases, and the bytes that crossed the wire."""
+        entry = self._answered.pop(request, None)
+        if entry is None:
+            self._finished_early[request] = True
+            if len(self._finished_early) > _PENDING_MAX:
+                self._finished_early.pop(next(iter(self._finished_early)))
+            return
+        await self._finish(entry, request)
+
+    async def _finish(self, entry, request):
+        entry.phases = _phases(request.timing)
+        try:
+            sizes = await request.sizes()
+            entry.size = sizes.get("responseBodySize") or entry.size
+        except Exception:
+            pass
+
+    def log_entry(self, params):
+        """A browser log entry from the CDP Log domain: network errors, violations, deprecations."""
+        item = params.get("entry") or {}
+        last = self.console._buf[-1] if len(self.console._buf) else None
+        if last and last.text == item.get("text") and last.source == item.get("url"):
+            return
+        entry = ConsoleEntry(
+            seq=self._next_seq(),
+            level=item.get("level", "info"),
+            text=f"[{item.get('source', 'other')}] {item.get('text', '')}"[:_CONSOLE_MAX],
+            source=item.get("url"),
+            line=item.get("lineNumber"),
+            timestamp=time.time(),
+        )
+        self.console.append(entry)
+        self._emit("console", entry)
 
     @property
     def body_bytes(self):

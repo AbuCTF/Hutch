@@ -354,9 +354,14 @@ def create_mcp_server():
             Tool(
                 name="hutch_network",
                 description=(
-                    "Get captured network requests. Filter by URL pattern, "
-                    "HTTP method, or status code range. Returns request/response "
-                    "pairs with headers and timing."
+                    "Every request the page made, like DevTools' Network panel: method, URL, status, type, "
+                    "request and response headers, bodies (text types), transfer size in bytes, and 'phases' "
+                    "in milliseconds from Chrome's own timing (dns, connect, tls, wait = time to first byte, "
+                    "download, total). Filter by URL pattern or method; 'since' takes a seq for only what is new. "
+                    "'log' holds the browser's own log lines like DevTools' Console: failed loads, CSP and "
+                    "security violations, deprecations, interventions. Page console.* calls are not captured "
+                    "under patchright, because listening to them is detectable; use driver=playwright on a "
+                    "page you own when you need them."
                 ),
                 inputSchema={
                     "type": "object",
@@ -980,12 +985,14 @@ def create_mcp_server():
             )
             limit = arguments.get("limit", 50)
             serialized = [asdict(e) for e in entries[:limit]]
+            log = [asdict(e) for e in session.context.console.since(arguments.get("since") or 0)][-limit:]
             state = await _page_state(session)
             return [TextContent(type="text", text=_json({
                 "page": state,
                 "entries": serialized,
                 "count": len(serialized),
                 "total": len(entries),
+                "log": log,
             }))]
 
         # ------ hutch_cookies

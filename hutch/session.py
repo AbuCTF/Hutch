@@ -456,6 +456,15 @@ class Session:
             except Exception:
                 pass
 
+    async def _watch_log(self, page):
+        """Chrome's browser log (Log domain): seen without touching the page's JavaScript, so it leaves no trace."""
+        try:
+            cdp = await page.context.new_cdp_session(page)
+            cdp.on("Log.entryAdded", self.context.log_entry)
+            await cdp.send("Log.enable")
+        except Exception:
+            pass
+
     def on_close(self, callback):
         self._close_callbacks.append(callback)
         return lambda: self._close_callbacks.remove(callback)
@@ -463,6 +472,7 @@ class Session:
     def _setup_page(self, page):
         if self.context:
             self.context.hook_page(page)
+            asyncio.ensure_future(self._watch_log(page))
         # a dialog listener on every tab stops playwright auto-dismissing the human's dialogs
         page.on("dialog", lambda d, p=page: asyncio.ensure_future(self._on_dialog(p, d)))
         page.on("download", lambda d, p=page: asyncio.ensure_future(self._on_pw_download(p, d)))
