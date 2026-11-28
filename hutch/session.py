@@ -36,6 +36,26 @@ _log = logging.getLogger(__name__)
 DEFAULT_NAV_TIMEOUT = 60000
 
 
+_REQUEST_JS = """async ([url, method, headers, body, credentials, follow, max]) => {
+    const started = performance.now();
+    try {
+        const r = await fetch(url, {method, headers, body: body === null ? undefined : body, credentials,
+                                    redirect: follow ? 'follow' : 'manual', cache: 'no-store'});
+        const opaque = r.type === 'opaqueredirect';
+        const text = opaque ? '' : await r.text();
+        return {status: opaque ? null : r.status, url: r.url, redirected: r.redirected, headers: [...r.headers],
+                size: text.length, body: text.slice(0, max), ms: Math.round(performance.now() - started)};
+    } catch (e) {
+        return {error: String(e), ms: Math.round(performance.now() - started)};
+    }
+}"""
+_UNSETTABLE = frozenset({
+    "accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+    "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin",
+    "referer", "te", "trailer", "transfer-encoding", "upgrade", "via", "user-agent",
+})
+
+
 _ANNOTATE_JS = """items => {
   const root = document.createElement("div");
   root.id = "__hutch_annotations";
@@ -1197,6 +1217,65 @@ class Session:
         self._last_activity = time.time()
         await page.select_option(_ref(selector), value)
         return await self.page_state()
+
+    async def request(self, url=None, *, method=None, headers=None, body=None, seq=None, follow=True,
+                      credentials="include", limit=100_000, timeout=30000):
+        """Send one request from the tab on its origin, like a repeater: real Chrome, its cookies, its CORS.
+
+        ``seq`` starts from a captured request (method, url, headers, body); the other arguments override it,
+        headers merging by name (a None value removes one). Headers a page may not set (cookie, host, origin,
+        sec-*, ...) are left to the browser and listed under ``dropped``. Returns status, headers and body, plus
+        the ``seq`` of the request's own captured entry, whose raw view has what fetch hides (set-cookie names,
+        a redirect's location).
+        """
+        base = None
+        if seq is not None:
+            base = next((e for e in (self.context.network.all() if self.context else []) if e.seq == seq), None)
+            if base is None:
+                raise ValueError(f"no captured request with seq {seq}")
+        url = url or (base.url if base else None)
+        if not url or not url.startswith(("http://", "https://")):
+            raise ValueError("request needs an http(s) url or the seq of a captured request")
+        method = (method or (base.method if base else "GET")).upper()
+        merged = {k.lower(): v for k, v in ((base.request_headers if base else None) or {}).items()}
+        merged.update({k.lower(): v for k, v in (headers or {}).items()})
+        dropped = sorted(k for k, v in merged.items()
+                         if v is not None and (k in _UNSETTABLE or k.startswith(("sec-", "proxy-", ":"))))
+        sendable = {k: v for k, v in merged.items() if v is not None and k not in dropped}
+        if body is None and base is not None and method not in ("GET", "HEAD"):
+            body = base.request_body
+        target = urllib.parse.urlsplit(url)
+        pages = [p for p in (self._context.pages if self._context else []) if p.url.startswith(("http://", "https://"))]
+        same = [p for p in pages if urllib.parse.urlsplit(p.url)[:2] == target[:2]]
+        page = same[-1] if same else self._require_page()
+        self._last_activity = time.time()
+        await self._remember_masked(page)
+        start = max((e.seq for e in self.context.network.all()), default=0) if self.context else 0
+        try:
+            got = await asyncio.wait_for(page.evaluate(
+                _REQUEST_JS, [url, method, sendable, body, credentials, follow, limit]), timeout / 1000)
+        except asyncio.TimeoutError:
+            got = {"error": f"no response within {timeout} ms"}
+        entry = None
+        for _ in range(30 if "error" not in got else 0):
+            entry = next((e for e in (self.context.network.since(start) if self.context else [])
+                          if e.method.upper() == method and e.url == url), None)
+            if entry is not None and entry.status is not None:
+                break
+            await asyncio.sleep(0.1)
+        result = {"sent": {"method": method, "url": url, "headers": sendable, "body": body}, "dropped": dropped,
+                  "from_tab": page.url, **got}
+        if "headers" in got:
+            result["headers"] = dict(got["headers"])
+            result["truncated"] = got["size"] > limit
+        if entry is not None:
+            result["seq"] = entry.seq
+            if result.get("status") is None and entry.status:
+                result["status"] = entry.status
+                result["location"] = (entry.response_headers or {}).get("location")
+        if not same:
+            result["note"] = "sent from a tab on another origin, so the browser applied CORS"
+        return self.redact(result)
 
     @_retry_on_disconnect
     async def evaluate(self, expression):

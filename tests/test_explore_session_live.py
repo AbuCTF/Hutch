@@ -140,7 +140,8 @@ async def test_an_interrupted_run_keeps_its_partial_report_and_progress_events()
 _WIDGETS = b"""<html><body><div id="root"><h1>Board</h1>
 <div class="card" onclick="fetch('/api/ping')">Ping card</div>
 <span class="row" style="cursor:pointer" data-go="/api/pong">Pong row</span>
-<button onclick="fetch('/api/button')">Real button</button></div>
+<button onclick="fetch('/api/button')">Real button</button>
+<select onchange="fetch('/api/plan?v=' + this.value)"><option>free</option><option>pro</option></select></div>
 <script>
 document.getElementById('root').addEventListener('click', e => {
   const go = e.target.closest('[data-go]'); if (go) fetch(go.dataset.go);
@@ -182,7 +183,8 @@ async def test_divs_with_listeners_and_delegated_pointer_rows_are_explored_and_r
         await session.goto(f"http://127.0.0.2:{server.server_port}/")
         report = await session.explore(actions=10)
         paths = {e["path"] for e in report["endpoints"] if e["method"] == "GET"}
-        assert {"/api/ping", "/api/pong", "/api/button"} <= paths, (paths, hits)
+        assert {"/api/ping", "/api/pong", "/api/button", "/api/plan?v"} <= paths, (paths, hits)
+        assert "/api/plan?v=pro" in hits, hits
         routes = await session.devtools("routes")
         assert {"path": "/api/never-called", "requested": False} in [
             {k: r[k] for k in ("path", "requested")} for r in routes["routes"]], routes

@@ -78,7 +78,7 @@ Run several for several accounts.
 ## For agents
 
 `hutch-mcp` serves the tools: `hutch_sessions`, `hutch_navigate`, `hutch_interact`, `hutch_observe`,
-`hutch_page_state`, `hutch_content`, `hutch_screenshot`, `hutch_evaluate`, `hutch_network`,
+`hutch_page_state`, `hutch_content`, `hutch_screenshot`, `hutch_evaluate`, `hutch_network`, `hutch_request`,
 `hutch_devtools`, `hutch_explore`, `hutch_events`, `hutch_cookies`, `hutch_pages`, `hutch_handoff`, `hutch_auth` and
 `hutch_call`.
 
@@ -88,6 +88,10 @@ Everything below is read from what Chrome already knows, so the page cannot tell
   size, timing phases (dns, connect, tls, wait, download), server address, TLS details, redirect source,
   frame, service-worker origin and the cookies each response set (names and attributes, never values).
   Its `log` list is the browser's own console: failed loads, CSP and security violations, deprecations.
+- Repeater (`hutch_request`): resend a captured request (by `seq`) or a new one, with method, url, headers and
+  body edited, from the session's tab on that origin, so it carries real Chrome's TLS, the tab's cookies and
+  the app's CORS context. Headers a page may not set are left to the browser and listed; the response comes
+  back with status, headers and body, and a redirect is returned unfollowed when asked.
 - Elements (`hutch_devtools panel=elements`): one element's attributes, box, computed styles and HTML.
 - Sources (`panel=sources`): the scripts a page loaded and the captured text of any of them.
 - Routes (`panel=routes`): the API paths, same-site URLs, GraphQL operations and source maps named in the

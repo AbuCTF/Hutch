@@ -4,7 +4,7 @@ Sessions are real chromium processes reachable over CDP, so the MCP server, the 
 the CLI and a human's window can all work on the same profile at once.
 
 Tools: hutch_sessions, hutch_navigate, hutch_observe, hutch_interact,
-hutch_screenshot, hutch_page_state, hutch_network, hutch_devtools, hutch_cookies,
+hutch_screenshot, hutch_page_state, hutch_network, hutch_request, hutch_devtools, hutch_cookies,
 hutch_intercept, hutch_evaluate, hutch_content, hutch_diff, hutch_pages,
 hutch_health, hutch_auth, hutch_authz, hutch_call, hutch_events, hutch_handoff.
 
@@ -375,6 +375,34 @@ def create_mcp_server():
                         "method": {"type": "string", "description": "HTTP method filter (GET, POST, etc.)"},
                         "since": {"type": "integer", "description": "Cursor position -- only entries after this"},
                         "limit": {"type": "integer", "default": 50, "description": "Max entries to return"},
+                    },
+                    "required": ["session"],
+                },
+            ),
+            Tool(
+                name="hutch_request",
+                description=(
+                    "Repeater: send one request from the session's tab on that origin, so it carries real "
+                    "Chrome's TLS, the tab's cookies and the app's CORS context. seq (from hutch_network) starts "
+                    "from a captured request; method, url, headers (merged by name, null removes) and body "
+                    "override it. Headers a page may not set (cookie, host, origin, referer, user-agent, sec-*) "
+                    "are left to the browser and listed under dropped. Returns status, headers, body (limit "
+                    "chars), ms, and the seq of the request's own captured entry; with follow=false a redirect "
+                    "comes back with its status and location. Keep url on the program's in-scope hosts."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string", "description": "Session name"},
+                        "seq": {"type": "integer", "description": "captured request to start from"},
+                        "url": {"type": "string"},
+                        "method": {"type": "string"},
+                        "headers": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
+                        "body": {"type": "string"},
+                        "follow": {"type": "boolean", "default": True, "description": "follow redirects"},
+                        "credentials": {"type": "string", "enum": ["include", "same-origin", "omit"],
+                                        "default": "include", "description": "omit sends it without cookies"},
+                        "limit": {"type": "integer", "default": 100000, "description": "max body chars"},
                     },
                     "required": ["session"],
                 },
@@ -1056,6 +1084,14 @@ def create_mcp_server():
             return [TextContent(type="text", text=_json(result))]
 
         # ------ hutch_network
+        if name == "hutch_request":
+            session = await _get_session(arguments["session"])
+            result = await session.request(
+                arguments.get("url"), method=arguments.get("method"), headers=arguments.get("headers"),
+                body=arguments.get("body"), seq=arguments.get("seq"), follow=arguments.get("follow", True),
+                credentials=arguments.get("credentials", "include"), limit=arguments.get("limit", 100_000))
+            return [TextContent(type="text", text=_json(result))]
+
         if name == "hutch_network":
             session = await _get_session(arguments["session"])
             if not session.context:

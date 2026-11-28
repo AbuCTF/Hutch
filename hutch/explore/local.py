@@ -455,7 +455,13 @@ class LocalAdapter:
         await asyncio.sleep(self.settle_ms / 1000)
 
     async def _fill(self, ref: str, value: str) -> None:
-        await self._send("DOM.focus", {"backendNodeId": self._backend(ref)})
+        backend = self._backend(ref)
+        await self._send("DOM.focus", {"backendNodeId": backend})
+        node = (await self._send("DOM.describeNode", {"backendNodeId": backend})).get("node") or {}
+        if node.get("nodeName") == "SELECT":
+            await self.page.keyboard.press("ArrowDown")
+            await asyncio.sleep(self.settle_ms / 1000)
+            return
         await self.page.keyboard.press("ControlOrMeta+A")
         await self.page.keyboard.press("Backspace")
         if value:
