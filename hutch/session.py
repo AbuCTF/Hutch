@@ -96,6 +96,16 @@ _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
 _UNNAMED = re.compile(r'^- (?P<role>button|link|menuitem|tab|option) \[ref=(?P<ref>[\w]+)\](?P<rest>.*)$')
 
 
+WARM_SITES = (
+    "https://www.google.com/",
+    "https://en.wikipedia.org/wiki/Web_browser",
+    "https://www.youtube.com/",
+    "https://www.bbc.com/news",
+    "https://github.com/trending",
+    "https://stackoverflow.com/questions",
+)
+
+
 def _command_solver():
     """HUTCH_SOLVER names a command that reads one challenge as JSON on stdin and prints {"token": ...}."""
     command = os.environ.get("HUTCH_SOLVER")
@@ -2109,6 +2119,33 @@ class Session:
         if waiting and state != SessionState.PAUSED.value:
             state, reason = SessionState.PAUSED.value, waiting.get("reason")
         return state, reason, waiting
+
+    async def warm(self, *, sites=None, dwell=(5.0, 12.0)):
+        """Browse a few everyday sites the way a person would: open, read, scroll.
+
+        A profile that has been used carries the cookies, history and cache an aged browser has, which
+        reCAPTCHA and Cloudflare score better than a fresh one. Runs in a tab of its own and closes it.
+        Returns {"visited": [{url, title} or {url, error}], "seconds"}.
+        """
+        self._require_active()
+        started = time.time()
+        page = await self.new_page()
+        visited = []
+        try:
+            for url in sites or WARM_SITES:
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    for _ in range(random.randint(2, 5)):
+                        await page.mouse.wheel(0, random.randint(250, 900))
+                        await asyncio.sleep(random.uniform(0.8, 2.4))
+                    await asyncio.sleep(random.uniform(*dwell))
+                    visited.append({"url": url, "title": (await page.title())[:80]})
+                except PlaywrightError as exc:
+                    visited.append({"url": url, "error": type(exc).__name__})
+        finally:
+            with contextlib.suppress(*PlaywrightError):
+                await page.close()
+        return {"visited": visited, "seconds": round(time.time() - started)}
 
     async def clear_challenge(self, *, timeout=60.0, forbids_bypass=None, solver=None):
         """Click the "verify you are human" checkbox on the active tab the way a person would.

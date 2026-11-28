@@ -1,6 +1,6 @@
 """Hutch self-test: one fresh headed profile through public bot detectors and challenge demos.
 
-    python bench/selftest.py [--json out.json] [--echo https://tls.peet.ws/api/all]
+    hutch selftest [--json out.json] [--echo https://tls.peet.ws/api/all]
 
 Prints a table and, with --json, writes every reading. Each row says what a real Chrome should show; a row
 that fails points at something a site can see. Run it on a quiet machine: Cloudflare's challenge times out
@@ -14,7 +14,7 @@ import re
 import tempfile
 import time
 
-from hutch import Pool
+from .pool import Pool
 
 
 async def text(page):
@@ -143,8 +143,13 @@ async def main(args):
             json.dump(report, f, indent=1, default=str)
 
 
+def parser(sub=None):
+    p = sub or argparse.ArgumentParser(prog="hutch selftest")
+    p.add_argument("--json", metavar="PATH", help="also write every reading as json")
+    p.add_argument("--echo", action="append", metavar="URL", default=["https://tls.peet.ws/api/all"],
+                   help="tls/http2 echo to read the fingerprint from (repeatable)")
+    return p
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--json")
-    parser.add_argument("--echo", action="append", default=["https://tls.peet.ws/api/all"])
-    asyncio.run(main(parser.parse_args()))
+    asyncio.run(main(parser().parse_args()))

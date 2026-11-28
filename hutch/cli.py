@@ -8,6 +8,7 @@ import sys
 import time
 
 from . import __version__, browser
+from . import selftest as _selftest
 from .driver import DRIVERS
 from .pool import _DEFAULT_BASE_DIR, Pool
 from .session import ProxyConfig, Session
@@ -570,6 +571,10 @@ async def cmd_gc(_pool, args):
            dry_run=args.dry_run)
 
 
+async def cmd_selftest(_pool, args):
+    await _selftest.main(args)
+
+
 async def cmd_doctor(_pool, args):
     from . import doctor
     sys.exit(doctor.run(_base_dir(args)))
@@ -734,6 +739,7 @@ def main():
             "  destroy         stop and delete a profile\n"
             "  doctor          check browsers, libraries, display and networking\n"
             "  gc              free disk: old artifacts, downloads, stale state, --caches\n"
+            "  selftest        a fresh profile through bot detectors and challenge demos\n"
             "\n"
             "mcp:\n"
             "  mcp             start MCP server over stdio\n"
@@ -933,6 +939,10 @@ def main():
 
     c = _sub("doctor")
     c.set_defaults(func=cmd_doctor)
+
+    c = _sub("selftest", help="a fresh profile through bot detectors and challenge demos")
+    _selftest.parser(c)
+    c.set_defaults(func=cmd_selftest)
 
     c = _sub("mcp", help="start MCP server over stdio")
     c.set_defaults(func=cmd_mcp)
