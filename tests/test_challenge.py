@@ -137,7 +137,7 @@ async def test_session_routes_events_and_honours_the_forbids_bypass_tag(tmp_path
     monkeypatch.setattr(s, "_active_page", lambda: object())
     seen = {}
 
-    async def fake_clear(surf, *, timeout, forbids_bypass, on_event):
+    async def fake_clear(surf, *, timeout, forbids_bypass, on_event, solver=None):
         seen["forbids"] = forbids_bypass
         on_event("challenge", status="clicked", kind="turnstile")
         return {"status": "hitl" if forbids_bypass else "passed", "kind": "turnstile", "seconds": 1.0, "clicks": 0}

@@ -22,6 +22,7 @@ page.
 """
 
 import asyncio
+import json
 import random
 import re
 import time
@@ -41,6 +42,17 @@ _TOKEN_JS = """(() => {
           title: document.title || '', ready: document.readyState,
           errorPage: location.protocol === 'chrome-error:'};
 })()"""
+_SITEKEY_IN_URL = re.compile(r"[?&]k=([\w-]{20,})|/(0x[\w-]{18,})(?:/|$)")
+_WIDGET_ATTRS_JS = """(() => Array.from(document.querySelectorAll('[data-sitekey]')).map(e => ({
+  sitekey: e.getAttribute('data-sitekey') || '', callback: e.getAttribute('data-callback') || '',
+  action: e.getAttribute('data-action') || '', data: e.getAttribute('data-cdata') || '',
+  turnstile: e.classList.contains('cf-turnstile'), invisible: e.getAttribute('data-size') === 'invisible'})))()"""
+_INJECT_JS = """((token, callback) => {
+  for (const sel of ['[name="g-recaptcha-response"]', 'textarea[id^="g-recaptcha-response"]', '[name="cf-turnstile-response"]'])
+    document.querySelectorAll(sel).forEach(e => { e.value = token; if (e.tagName === 'TEXTAREA') e.textContent = token; });
+  if (callback && typeof window[callback] === 'function') { window[callback](token); return 'callback'; }
+  return 'fields';
+})(%s, %s)"""
 _INTERSTITIAL_TITLE = re.compile(r"just a moment|attention required|checking your browser|verify you are", re.I)
 # a document that has parsed (interactive) or finished (complete) can be judged; one still "loading" cannot
 _LOADED = ("interactive", "complete")
@@ -336,7 +348,38 @@ async def click_checkbox(surf, widget, pointer):
     return (x, y)
 
 
-async def clear(surf, *, timeout=60.0, forbids_bypass=False, settle=4.0, rng=None, on_event=None):
+async def solve(surf, shown, solver, page_url):
+    """Hand the widget to an outside solver and put its token where the page expects it.
+
+    ``solver`` gets {kind, url, sitekey, enterprise, invisible, action, data} and returns {"token": ...};
+    it is only reached when the widget could not be cleared in the browser itself.
+    """
+    frame_url = (shown[0]["frame"].get("url", "") if shown else "")
+    try:
+        attrs = await surf.evaluate(_WIDGET_ATTRS_JS) or []
+    except Exception:
+        attrs = []
+    match = _SITEKEY_IN_URL.search(frame_url)
+    from_url = next((g for g in (match.groups() if match else ()) if g), "")
+    widget = next((a for a in attrs if a["sitekey"] == from_url), attrs[0] if attrs else {})
+    if shown:
+        kind = shown[0]["kind"]
+    else:
+        kind = "turnstile" if widget.get("turnstile") or widget.get("sitekey", "").startswith("0x") else "recaptcha"
+    task = {"kind": kind, "url": page_url, "sitekey": from_url or widget.get("sitekey", ""),
+            "enterprise": "/enterprise/" in frame_url, "invisible": bool(widget.get("invisible")),
+            "action": widget.get("action", ""), "data": widget.get("data", "")}
+    if not task["sitekey"]:
+        return {"solved": False, "reason": "no sitekey found"}
+    answer = await solver(task)
+    token = (answer or {}).get("token")
+    if not token:
+        return {"solved": False, "reason": (answer or {}).get("error", "solver returned no token")}
+    how = await surf.evaluate(_INJECT_JS % (json.dumps(token), json.dumps(widget.get("callback", ""))))
+    return {"solved": True, "via": "solver", "delivered": how, "sitekey": task["sitekey"]}
+
+
+async def clear(surf, *, timeout=60.0, forbids_bypass=False, settle=4.0, rng=None, on_event=None, solver=None):
     """Clear the checkbox challenge on the page, if there is one.
 
     Returns ``{"status": ..., "kind": ..., "seconds": ..., "clicks": ...}``, where status is one of:
@@ -348,12 +391,16 @@ async def clear(surf, *, timeout=60.0, forbids_bypass=False, settle=4.0, rng=Non
     ``timeout``     the widget never settled
     ``load-failed`` the page itself never loaded (an error page, or a document still loading when the
                     time ran out), so there was nothing to judge: not the same as ``clear``
+    ``solved``      with ``solver``: the widget could not be cleared in the browser (a grid, or it never
+                    settled) and the solver's token was put in the page
+
+    ``solver`` is an async callable, see :func:`solve`. Without one, a grid stops at ``grid-required``.
     """
     started = time.monotonic()
-    return await _clear(surf, pointer_for(surf, rng), started, timeout, forbids_bypass, settle, on_event)
+    return await _clear(surf, pointer_for(surf, rng), started, timeout, forbids_bypass, settle, on_event, solver)
 
 
-async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_event):
+async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_event, solver=None):
     emit = on_event or (lambda *a, **k: None)
     clicks, kind, last_seen, clicked_at, loaded = 0, None, 0.0, None, False
 
@@ -388,6 +435,10 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
         if any(info.get(k, 0) > 20 for k in ("turnstile", "recaptcha")):
             return done("passed", clicked=clicks > 0)
         if await grid_open(surf):
+            if solver:
+                outcome = await solve(surf, shown, solver, meta.get("url", ""))
+                emit("challenge", status="solver", **outcome)
+                return done("solved" if outcome.get("solved") else "grid-required", **outcome)
             emit("challenge", status="grid-required", kind="recaptcha")
             return done("grid-required", kind="recaptcha")
         if not shown:
@@ -417,4 +468,13 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
     if not loaded and not kind:
         emit("challenge", status="load-failed")
         return done("load-failed", reason="the page never finished loading")
+    if solver and kind:
+        try:
+            meta = await surf.info()
+        except Exception:
+            meta = {}
+        outcome = await solve(surf, await widgets(surf), solver, meta.get("url", ""))
+        emit("challenge", status="solver", **outcome)
+        if outcome.get("solved"):
+            return done("solved", **outcome)
     return done("timeout")

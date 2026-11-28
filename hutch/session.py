@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import re
+import shlex
 import shutil
 import time
 import weakref
@@ -93,6 +94,25 @@ _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
 
 
 _UNNAMED = re.compile(r'^- (?P<role>button|link|menuitem|tab|option) \[ref=(?P<ref>[\w]+)\](?P<rest>.*)$')
+
+
+def _command_solver():
+    """HUTCH_SOLVER names a command that reads one challenge as JSON on stdin and prints {"token": ...}."""
+    command = os.environ.get("HUTCH_SOLVER")
+    if not command:
+        return None
+
+    async def run(task):
+        proc = await asyncio.create_subprocess_exec(
+            *shlex.split(command), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(json.dumps(task).encode()), 300)
+        try:
+            return json.loads(out.decode().strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return {"error": err.decode(errors="replace")[-200:] or "the solver printed no json"}
+
+    return run
 
 
 def _is_web(page):
@@ -2090,7 +2110,7 @@ class Session:
             state, reason = SessionState.PAUSED.value, waiting.get("reason")
         return state, reason, waiting
 
-    async def clear_challenge(self, *, timeout=60.0, forbids_bypass=None):
+    async def clear_challenge(self, *, timeout=60.0, forbids_bypass=None, solver=None):
         """Click the "verify you are human" checkbox on the active tab the way a person would.
 
         For accounts a site's rules let you create. Handles a Cloudflare Turnstile checkbox
@@ -2099,8 +2119,10 @@ class Session:
         "kind", "seconds", "clicks"}. ``clear`` means the page loaded and showed no challenge;
         ``load-failed`` means it never loaded (an error page, or still loading when the time ran out),
         so nothing could be judged. An image grid is not attempted: the status is "grid-required" and the page is left
-        as it is. With the ``forbids_bypass`` tag on the session (or ``forbids_bypass=True``) nothing is
-        clicked and the status is "hitl", for a site that does not allow bypassing its checks.
+        as it is, unless a ``solver`` is given (or ``HUTCH_SOLVER`` names a command): then a grid, or a widget
+        that never settles, goes to the solver and its token is put in the page, status "solved". With the
+        ``forbids_bypass`` tag on the session (or ``forbids_bypass=True``) nothing is clicked and the status is
+        "hitl", for a site that does not allow bypassing its checks.
         """
         self._require_active()
         page = self._active_page()
@@ -2112,7 +2134,7 @@ class Session:
         surf = _challenge.surface(page)
         try:
             result = await _challenge.clear(
-                surf, timeout=timeout, forbids_bypass=forbids_bypass,
+                surf, timeout=timeout, forbids_bypass=forbids_bypass, solver=solver or _command_solver(),
                 on_event=lambda _kind, **data: self.events.emit("challenge", **data))
         finally:
             await surf.close()
