@@ -108,6 +108,7 @@ _SENTINEL = object()
 _WS_FRAME_CAP = 200    # max frames stored per WebSocket connection
 _WS_PAYLOAD_MAX = 4096  # truncation limit for individual frame payloads
 _WS_CONN_CAP = 100    # connections kept; reconnecting SPAs open many
+_MANY_TABS = 15       # more open tabs than this make an attach slow; say so
 _HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 window
 
 
@@ -285,6 +286,8 @@ class Session:
         self._dialog_plans = deque()
         self._agent_pages = weakref.WeakSet()
         self._target_ids = weakref.WeakKeyDictionary()
+        self._target_jobs = weakref.WeakKeyDictionary()
+        self._watched = weakref.WeakSet()
         self._seen = weakref.WeakKeyDictionary()
         self._masked = set()
         self.last_explore = None
@@ -405,9 +408,13 @@ class Session:
         self.state = SessionState.ACTIVE
         await self._install_routes()
         self._pages = self._context.pages[:]
+        if len(self._pages) > _MANY_TABS:
+            _log.warning("session '%s': %d tabs open; attaching sets up every one, so it slows as tabs pile up "
+                         "(close spare ones with: hutch tabs %s --close N ...)", self.name, len(self._pages), self.name)
         for page in self._pages:
             self._setup_page(page)
-        await asyncio.gather(*(self._remember_target(p) for p in self._pages))
+        await asyncio.gather(*(self._target_jobs[p] for p in self._pages))
+        await self._forget_closed_tabs()
 
         def _on_new_page(page):
             self._pages.append(page)
@@ -551,19 +558,28 @@ class Session:
         return lambda: self._close_callbacks.remove(callback)
 
     def _setup_page(self, page):
-        if self.context:
-            self.context.hook_page(page)
-            asyncio.ensure_future(self._watch_log(page))
         # a dialog listener on every tab stops playwright auto-dismissing the human's dialogs
         page.on("dialog", lambda d, p=page: asyncio.ensure_future(self._on_dialog(p, d)))
         page.on("download", lambda d, p=page: asyncio.ensure_future(self._on_pw_download(p, d)))
         page.on("popup", lambda popup, opener=page: self._follow_popup(opener, popup))
         page.on("crash", lambda p: self.events.emit("crash", tab=self._tab(p), url=p.url))
-        page.on("request", self._saw_host)
         page.on("close", lambda p: self._on_page_closed(p))
+        self._target_jobs[page] = asyncio.ensure_future(self._remember_target(page))
         if self.headless:
             self._claim(page)
-        asyncio.ensure_future(self._remember_target(page))
+        elif self._owned:
+            self._watch(page)
+
+    def _watch(self, page):
+        """Capture a tab's network, log, websockets and hosts. Every tab of a browser this session owns; on one
+        it attached to, only the tabs it drives, since each watched tab costs several driver calls per request."""
+        if page in self._watched:
+            return
+        self._watched.add(page)
+        if self.context:
+            self.context.hook_page(page)
+            asyncio.ensure_future(self._watch_log(page))
+        page.on("request", self._saw_host)
         self._track_websockets(page)
 
 
@@ -753,8 +769,47 @@ class Session:
         page = await self._context.new_page()
         self._focus = page
         self._claim(page)
+        if (job := self._target_jobs.get(page)):
+            await job
+        self._mark_opened(self._target_ids.get(page))
         self._last_activity = time.time()
         return page
+
+    def _opened_dir(self):
+        return os.path.join(self.profile_dir, "hutch_tabs")
+
+    def _mark_opened(self, tid):
+        if tid:
+            with contextlib.suppress(OSError):
+                os.makedirs(self._opened_dir(), exist_ok=True)
+                open(os.path.join(self._opened_dir(), tid), "w").close()
+
+    def _spare_tab(self):
+        """A tab an agent opened here earlier that no live agent holds now, so repeated runs reuse it."""
+        try:
+            opened = set(os.listdir(self._opened_dir()))
+        except OSError:
+            return None
+        for page in [p for p in self._pages if not p.is_closed()][::-1]:
+            tid = self._target_ids.get(page)
+            if tid in opened and self._holder(tid) in (None, "me"):
+                self._claim(page)
+                if self._lease(page):
+                    self._focus = page
+                    return page
+        return None
+
+    async def _forget_closed_tabs(self):
+        """Drop the opened-tab marks of tabs that are gone (closed, or from an earlier browser)."""
+        try:
+            marks = os.listdir(self._opened_dir())
+        except OSError:
+            return
+        with contextlib.suppress(*_driver.ERRORS):
+            live = {t["targetId"] for t in (await self._browser_cdp_send("Target.getTargets"))["targetInfos"]}
+            for tid in set(marks) - live:
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(self._opened_dir(), tid))
 
     def _on_page_closed(self, page=None):
         tid = self._target_ids.get(page) if page is not None else None
@@ -766,6 +821,8 @@ class Session:
             self._focus = popup
         if self._is_agent_page(opener):
             self._claim(popup)
+        elif opener in self._watched:
+            self._watch(popup)
         asyncio.ensure_future(self._report_popup(opener, popup))
 
     async def _report_popup(self, opener, popup):
@@ -792,6 +849,7 @@ class Session:
         if page in self._agent_pages:
             return
         self._agent_pages.add(page)
+        self._watch(page)
         page.on("filechooser", lambda fc, p=page: self._on_file_chooser(p, fc))
 
     def _is_agent_page(self, page):
@@ -946,6 +1004,7 @@ class Session:
         newest = [p for p in pages[::-1] if _is_web(p)] + [p for p in pages[::-1] if not _is_web(p)]
         for page in [self._focus, self._front] + newest:
             if page is not None and not page.is_closed() and self._lease(page):
+                self._watch(page)
                 return page
         return None
 
@@ -1133,7 +1192,10 @@ class Session:
         self._require_active()
         # attached to someone's visible browser: work in our own tab, never theirs
         shared = self._browser is not None and not self._owned and not self.headless and self._focus is None
-        page = None if shared else self._active_page()
+        page = self._spare_tab() if shared else self._active_page()
+        if page and shared:
+            with contextlib.suppress(*_driver.ERRORS):
+                await page.bring_to_front()
         if not page:
             page = await self.new_page()
         self._last_activity = time.time()
@@ -1992,16 +2054,20 @@ class Session:
         return result
 
     async def close_page(self, index=None):
+        """Close tab ``index``, or the tab this session drives (never a person's tab it only looked at)."""
         if not self._context:
             raise RuntimeError(f"session '{self.name}' not launched")
         pages = [p for p in self._pages if not p.is_closed()]
-        if not pages:
-            return
         if index is None:
-            index = len(pages) - 1
-        if index < 0 or index >= len(pages):
+            target = self._focus if not self._owned and not self.headless else self._active_page()
+            if target is None or target.is_closed():
+                return None
+        elif 0 <= index < len(pages):
+            target = pages[index]
+        else:
             raise RuntimeError(f"page index {index} out of range")
-        target = pages[index]
+        if self._focus is target:
+            self._focus = None
         await target.close()
         try:
             self._pages.remove(target)
@@ -2678,6 +2744,8 @@ class Session:
             self._browser_cdp = None
             self._agent_pages = weakref.WeakSet()
             self._target_ids = weakref.WeakKeyDictionary()
+            self._target_jobs = weakref.WeakKeyDictionary()
+            self._watched = weakref.WeakSet()
             self._seen = weakref.WeakKeyDictionary()
             self._front = None
             self._launched_at = None

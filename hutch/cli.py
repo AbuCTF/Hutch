@@ -300,6 +300,13 @@ async def cmd_tabs(_pool, args):
         raise SystemExit(f"hutch: {args.name} is not running")
     targets = (await browser.cdp_call(ws, "Target.getTargets"))["targetInfos"]
     pages = [t for t in targets if t["type"] == "page"]
+    if args.close:
+        if bad := [i for i in args.close if not 0 <= i < len(pages)]:
+            raise SystemExit(f"hutch: no tab {bad[0]} (there are {len(pages)})")
+        for i in sorted(set(args.close)):
+            await browser.cdp_call(ws, "Target.closeTarget", {"targetId": pages[i]["targetId"]})
+            print(f"closed [{i}] {pages[i]['url']}")
+        return
     for i, t in enumerate(pages):
         print(f"[{i}] {_truncate(t.get('title') or '-', 40):<40} {t['url']}")
     if not pages:
@@ -720,7 +727,7 @@ def main():
             "  authz <owner> <as...> replay a request as other accounts and logged out\n"
             "  auth [name]           is each identity still logged in\n"
             "  secret set|list|rm|code  values agents type as {{name}} but never see, totp codes\n"
-            "  tabs <name|target>    list open tabs\n"
+            "  tabs <name|target>    list open tabs (--close N ... closes them)\n"
             "  ps                    running browsers and memory\n"
             "  stop <name>|--all     close a browser, keep the profile\n"
             "  clone <src> <dst>     copy a profile with its logins\n"
@@ -825,6 +832,7 @@ def main():
 
     c = _sub("tabs")
     c.add_argument("name", help="session name or attach target (brave, chrome, edge, port)")
+    c.add_argument("--close", type=int, nargs="+", metavar="N", help="close these tabs (numbers as listed)")
     c.set_defaults(func=cmd_tabs)
 
     c = _sub("secret")

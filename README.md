@@ -38,6 +38,11 @@ That is the whole command line. Two details matter:
 reopen are deleted first unless the profile was created with `restore=True`, so a relaunch never loads a page on
 its own.
 
+On a visible browser Hutch did not start (an attached one, or a window left open for a person), an agent works in
+a tab of its own and never in the person's tabs. The next run reuses that tab when no other agent holds it, so tabs
+do not pile up across runs, and only the tabs the agent drives are watched (network, log, websockets), since every
+watched tab costs work on each request. `hutch tabs <name>` lists a browser's tabs and `--close N ...` closes them.
+
 Each profile refuses extensions the operating system pushes into every Chrome (KDE's Plasma integration,
 vendor add-ons), so no outside script runs in its pages. Stopping a pool closes the browsers it started,
 with their whole process group; pass `keep_windows=True` to leave headed windows open for a person.

@@ -55,3 +55,102 @@ async def test_dead_owner_lease_is_ignored(base):
         with open(s._lease_file(tid), "w") as f:
             json.dump({"owner": "gone", "pid": 2 ** 22 + 12345, "session": "old"}, f)
         assert s._active_page() is page and s._holder(tid) == "me"
+
+
+class _Polls:
+    """Loopback pages that keep polling, like a busy app: /<name> polls /api/poll?from=<name>."""
+
+    def __init__(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                name = self.path.strip("/")
+                body = (b'{"ok":true}' if self.path.startswith("/api") else
+                        f"<title>{name}</title><script>setInterval(() => fetch('/api/poll?from={name}'), 200)"
+                        "</script>".encode())
+                self.send_response(200)
+                self.send_header("content-type", "text/html")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.2:{self.server.server_port}"
+
+
+async def _person_browser(base, monkeypatch, app, tabs):
+    """A browser someone else started and is using (tabs of their own), seen by Hutch as headed."""
+    async with Pool(base_dir=base) as pool:
+        profile = (await pool.create("shared", headless=True)).profile_dir
+    info = browser.spawn(profile, headless=True, tie_to_parent=False)
+    for name in tabs:
+        await browser.cdp_call(info["ws"], "Target.createTarget", {"url": f"{app.base}/{name}"})
+    real = browser.status
+    monkeypatch.setattr(browser, "status", lambda d: (st := real(d)) and {**st, "headless": False})
+    return info
+
+
+async def _page_urls(info):
+    targets = (await browser.cdp_call(info["ws"], "Target.getTargets"))["targetInfos"]
+    return sorted(t["url"].rsplit("/", 1)[-1] for t in targets if t["type"] == "page")
+
+
+@pytest.mark.asyncio
+async def test_runs_on_a_shared_browser_reuse_the_agent_tab_and_watch_only_it(base, monkeypatch):
+    import asyncio
+
+    app = _Polls()
+    info = await _person_browser(base, monkeypatch, app, ["mail", "docs"])
+    try:
+        async with Pool(base_dir=base) as pool:
+            s = await pool.get("shared", launch=True)
+            assert not s._owned and not s.headless
+            await s.goto(f"{app.base}/work")
+            await asyncio.sleep(1.5)
+            polled = {e.url.rsplit("=", 1)[1] for e in s.context.network.all() if "/api/poll" in e.url}
+            assert polled == {"work"}, polled
+        assert await _page_urls(info) == ["about:blank", "docs", "mail", "work"]
+
+        async with Pool(base_dir=base) as pool:
+            s = await pool.get("shared", launch=True)
+            await s.goto(f"{app.base}/again")
+            assert await _page_urls(info) == ["about:blank", "again", "docs", "mail"]
+            async with Pool(base_dir=base) as other:
+                busy = await other.get("shared", launch=True)
+                await busy.goto(f"{app.base}/second")
+                assert await _page_urls(info) == ["about:blank", "again", "docs", "mail", "second"]
+            await s.close_page()
+            assert await _page_urls(info) == ["about:blank", "docs", "mail", "second"]
+            assert await s.close_page() is None
+    finally:
+        app.server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tabs_close_shuts_the_listed_tabs_only(base, monkeypatch, capsys):
+    import argparse
+
+    from hutch import cli
+
+    app = _Polls()
+    info = await _person_browser(base, monkeypatch, app, ["mail", "docs", "spare"])
+    try:
+        listed = await _page_urls(info)
+        args = argparse.Namespace(name="shared", base_dir=base, close=None)
+        await cli.cmd_tabs(None, args)
+        order = [line.split()[-1].rsplit("/", 1)[-1] for line in capsys.readouterr().out.splitlines()]
+        assert sorted(order) == listed
+        args.close = [order.index("spare"), order.index("mail")]
+        await cli.cmd_tabs(None, args)
+        assert await _page_urls(info) == ["about:blank", "docs"]
+        args.close = [9]
+        with pytest.raises(SystemExit, match="no tab 9"):
+            await cli.cmd_tabs(None, args)
+    finally:
+        app.server.shutdown()
