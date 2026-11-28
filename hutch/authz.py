@@ -5,6 +5,7 @@ import difflib
 import re
 from urllib.parse import urlparse
 
+from . import driver as _driver
 from .differ import _AUTHZ_INDICATORS
 from .noise import DEFAULT
 
@@ -47,12 +48,55 @@ def _auth_headers(session, host):
     return {}
 
 
-async def _send(playwright, session, request, *, timeout=20000):
-    """Send as this identity (its cookies, auth headers and proxy), or as nobody when session is None."""
+_FETCH = """async ([url, method, headers, body, credentials]) => {
+    try {
+        const r = await fetch(url, {method, headers, body: body === null ? undefined : body, credentials,
+                                    redirect: 'manual', cache: 'no-store'});
+        if (r.type === 'opaqueredirect') return {status: 302, body: '', location: null};
+        return {status: r.status, body: await r.text(), location: r.headers.get('location')};
+    } catch (e) {
+        return {status: 0, body: '', error: String(e)};
+    }
+}"""
+
+
+def _tab(session, url):
+    """The session's tab on the request's origin, else its active web tab, else None."""
+    if session is None or not getattr(session, "_context", None):
+        return None
+    want = urlparse(url)
+    pages = [p for p in session._context.pages if p.url.startswith(("http://", "https://"))]
+    same = [p for p in pages if (urlparse(p.url).scheme, urlparse(p.url).netloc) == (want.scheme, want.netloc)]
+    if same:
+        return same[-1]
+    active = session._active_page()
+    return active if active in pages else None
+
+
+async def _send(playwright, session, request, *, via=None, browser=False, timeout=20000):
+    """Send as this identity, or as nobody when session is None.
+
+    browser: from the identity's own tab when it has one (a fetch in an isolated world: real Chrome, its
+    cookies, the app's CORS context; redirects are not followed, so their Location is unknown); nobody uses
+    the owner's tab (via) with credentials omitted. Otherwise, or without a tab, Playwright's HTTP client
+    with the identity's cookies, auth headers and proxy.
+    """
     url = request["url"]
     host = urlparse(url).hostname
     headers = {k: v for k, v in request.get("headers", {}).items()
-               if k.lower() not in _DROP and not _AUTH_HEADER.search(k)}
+               if k.lower() not in _DROP and not _AUTH_HEADER.search(k) and not k.startswith(":")}
+    tab = _tab(session if session is not None else via, url) if browser else None
+    if tab is not None:
+        if session is not None:
+            headers.update(_auth_headers(session, host))
+        credentials = "include" if session is not None else "omit"
+        try:
+            r = await asyncio.wait_for(tab.evaluate(_FETCH, [url, request["method"], headers, request.get("body"),
+                                                             credentials]), timeout / 1000)
+        except (TimeoutError, *_driver.ERRORS) as exc:
+            return {"status": 0, "length": 0, "body": "", "error": str(exc).splitlines()[0], "via": "browser"}
+        return {"status": r["status"], "length": len(r["body"]), "body": r["body"], "location": r.get("location"),
+                "via": "browser", **({"error": r["error"]} if r.get("error") else {})}
     options = {"ignore_https_errors": True}
     proxy = getattr(session, "proxy", None) or request.get("_proxy")
     if proxy:
@@ -66,7 +110,7 @@ async def _send(playwright, session, request, *, timeout=20000):
                             max_redirects=0, fail_on_status_code=False, timeout=timeout)
         body = await r.text()
         return {"status": r.status, "length": len(body), "body": body,
-                "location": r.headers.get("location")}
+                "location": r.headers.get("location"), "via": "http"}
     except Exception as exc:
         return {"status": 0, "length": 0, "body": "", "error": str(exc).splitlines()[0]}
     finally:
@@ -112,11 +156,11 @@ async def replay(pool, owner, identities, request, *, anonymous=True, unsafe=Fal
     others = [await pool.get(n, launch=True) for n in identities]
     request = {**request, "_proxy": owner_s.proxy}
     rules = DEFAULT.merged(owner_s.noise).merged(noise)
-    base = await _send(pool._playwright, owner_s, request)
+    base = await _send(pool._playwright, owner_s, request, browser=True)
     results = []
     targets = [(s.name, s) for s in others] + ([("anonymous", None)] if anonymous else [])
     for name, s in targets:
-        r = await _send(pool._playwright, s, request)
+        r = await _send(pool._playwright, s, request, via=owner_s, browser=True)
         r["similarity"] = _similarity(base["body"], r["body"], rules)
         r["verdict"] = _verdict(base, r)
         r["as"] = name

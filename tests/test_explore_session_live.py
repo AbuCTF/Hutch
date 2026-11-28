@@ -108,3 +108,30 @@ async def test_the_tab_never_leaves_the_app_through_links_redirects_or_new_tabs(
     finally:
         await pool.stop()
         edge.close()
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_run_keeps_its_partial_report_and_progress_events():
+    import asyncio
+
+    app = App()
+    await app.start()
+    pool = Pool(base_dir=tempfile.mkdtemp(prefix="hutch-test-explore-"), max_sessions=1)
+    await pool.start()
+    try:
+        session = await pool.create("explore-cut", headless=True)
+        await session.new_page()
+        await session.goto(f"http://127.0.0.2:{app.port}/")
+        task = asyncio.create_task(session.explore(actions=50))
+        for _ in range(600):
+            if session.last_explore and session.last_explore["actions"] >= 2:
+                break
+            await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert session.last_explore["stop"] == "interrupted" and session.last_explore["actions"] >= 2
+        assert len(session.events.since(0, {"explore"})) >= 2
+    finally:
+        await pool.stop()
+        await app.stop()

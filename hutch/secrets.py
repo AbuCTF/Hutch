@@ -1,6 +1,7 @@
 """Secrets agents can type but never read: {{name}} placeholders, bound to domains, redacted from output."""
 
 import base64
+import contextlib
 import dataclasses
 import hashlib
 import hmac
@@ -176,12 +177,62 @@ def placeholder_for(value):
     return None
 
 
-def redact(value, masked=()):
-    """Output with each stored secret put back as its {{name}} and each masked value as [masked].
+_CREDENTIAL_KEY = re.compile(r"(?:api[_-]?key|apikey|secret|passw(?:or)?d|pwd|token|bearer|private[_-]?key|"
+                             r"authorization|cookie|session[_-]?id|sessionid|sid)$", re.IGNORECASE)
 
-    value may be a string or any nest of dicts and lists of them.
+
+def credentials_in(value, found=None, depth=0):
+    """Values held under credential-named keys anywhere in value: dicts, {name, value} header and cookie
+    lists, and JSON or form-encoded text inside strings."""
+    from urllib.parse import parse_qsl
+    found = set() if found is None else found
+    if depth > 12:
+        return found
+    if isinstance(value, dict):
+        named = value.get("name") if isinstance(value.get("value"), str) else None
+        if isinstance(named, str) and _CREDENTIAL_KEY.search(named):
+            _keep(value["value"], found)
+        for key, item in value.items():
+            if isinstance(item, str) and _CREDENTIAL_KEY.search(str(key)):
+                _keep(item, found)
+            else:
+                credentials_in(item, found, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            credentials_in(item, found, depth + 1)
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for f in dataclasses.fields(value):
+            credentials_in(getattr(value, f.name), found, depth + 1)
+    elif isinstance(value, str):
+        text = value.strip()
+        if text[:1] in "{[" and len(text) < 5_000_000:
+            with contextlib.suppress(ValueError):
+                credentials_in(json.loads(text), found, depth + 1)
+        elif "=" in text and " " not in text and len(text) < 100_000:
+            for key, item in parse_qsl(text):
+                if _CREDENTIAL_KEY.search(key):
+                    _keep(item, found)
+    return found
+
+
+def _keep(value, found):
+    if len(value) >= 8:
+        found.add(value)
+        scheme, _, token = value.partition(" ")
+        if scheme.lower() in ("bearer", "basic", "token") and len(token) >= 8:
+            found.add(token)
+
+
+def redact(value, masked=(), learn=None):
+    """Output with each stored secret put back as its {{name}} and every masked value as [masked].
+
+    Masked values are those passed in plus any held under credential-named keys in value itself (added to
+    learn when given, so a caller can keep hiding them). value may be a string or any nest of containers.
     """
-    pairs = {v: "[masked]" for v in masked}
+    found = credentials_in(value)
+    if learn is not None:
+        learn.update(found)
+    pairs = {v: "[masked]" for v in (*masked, *found)}
     pairs.update({entry["value"]: "{{" + name + "}}" for name, entry in _load().items() if entry.get("value")})
     return _deep(value, pairs) if pairs else value
 

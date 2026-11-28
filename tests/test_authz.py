@@ -64,6 +64,10 @@ class _App(http.server.BaseHTTPRequestHandler):
                 return self._send(200, b"<h1>Invoices</h1><p>alice invoice 42</p>", "text/html")
             return self._send(200, b"<h1>Invoices</h1><p>Your session has expired.</p>"
                                    b"<form><input type=password name=pw></form>", "text/html")
+        if path == "/api/gated/1":
+            if self.headers.get("Sec-Fetch-Mode") is None:
+                return self._send(403, b"<title>Just a moment...</title>", "text/html")
+            return self._send(200, {"id": 1, "owner": "alice", "doc": "contract"})
         if path == "/api/orders/2":
             return self._send(200, {"id": 2, "owner": "bob"}) if user == "bob" else self._send(404, {})
         if path == "/api/admin":
@@ -156,6 +160,19 @@ async def test_scan_replays_captured_api_calls(base, site):
         assert verdicts["/app"] == "public" and verdicts["/api/admin"] == "enforced"
         text = authz.format_reports(reports)
         assert text.startswith("BYPASSED  GET") and "as bob: 200" in text
+        assert {x["via"] for r in reports for x in [r["baseline"], *r["results"]]} == {"browser"}
+
+
+@pytest.mark.asyncio
+async def test_replay_through_the_browser_passes_a_bot_gate_the_http_client_cannot(base, site):
+    async with Pool(base_dir=base) as pool:
+        await _login(pool, "alice", site)
+        await _login(pool, "bob", site)
+        report = await pool.authz("alice", ["bob"], {"method": "GET", "url": f"{site}/api/gated/1"})
+        assert report["baseline"]["status"] == 200 and report["verdict"] == "bypassed", report
+        bob = await pool.get("bob")
+        direct = await authz._send(pool._playwright, bob, {"method": "GET", "url": f"{site}/api/gated/1"})
+        assert direct["via"] == "http" and direct["status"] == 403
 
 
 @pytest.mark.asyncio

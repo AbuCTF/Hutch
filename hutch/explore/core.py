@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
@@ -149,6 +150,7 @@ class Budget:
     actions: int = 500
     plateau: int = 30
     plateau_rounds: int = 3
+    seconds: float | None = None
 
 
 class Ledger:
@@ -188,8 +190,10 @@ class Explorer:
         book: CanaryBook | None = None,
         budget: Budget | None = None,
         planner: Planner | None = None,
+        on_step: Callable[[Explorer], None] | None = None,
     ) -> None:
         self.adapter, self.role = adapter, adapter.role
+        self.on_step = on_step
         self.book = book or CanaryBook()
         self.budget = budget or Budget()
         self.planner = planner
@@ -217,7 +221,11 @@ class Explorer:
     async def _explore(self, current: StateKey) -> str:
         dry_rounds = 0
         stop = "budget"
+        deadline = time.monotonic() + self.budget.seconds if self.budget.seconds else None
         while self.actions < self.budget.actions:
+            if deadline and time.monotonic() > deadline:
+                stop = "time"
+                break
             if self._quiet >= self.budget.plateau or not self.ledger.untested():
                 if not self.planner or dry_rounds >= self.budget.plateau_rounds:
                     stop = "plateau" if self.ledger.untested() else "frontier"
@@ -248,6 +256,8 @@ class Explorer:
                     continue
                 current, element = cell.state, fresh
             current = await self._fire(current, cell, element)
+            if self.on_step:
+                self.on_step(self)
         return stop
 
     def report(self, stop: str) -> Report:

@@ -90,7 +90,7 @@ async def test_second_client_attaches_without_owning(base, site):
 @pytest.mark.asyncio
 async def test_relaunch_restores_tabs_and_session_state(base, site):
     async with Pool(base_dir=base) as pool:
-        s = await pool.create("restore", headless=True)
+        s = await pool.create("restore", headless=True, restore=True)
         await s.goto(site + "/?a")
         await s.evaluate("sessionStorage.setItem('k', 'v'); document.cookie = 'sid=1; path=/'")
         await s.close()
@@ -98,6 +98,18 @@ async def test_relaunch_restores_tabs_and_session_state(base, site):
         page = next(p for p in s._pages if p.url.endswith("?a"))
         assert await page.evaluate("sessionStorage.getItem('k')") == "v"
         assert "sid=1" in await page.evaluate("document.cookie")
+
+
+@pytest.mark.asyncio
+async def test_relaunch_opens_no_old_tab_unless_asked(base, site):
+    async with Pool(base_dir=base) as pool:
+        s = await pool.create("fresh", headless=True)
+        await s.goto(site + "/?left-open")
+        await s.evaluate("document.cookie = 'sid=1; path=/'")
+        await s.close()
+        s = await pool.get("fresh", launch=True)
+        assert not [p for p in s._context.pages if "left-open" in p.url]
+        assert "sid" in [c["name"] for c in await s._context.cookies(site)]
 
 
 @pytest.mark.asyncio

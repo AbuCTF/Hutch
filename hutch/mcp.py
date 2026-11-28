@@ -391,7 +391,9 @@ def create_mcp_server():
                     "not sent; pages, scripts and images still load from anywhere. Returns states, coverage, "
                     "every endpoint seen (method, path template, params, body keys, whether it ran, what "
                     "triggered it), held writes with class and outcome, external links, and marker flows "
-                    "(where a value typed in one place showed up again). Open the app and sign in first."
+                    "(where a value typed in one place showed up again). Stops at 'actions' or 'seconds'; each "
+                    "action is an 'explore' event in hutch_events, and an interrupted run's partial report is "
+                    "kept as the session's last_explore. Open the app and sign in first."
                 ),
                 inputSchema={
                     "type": "object",
@@ -402,6 +404,7 @@ def create_mcp_server():
                         "actions": {"type": "integer", "default": 60, "description": "action budget"},
                         "writes": {"type": "string", "enum": ["none", "own"], "default": "none"},
                         "role": {"type": "string", "default": "user", "description": "label for this account"},
+                        "seconds": {"type": "integer", "default": 300, "description": "time budget"},
                     },
                     "required": ["session"],
                 },
@@ -1069,7 +1072,8 @@ def create_mcp_server():
             session = await _get_session(arguments["session"])
             result = await session.explore(
                 origins=arguments.get("origins"), actions=arguments.get("actions", 60),
-                writes=arguments.get("writes", "none"), role=arguments.get("role", "user"))
+                writes=arguments.get("writes", "none"), role=arguments.get("role", "user"),
+                seconds=arguments.get("seconds", 300))
             return [TextContent(type="text", text=_json(result))]
 
         if name == "hutch_devtools":

@@ -391,6 +391,20 @@ def headless_display(screen, desktop, *, touch=False, window_size=None):
     return [f"--screen-info={{0,0 {width}x{height} {edge}={inset}}}", _POINTER[bool(touch)]], window
 
 
+def forget_tabs(user_data_dir):
+    """Delete the saved session so Chrome has no tabs to reopen, whatever its startup setting says."""
+    if not os.path.isdir(user_data_dir):
+        return
+    for profile in ("Default", *(d for d in os.listdir(user_data_dir) if d.startswith("Profile "))):
+        root = os.path.join(user_data_dir, profile)
+        sessions = os.path.join(root, "Sessions")
+        saved = [os.path.join(sessions, f) for f in os.listdir(sessions)] if os.path.isdir(sessions) else []
+        for path in saved + [os.path.join(root, n) for n in ("Current Session", "Current Tabs", "Last Session",
+                                                             "Last Tabs")]:
+            with contextlib.suppress(FileNotFoundError, IsADirectoryError):
+                os.remove(path)
+
+
 def build_args(user_data_dir, *, headless=False, debug=True, restore=True, url=None,
                proxy=None, proxy_bypass=None, strict_proxy=True, window_size=None, user_agent=None,
                window_class=None, maximize=True, screen=None, touch=False, port=None, extra=()):

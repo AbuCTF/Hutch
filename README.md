@@ -34,6 +34,10 @@ That is the whole command line. Two details matter:
   command-line flag" bar on screen, so Hutch never uses it. Patchright stays as the driver because it
   does not leak `Runtime.enable`.
 
+`--restore-last-session` keeps session cookies, so a profile stays signed in across launches. The tabs it would
+reopen are deleted first unless the profile was created with `restore=True`, so a relaunch never loads a page on
+its own.
+
 Each profile refuses extensions the operating system pushes into every Chrome (KDE's Plasma integration,
 vendor add-ons), so no outside script runs in its pages. Stopping a pool closes the browsers it started,
 with their whole process group; pass `keep_windows=True` to leave headed windows open for a person.
@@ -96,8 +100,10 @@ Everything below is read from what Chrome already knows, so the page cannot tell
   `driver=playwright`, on pages you own.
 
 Secrets stay out of what an agent reads. Values typed as `{{name}}` come back as `{{name}}`, and the value of any
-password, one-time-code, CSS-masked or credential-named field on the page comes back as `[masked]`, in every
-snapshot, network body, DevTools panel, HAR file and command result.
+password, one-time-code, CSS-masked or credential-named field on the page comes back as `[masked]`, and so does any
+value held under a credential-named key (`apiKey`, `token`, `secret`, `password`, `Authorization`, `Cookie` and
+the like) in a JSON or form body or a header list. Once seen, a value stays masked everywhere for the session: in
+every snapshot, network body, DevTools panel, HAR file and command result.
 
 ### Explorer
 

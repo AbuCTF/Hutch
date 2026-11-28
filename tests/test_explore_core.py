@@ -160,3 +160,11 @@ def test_classification_reads_label_route_operation_and_confirm_text():
     assert classify(held("q", "POST", "/graphql", operation="SearchProjects")) is t.RequestClass.SAFE_WRITE
     assert classify(held("x", "POST", "/api/thing"), "Send invoice") is t.RequestClass.DESTRUCTIVE
     assert classify(held("y", "POST", "/api/thing")) is t.RequestClass.UNKNOWN
+
+
+def test_a_time_budget_stops_the_run_and_every_action_is_reported():
+    steps = []
+    report, _ = explore(App(), on_step=lambda explorer: steps.append(explorer.actions))
+    assert report.stop == "frontier" and steps == list(range(1, report.actions + 1))
+    report, _ = explore(App(), budget=Budget(seconds=1e-9))
+    assert report.stop == "time" and report.actions == 0

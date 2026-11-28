@@ -212,12 +212,15 @@ class Session:
     def __init__(self, name, profile_dir, *,
                  proxy=None, headless=False, ignore_https_errors=False, tags=None,
                  capture=True, browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
-                 block_private=False, driver="patchright", humanize=False, nav_timeout=None):
+                 block_private=False, driver="patchright", humanize=False, nav_timeout=None, restore=False):
         self.name = name
         # how long goto() waits for a page to load before it gives up (milliseconds); sticks to the profile
         self.nav_timeout = int(nav_timeout or DEFAULT_NAV_TIMEOUT)
         # move, click, type and scroll with a person's timing instead of teleporting; sticks to the profile
         self.humanize = humanize
+        # reopen the last session's tabs on launch; off by default so a relaunch never loads a page on its
+        # own, before anyone can check where it points (cookies survive either way); sticks to the profile
+        self.restore = restore
         self.driver = _driver.check(driver or "patchright")
         # opt-in: refuse every request to loopback, private, link-local and other internal addresses
         self.block_private = block_private
@@ -264,6 +267,7 @@ class Session:
         self._target_ids = weakref.WeakKeyDictionary()
         self._seen = weakref.WeakKeyDictionary()
         self._masked = set()
+        self.last_explore = None
         self._front = None
         self._hosts = {}
         self._owner = f"{os.getpid()}-{os.urandom(3).hex()}"
@@ -303,6 +307,7 @@ class Session:
             "require_proxy": self.require_proxy,
             "noise": self.noise,
             "block_private": self.block_private,
+            "restore": self.restore,
             "driver": self.driver,
             "humanize": self.humanize,
             "nav_timeout": self.nav_timeout,
@@ -338,6 +343,7 @@ class Session:
             driver=meta.get("driver") or "patchright",
             humanize=meta.get("humanize", False),
             nav_timeout=meta.get("nav_timeout"),
+            restore=meta.get("restore", False),
         )
         s._created_at = meta.get("created_at", time.time())
         s.state = SessionState.HIBERNATED
@@ -408,8 +414,12 @@ class Session:
             kw["strict_proxy"] = True  # loopback through it too
         return kw
 
-    async def _spawn(self, playwright, *, restore=True):
-        kw = await asyncio.to_thread(self.spawn_options, restore=restore)
+    async def _spawn(self, playwright):
+        # --restore-last-session stays on: it is what keeps session cookies (logins) across a relaunch;
+        # the tabs it would reopen are forgotten first unless the profile asked for them
+        if not self.restore:
+            await asyncio.to_thread(_browser.forget_tabs, self.profile_dir)
+        kw = await asyncio.to_thread(self.spawn_options, restore=True)
         # headed browsers outlive their launcher; headless ones die with it
         info = await asyncio.to_thread(_browser.spawn, self.profile_dir,
                                        tie_to_parent=self.headless, **kw)
@@ -1381,7 +1391,7 @@ class Session:
 
     def redact(self, value):
         """Output as an agent may see it: stored secrets as {{name}}, values seen in masked fields as [masked]."""
-        return _secrets.redact(value, self._masked)
+        return _secrets.redact(value, self._masked, learn=self._masked)
 
     async def _name_unnamed(self, page, listing):
         """Give icon-and-text buttons and links the visible text the accessibility name missed."""
@@ -2160,7 +2170,7 @@ class Session:
             state, reason = SessionState.PAUSED.value, waiting.get("reason")
         return state, reason, waiting
 
-    async def explore(self, *, origins=None, actions=60, writes="none", role="user", plateau=12):
+    async def explore(self, *, origins=None, actions=60, writes="none", role="user", plateau=12, seconds=300):
         """Map the app on the active tab the way a tester would, and say what it does.
 
         Every control is clicked and every field filled with a unique marker; each write the page makes is
@@ -2169,6 +2179,9 @@ class Session:
         through and still refuses deletes, sign-outs, password and email changes and anything unrecognised.
         origins is the app's edge (default: the tab's origin): links leaving it are not followed and writes
         to other origins are not sent; pages, scripts and images still load from anywhere.
+        Stops at `actions` actions or `seconds` seconds, whichever comes first. Each action is an "explore"
+        event (hutch_events) with the running counts, and the latest report is kept as `last_explore`, so an
+        interrupted run still leaves what it found.
         Returns states, actions, coverage, every endpoint seen (with whether it ran), the held writes with
         their class and outcome, the external links, and where a marker typed in one place showed up again.
         """
@@ -2184,23 +2197,39 @@ class Session:
         adapter = LocalAdapter(page, Role(role), book.resolver(),
                                allowed_origins=origins or [f"{here.scheme}://{here.netloc}"],
                                canaries=book.issued(), writes=writes)
-        await adapter.start()
         started = time.time()
+
+        def summary(report):
+            return {
+                "stop": report.stop, "actions": report.actions, "states": report.states,
+                "seconds": round(time.time() - started), "coverage": report.coverage, "writes": writes,
+                "endpoints": [{"method": e.method, "origin": e.origin, "path": e.url_template, "ran": e.executed,
+                               "params": sorted(e.param_names), "body_keys": sorted(e.body_keys),
+                               "triggers": sorted(e.triggers)[:5]} for e in report.endpoints],
+                "held": [{"class": c.value, "outcome": d.value} for _, c, d in report.held],
+                "external": list(adapter.blocked),
+                "marker_flows": [{"typed_into": f.source.element_template, "seen_on": f.seen_in}
+                                 for f in report.flows],
+                "untested": len(report.untested),
+            }
+
+        def step(explorer):
+            self.last_explore = summary(explorer.report("running"))
+            self.events.emit("explore", actions=explorer.actions, states=len(explorer.states),
+                             endpoints=len(explorer.endpoints), held=len(explorer.held), url=page.url)
+
+        explorer = Explorer(adapter, book=book, budget=Budget(actions=actions, plateau=plateau, seconds=seconds),
+                            on_step=step)
+        await adapter.start()
         try:
-            report = await Explorer(adapter, book=book, budget=Budget(actions=actions, plateau=plateau)).run()
+            self.last_explore = summary(await explorer.run())
+        except BaseException:
+            self.last_explore = summary(explorer.report("interrupted"))
+            raise
         finally:
             await adapter.stop()
-        return {
-            "stop": report.stop, "actions": report.actions, "states": report.states, "seconds": round(time.time() - started),
-            "coverage": report.coverage, "writes": writes,
-            "endpoints": [{"method": e.method, "origin": e.origin, "path": e.url_template, "ran": e.executed,
-                           "params": sorted(e.param_names), "body_keys": sorted(e.body_keys),
-                           "triggers": sorted(e.triggers)[:5]} for e in report.endpoints],
-            "held": [{"class": c.value, "outcome": d.value} for _, c, d in report.held],
-            "external": adapter.blocked,
-            "marker_flows": [{"typed_into": f.source.element_template, "seen_on": f.seen_in} for f in report.flows],
-            "untested": len(report.untested),
-        }
+        self.events.emit("explore", stop=self.last_explore["stop"], actions=explorer.actions)
+        return self.last_explore
 
     async def warm(self, *, sites=None, dwell=(5.0, 12.0)):
         """Browse a few everyday sites the way a person would: open, read, scroll.

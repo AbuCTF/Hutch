@@ -24,3 +24,22 @@ def test_nothing_to_hide_returns_the_value_untouched(monkeypatch):
     monkeypatch.setattr(secrets, "_load", dict)
     value = {"a": ["b"]}
     assert secrets.redact(value) is value
+
+
+def test_credential_named_fields_are_masked_in_bodies_headers_and_forms(monkeypatch):
+    monkeypatch.setattr(secrets, "_load", dict)
+    key = "rdme_" + "q" * 73
+    har = {"log": {"entries": [
+        {"request": {"headers": [{"name": "Authorization", "value": "Bearer eyJhbGciOi.payload.sig"},
+                                 {"name": "Accept", "value": "application/json"}],
+                     "postData": {"text": "user=abdur&password=correct-horse-9"}},
+         "response": {"content": {"text": f'{{"project": {{"name": "Docs Site", "apiKey": "{key}", "tokenCount": 4}}}}'}}},
+        {"response": {"content": {"text": f"<p>your key is {key}</p> and eyJhbGciOi.payload.sig"}}}]}}
+    seen = set()
+    out = secrets.redact(har, learn=seen)
+    text = str(out)
+    for value in (key, "eyJhbGciOi.payload.sig", "correct-horse-9"):
+        assert value not in text
+    assert "Docs Site" in text and "application/json" in text and '"tokenCount": 4' in text
+    assert key in seen
+    assert secrets.redact("later: " + key, masked=seen) == "later: [masked]"
