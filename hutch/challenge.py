@@ -27,6 +27,7 @@ import random
 import re
 import time
 
+from . import driver as _driver
 from . import human as _human
 
 TURNSTILE = re.compile(r"https://challenges\.cloudflare\.com/cdn-cgi/challenge-platform/.*/turnstile/")
@@ -357,7 +358,7 @@ async def solve(surf, shown, solver, page_url):
     frame_url = (shown[0]["frame"].get("url", "") if shown else "")
     try:
         attrs = await surf.evaluate(_WIDGET_ATTRS_JS) or []
-    except Exception:
+    except (*_driver.ERRORS, RuntimeError):
         attrs = []
     match = _SITEKEY_IN_URL.search(frame_url)
     from_url = next((g for g in (match.groups() if match else ()) if g), "")
@@ -471,7 +472,7 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
     if solver and kind:
         try:
             meta = await surf.info()
-        except Exception:
+        except (*_driver.ERRORS, RuntimeError):
             meta = {}
         outcome = await solve(surf, await widgets(surf), solver, meta.get("url", ""))
         emit("challenge", status="solver", **outcome)
