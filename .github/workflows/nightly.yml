@@ -1,0 +1,63 @@
+name: nightly
+
+# The browser-heavy suites, kept off the per-push path: the full test matrix on
+# all three OSes, and the live suites that drive real detectors and loopback
+# apps. Runs weekly and on demand.
+on:
+  schedule:
+    - cron: "0 4 * * 1"  # Mondays 04:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-all-os:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install hutch and a real Chrome
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[all,dev]"
+      - name: Install Chrome (Linux, with deps)
+        if: runner.os == 'Linux'
+        run: python -m playwright install --with-deps chrome
+      - name: Install Chrome (macOS, Windows)
+        if: runner.os != 'Linux'
+        run: python -m playwright install chrome
+      - name: Full test suite (live suites auto-skip)
+        run: python -m pytest -q
+
+  live:
+    name: live suites (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install hutch and a real Chrome
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[all,dev]"
+          python -m playwright install --with-deps chrome
+      - name: Live suites (loopback apps and real detectors)
+        run: python -m pytest -q tests/*_live.py
+        env:
+          HUTCH_LOCAL_LIVE: "1"

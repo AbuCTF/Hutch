@@ -1,0 +1,61 @@
+name: release
+
+# Fires when the operator pushes a version tag (e.g. v0.39.0). Builds the
+# artifacts, checksums them, writes notes from the tag's commit bullets, and
+# publishes a GitHub Release. It never runs on its own.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tags and history, for the notes range
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check dist/*
+      - name: Stage installers and checksums
+        run: |
+          cp install.sh install.ps1 dist/
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Write release notes from the tag's commit bullets
+        run: |
+          # Each version commit's body already lists that version's changes
+          # (subject = version, body = bullets), so the tag commit's body is the notes.
+          TAG="${GITHUB_REF_NAME}"
+          PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          {
+            echo "## ${TAG}"
+            echo
+            git log -1 --format='%b' "${TAG}" | sed '/^[[:space:]]*$/d'
+            if [ -n "$PREV" ]; then
+              echo
+              echo "Full changelog: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV}...${TAG}"
+            fi
+          } > notes.md
+          cat notes.md
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: notes.md
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            dist/install.sh
+            dist/install.ps1
+          fail_on_unmatched_files: true

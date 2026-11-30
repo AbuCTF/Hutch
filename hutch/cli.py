@@ -726,6 +726,31 @@ async def cmd_mcp(_pool, _args):
     mcp_main()
 
 
+async def cmd_mcp_install(_pool, args):
+    from . import clients
+    if args.list:
+        for name in clients.detect():
+            print(name)
+        return
+    targets = list(args.client or [])
+    if args.all:
+        targets = clients.detect()
+    if not targets:
+        detected = clients.detect()
+        print("detected: " + (", ".join(detected) or "none"))
+        print("run: hutch mcp install --all   (or --client " + "|".join(clients.CLIENTS) + ")")
+        return
+    rc = 0
+    for name in targets:
+        try:
+            print(clients.install(name, dry_run=args.dry_run))
+        except clients.ClientError as e:
+            print(f"hutch: {name}: {e}", file=sys.stderr)
+            rc = 1
+    if rc:
+        sys.exit(rc)
+
+
 async def _run(args):
     if args.command in ("mcp", "caido") or args.command not in _POOL_COMMANDS:
         await args.func(None, args)
@@ -789,6 +814,7 @@ def main():
             "\n"
             "mcp:\n"
             "  mcp             start MCP server over stdio\n"
+            "  mcp install     wire hutch into an agent client (claude|codex|cursor|vscode)\n"
             "\n"
             "caido:\n"
             "  caido status    show caido connection info\n"
@@ -995,8 +1021,17 @@ def main():
     _selftest.parser(c)
     c.set_defaults(func=cmd_selftest)
 
-    c = _sub("mcp", help="start MCP server over stdio")
+    c = _sub("mcp", help="start MCP server over stdio, or 'mcp install' to wire a client")
     c.set_defaults(func=cmd_mcp)
+    mcp_sub = c.add_subparsers(dest="mcp_sub")
+    mi = mcp_sub.add_parser("install", prog="hutch mcp install",
+                            help="wire hutch's MCP server into an agent client")
+    mi.add_argument("--client", action="append", metavar="NAME",
+                    help="claude, codex, cursor, vscode or claude-desktop (repeatable)")
+    mi.add_argument("--all", action="store_true", help="every detected client")
+    mi.add_argument("--list", action="store_true", help="print detected clients and exit")
+    mi.add_argument("--dry-run", action="store_true", help="show what would change")
+    mi.set_defaults(func=cmd_mcp_install)
 
     c = _sub("caido", help="manage caido proxy integration")
     c.add_argument("--port", type=int, default=_CAIDO_DEFAULT_PORT,
