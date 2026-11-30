@@ -402,6 +402,11 @@ class Session:
         self._browser_cdp = None
         self._popup_pages = []
         self._cdp_session = None
+        self._webauthn_cdp = None       # a page CDP session with the WebAuthn domain enabled; off unless used
+        self._authenticator_id = None   # the virtual authenticator added for this session, if any
+        # re-add a stored passkey authenticator on attach, but only for profiles that already have one; opt
+        # out with HUTCH_PASSKEY_RESTORE=0 or session.restore_passkeys = False
+        self.restore_passkeys = os.environ.get("HUTCH_PASSKEY_RESTORE", "1") != "0"
         self._watchdog_task = None
         self._last_url = None
         self._websockets = deque(maxlen=_WS_CONN_CAP)
@@ -524,7 +529,19 @@ class Session:
         self._context.on("page", _on_new_page)
         await self._find_front()
         self._start_watchdog()
+        await self._maybe_restore_passkeys()
         return self._context
+
+    async def _maybe_restore_passkeys(self):
+        # bring a passkey-bound profile back to life on attach, but never touch WebAuthn on a profile that
+        # has none: a stray authenticator would flip isUserVerifyingPlatformAuthenticatorAvailable and raise
+        # passkey prompts on ordinary sessions
+        if not self.restore_passkeys or not _secrets.has_passkeys(self.name):
+            return
+        try:
+            await self.import_credentials()
+        except Exception as exc:
+            _log.warning("session '%s': could not restore passkeys: %s", self.name, exc)
 
     def spawn_options(self, *, restore=True):
         """Keyword arguments for browser.spawn() that reproduce this session's setup."""
@@ -637,6 +654,8 @@ class Session:
         self._focus = None
         self._pages = []
         self._cdp_session = None
+        self._webauthn_cdp = None
+        self._authenticator_id = None
         self._launched_at = None
         if self.state != SessionState.PAUSED:
             self.state = SessionState.HIBERNATED
@@ -2555,6 +2574,87 @@ class Session:
         if self._cdp_session:
             await self._cdp_session.detach()
             self._cdp_session = None
+
+    async def _webauthn_cdp_session(self):
+        """A page CDP session with the WebAuthn domain enabled, created on first use and kept for the session."""
+        page = self._require_page()
+        if self._webauthn_cdp is None:
+            cdp = await self._context.new_cdp_session(page)
+            await cdp.send("WebAuthn.enable", {"enableUI": False})
+            self._webauthn_cdp = cdp
+        return self._webauthn_cdp
+
+    async def add_virtual_authenticator(self, platform=True, resident_key=True, user_verified=True):
+        """Attach a virtual WebAuthn authenticator so passkey create and get complete without a device prompt.
+
+        platform makes it an internal authenticator, the kind a passkey binds to; resident_key keeps
+        discoverable credentials; user_verified answers the verification gesture automatically. It lasts for
+        the session's lifetime. The domain is only enabled when this is called, or when a profile that
+        already has passkeys is restored on attach, never on an ordinary session.
+        """
+        cdp = await self._webauthn_cdp_session()
+        options = {
+            "protocol": "ctap2",
+            "transport": "internal" if platform else "usb",
+            "hasResidentKey": bool(resident_key),
+            "hasUserVerification": True,
+            "isUserVerified": bool(user_verified),
+            "automaticPresenceSimulation": True,
+        }
+        res = await cdp.send("WebAuthn.addVirtualAuthenticator", {"options": options})
+        self._authenticator_id = res["authenticatorId"]
+        return {"authenticator_id": self._authenticator_id, **options}
+
+    async def export_credentials(self, rp_id=None):
+        """Save this session's passkeys to the secrets store, bound to the profile and each rpId, so the
+        account can sign in again later. Returns credential metadata only; private keys never leave the store.
+        """
+        if not self._authenticator_id:
+            raise RuntimeError("no virtual authenticator; call add_virtual_authenticator first")
+        cdp = await self._webauthn_cdp_session()
+        res = await cdp.send("WebAuthn.getCredentials", {"authenticatorId": self._authenticator_id})
+        creds = [c for c in res.get("credentials", []) if rp_id is None or c.get("rpId") == rp_id]
+        by_rp = {}
+        for c in creds:
+            by_rp.setdefault(c["rpId"], []).append(c)
+        for rp, items in by_rp.items():
+            _secrets.save_passkeys(self.name, rp, items)
+        return {"saved": len(creds), "rp_ids": sorted(by_rp),
+                "credentials": [{"credentialId": c.get("credentialId"), "rpId": c.get("rpId"),
+                                 "userHandle": c.get("userHandle"), "signCount": c.get("signCount"),
+                                 "resident": c.get("isResidentCredential")} for c in creds]}
+
+    async def import_credentials(self, rp_id=None):
+        """Load the profile's stored passkeys back into a virtual authenticator, adding one if needed, so a
+        passkey-bound account can log in. Called automatically on attach for a profile that has passkeys.
+        """
+        stored = _secrets.load_passkeys(self.name, rp_id)
+        creds = stored if rp_id is not None else [c for items in stored.values() for c in items]
+        if not creds:
+            return {"imported": 0, "rp_ids": []}
+        if not self._authenticator_id:
+            await self.add_virtual_authenticator()
+        cdp = await self._webauthn_cdp_session()
+        fields = ("credentialId", "isResidentCredential", "rpId", "privateKey", "signCount", "userHandle")
+        for c in creds:
+            credential = {k: c[k] for k in fields if c.get(k) is not None}
+            await cdp.send("WebAuthn.addCredential",
+                           {"authenticatorId": self._authenticator_id, "credential": credential})
+        return {"imported": len(creds), "rp_ids": sorted({c["rpId"] for c in creds})}
+
+    async def remove_virtual_authenticator(self):
+        """Remove the virtual authenticator and turn the WebAuthn domain back off for this session."""
+        if self._webauthn_cdp is None:
+            return {"removed": False}
+        with contextlib.suppress(*_driver.ERRORS):
+            if self._authenticator_id:
+                await self._webauthn_cdp.send("WebAuthn.removeVirtualAuthenticator",
+                                              {"authenticatorId": self._authenticator_id})
+            await self._webauthn_cdp.send("WebAuthn.disable")
+            await self._webauthn_cdp.detach()
+        self._webauthn_cdp = None
+        self._authenticator_id = None
+        return {"removed": True}
 
     def pause(self, reason="manual"):
         if self.state == SessionState.PAUSED:

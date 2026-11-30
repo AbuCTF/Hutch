@@ -14,6 +14,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 _PLACEHOLDER = re.compile(r"\{\{\s*([\w.-]+)\s*\}\}")
 
+# reserved top-level keys that hold nested namespaces, not typeable {{name}} secrets; the secret
+# iteration (listing, placeholder matching) skips them
+_RESERVED = {"__webauthn__"}
+
 
 class SecretError(Exception):
     pass
@@ -137,7 +141,40 @@ def remove(name):
 
 def listing():
     return [{"name": k, "domains": v.get("domains", []), "kind": v.get("kind", "secret")}
-            for k, v in sorted(_load().items())]
+            for k, v in sorted(_load().items()) if k not in _RESERVED]
+
+
+# --- WebAuthn passkeys: credential blobs (incl. private keys) bound to a profile and rpId. These are never
+#     typeable {{name}} secrets and are never returned to agent output; a session re-imports them on attach.
+
+def save_passkeys(profile, rp_id, credentials):
+    data = _load()
+    data.setdefault("__webauthn__", {}).setdefault(profile, {})[rp_id] = credentials
+    _save(data)
+
+
+def load_passkeys(profile, rp_id=None):
+    """All of a profile's passkeys as {rpId: [credential, ...]}, or the list for one rpId."""
+    stored = _load().get("__webauthn__", {}).get(profile, {})
+    return stored.get(rp_id, []) if rp_id is not None else stored
+
+
+def has_passkeys(profile):
+    return bool(_load().get("__webauthn__", {}).get(profile))
+
+
+def remove_passkeys(profile, rp_id=None):
+    data = _load()
+    store = data.get("__webauthn__", {})
+    if profile not in store:
+        return
+    if rp_id is None:
+        store.pop(profile, None)
+    else:
+        store[profile].pop(rp_id, None)
+        if not store[profile]:
+            store.pop(profile, None)
+    _save(data)
 
 
 def _allowed(domains, url):
@@ -168,6 +205,8 @@ def placeholder_for(value):
     """The placeholder for a typed value: a stored secret, or the current code of a totp secret."""
     now = time.time()
     for name, entry in _load().items():
+        if name in _RESERVED:
+            continue
         if entry.get("kind") == "totp":
             period = entry.get("period", 30)
             if value and value in (totp(entry, now), totp(entry, now - period)):
