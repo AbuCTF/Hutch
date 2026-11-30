@@ -59,7 +59,8 @@ def load_state():
     except (OSError, AttributeError):
         return {}
     cores = os.cpu_count() or 1
-    return {"load1": round(one, 2), "cores": cores, "ratio": round(one / cores, 2)}
+    load1 = round(one, 2)
+    return {"load1": load1, "cores": cores, "ratio": round(load1 / cores, 2)}
 
 
 _REQUEST_JS = """async ([url, method, headers, body, credentials, max]) => {

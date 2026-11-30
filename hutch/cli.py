@@ -318,7 +318,10 @@ async def cmd_tabs(_pool, args):
 
 
 async def _page_targets(ws):
-    return [t for t in (await browser.cdp_call(ws, "Target.getTargets"))["targetInfos"] if t["type"] == "page"]
+    # Target.getTargets order is not stable across calls, so tab N in `hutch tabs` could point at a
+    # different tab by the time `hutch call --tab N` lists again; sort by target id for a fixed numbering.
+    targets = (await browser.cdp_call(ws, "Target.getTargets"))["targetInfos"]
+    return sorted((t for t in targets if t["type"] == "page"), key=lambda t: t["targetId"])
 
 
 def _holders(profile_dir):
