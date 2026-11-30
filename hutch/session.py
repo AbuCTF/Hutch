@@ -35,6 +35,11 @@ _log = logging.getLogger(__name__)
 # a page that is slow to answer is not a page that is down: wait a minute per attempt, not Playwright's 30s
 DEFAULT_NAV_TIMEOUT = 60000
 
+# a redirect Location that means "signed out": a bounce to sign-in/out. 'auth' counts only as an endpoint
+# (/auth/, /oauth2/, /authorize), never a bare substring, so an authenticated url (?authuser=0,
+# /authorized-apps) is not mistaken for a login page.
+_LOGIN_REDIRECT = re.compile(r"login|logout|sign[-_]?(?:in|out)|/sso(?:/|\b)|/o?auth2?/|/authorize(?:[/?]|$)", re.I)
+
 # an evaluate() that never returns means the tab is navigating or its handle detached; fail loud, don't hang
 _EVAL_TIMEOUT = 60
 # per-frame secret scan/mask runs before many calls: cap it so one busy frame can't stall the whole command
@@ -1018,7 +1023,7 @@ class Session:
             raise RuntimeError(f"no login probe for '{self.name}', set one with set_auth")
         if not self._context:
             raise RuntimeError(f"session '{self.name}' not launched")
-        from .authz import _AUTH_HEADER, _send
+        from .authz import _send
         probe = self.auth["probe"]
         r = await _send(self._playwright, self, {"method": "GET", "url": probe, "headers": {}})
         expect, location = self.auth.get("expect"), (r.get("location") or "").lower()
@@ -1027,8 +1032,10 @@ class Session:
         elif r["status"] in (401, 403, 419, 440):
             state, reason = "out", f"{r['status']} from the probe"
         elif 300 <= r["status"] < 400:
-            out = _AUTH_HEADER.search(location) or any(w in location for w in ("login", "signin", "sign-in"))
-            state, reason = ("out" if out else "unknown"), f"{r['status']} to {location or '?'}"
+            # a bounce to sign-in/out is logged out; a bounce to an authenticated page (it merely carries
+            # 'auth', like ?authuser=0) is not, so it stays 'unknown' rather than being read as 'out'
+            state = "out" if _LOGIN_REDIRECT.search(location) else "unknown"
+            reason = f"{r['status']} to {location or '?'}"
         elif r["status"] >= 400:
             state, reason = "unknown", f"{r['status']} from the probe"
         elif expect and expect not in r["body"]:

@@ -51,6 +51,10 @@ class _App(http.server.BaseHTTPRequestHandler):
             if not user:
                 return self._send(302, b"", "text/html", [("Location", "/login?next=/home")])
             return self._send(200, f"<h1>Welcome {user}</h1>".encode(), "text/html")
+        if path == "/portal":
+            # logged in: bounce to an authenticated landing (carries 'auth' only in a param); logged out: login
+            dest = "/myaccount?authuser=0" if user else "/login?next=/portal"
+            return self._send(302, b"", "text/html", [("Location", dest)])
         if not user:
             return self._send(401, {"error": "login required"})
         if path == "/api/orders/1":
@@ -210,7 +214,13 @@ async def test_login_health(base, site):
         s.set_auth(f"{site}/home", expect="Welcome")
         assert (await s.auth_check())["state"] == "in"
 
+        # a 302 to an authenticated landing (carries 'auth' only in ?authuser=) is not a logout bounce
+        s.set_auth(f"{site}/portal")
+        assert (await s.auth_check())["state"] == "unknown"
+
         await s._context.clear_cookies()
+        assert (await s.auth_check())["state"] == "out"  # logged out: /portal now bounces to /login
+        s.set_auth(f"{site}/home", expect="Welcome")
         out = await s.auth_check()
         assert out["state"] == "out" and "/login" in out["reason"]
         assert s.events.since(0, {"auth"})[-1]["state"] == "out"
