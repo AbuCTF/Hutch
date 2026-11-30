@@ -2077,6 +2077,24 @@ class Session:
         return await self.page_state()
 
     @_retry_on_disconnect
+    async def frame_rect(self, selector, *, name=None, url=None):
+        """The element's rectangle ``{x, y, width, height}`` in page-viewport coordinates, resolved across
+        frame boundaries including a cross-origin OOPIF, so a point inside it can be clicked with
+        ``mouse_click``: a tile centre (x + width/2, y + height/2), or a chosen point (x + dx, y + dy) in a
+        single-image challenge. With ``name``/``url`` the element is looked up in that child frame, else on
+        the active page. ``None`` when the element has no box (not rendered)."""
+        page = self._require_page()
+        if name:
+            frame = page.frame(name=name)
+        elif url:
+            frame = page.frame(url=url)
+        else:
+            frame = page
+        if not frame:
+            raise RuntimeError("frame not found")
+        return await frame.locator(_ref(selector)).first.bounding_box()
+
+    @_retry_on_disconnect
     async def frame_content(self, *, name=None, url=None):
         page = self._require_page()
         if name:

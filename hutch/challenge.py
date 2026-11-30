@@ -127,10 +127,11 @@ async def detect(surf):
 
 
 async def _hcaptcha_params(surf):
-    """What an external solver needs for an hCaptcha, read over DevTools (no page scripting): the page url,
-    the sitekey, enterprise ``rqdata`` and whether the widget is invisible. Any field the page does not
-    expose comes back empty. BBP routes these to 2Captcha ``HCaptchaTaskProxyless`` (websiteURL, websiteKey,
-    isInvisible, enterprisePayload.rqdata) or to the agent-as-vision-solver working the image grid."""
+    """What a solver needs for an hCaptcha, read over DevTools (no page scripting): the page url, the
+    sitekey, enterprise ``rqdata`` and whether the widget is invisible. Any field the page does not expose
+    comes back empty. The agent-as-vision-solver working the image grid is the primary path, since
+    third-party solver services have measured unreliable on hCaptcha (ERROR_CAPTCHA_UNSOLVABLE); an external
+    solver that does take websiteURL/sitekey/invisible/rqdata can use these too."""
     async def ask(method, params=None, default=None):
         try:
             return await surf.send(method, params)
@@ -526,8 +527,8 @@ async def clear(surf, *, timeout=60.0, forbids_bypass=False, settle=4.0, rng=Non
 
     ``clear`` and ``unsupported`` carry ``vendors``, every challenge vendor the page shows signs of (see
     :func:`detect`), when there are any. When ``kind`` is ``hcaptcha`` the result also carries
-    ``hcaptcha`` ``{url, sitekey, rqdata, invisible}`` so a solver (2Captcha ``HCaptchaTaskProxyless``) or
-    the agent-as-vision-solver can take it from there.
+    ``hcaptcha`` ``{url, sitekey, rqdata, invisible}`` so the agent-as-vision-solver (the primary hCaptcha
+    path; third-party solver services measure unreliable here) or another external solver can take it from there.
 
     ``solver`` is an async callable, see :func:`solve`. Without one, a grid stops at ``grid-required``.
     """
