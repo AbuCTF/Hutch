@@ -600,8 +600,8 @@ async def cmd_screenshot(pool, args):
         page = await s.new_page()
         await page.goto(args.url)
     elif not s._active_page():
-        print("no open pages, pass --url")
-        return
+        raise SystemExit(f"hutch: {args.name} has no drivable tab to shoot; pass --url, or see "
+                         f"`hutch tabs {args.name}` (prune stray tabs with `hutch call {args.name} close_other_tabs`)")
     await s.screenshot(path=args.output, full_page=args.full_page,
                        mask_secrets=not args.reveal_secrets)
     print(f"saved: {args.output}")

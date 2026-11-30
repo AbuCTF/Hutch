@@ -1227,6 +1227,26 @@ class Session:
                 self._focus = None
         return {"released": tid is not None}
 
+    async def close_other_tabs(self):
+        """Close every tab but the active one, to clear tabs a restart restored or earlier steps left open,
+        so the next read or screenshot is unambiguous. On a browser someone else is using, only tabs this
+        agent opened are closed; the person's own tabs are left alone."""
+        keep = self._active_page()
+        closed = 0
+        for page in list(self._pages):
+            if page is keep or page.is_closed():
+                continue
+            if not self._owned and not self._is_agent_page(page):
+                continue
+            tid = self._target_ids.get(page)
+            with contextlib.suppress(*_driver.ERRORS):
+                await page.close()
+                closed += 1
+            if tid:
+                self._release(tid)
+        self._sync_pages()
+        return {"closed": closed, "pages": len([p for p in self._pages if not p.is_closed()])}
+
     async def _find_front(self):
         """Remember the tab in front (restored sessions do not list it last)."""
         async def visible(page):
@@ -1713,7 +1733,7 @@ class Session:
                     except Exception:
                         continue
 
-        raise RuntimeError(f"session '{self.name}' has no open page")
+        raise self._detached_error()
 
     @_retry_on_disconnect(fallback=lambda: {"url": "", "title": "", "dom": None})
     async def page_state(self):
