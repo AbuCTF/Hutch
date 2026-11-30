@@ -2095,6 +2095,20 @@ class Session:
         return await frame.locator(_ref(selector)).first.bounding_box()
 
     @_retry_on_disconnect
+    async def is_native(self):
+        """Verify this browser is bare host Chrome with no fingerprint spoofing, read from the current page:
+        a real ``navigator.webdriver`` false, a userAgent / platform / userAgentData that agree on the host
+        OS, and a userAgent Chrome version that matches userAgentData's brand (a ``--user-agent`` override
+        would not), plus the live GPU renderer, timezone and languages for the record. Returns the reading
+        with ``native`` and ``reasons``. A standalone gate; ``hutch selftest`` also runs the detector suite,
+        which is what judges GPU/timezone coherence."""
+        from . import selftest
+        page = self._require_page()
+        self._last_activity = time.time()
+        reading = await selftest.probe_native(page)
+        return {**reading, **selftest.native_verdict(reading)}
+
+    @_retry_on_disconnect
     async def frame_content(self, *, name=None, url=None):
         page = self._require_page()
         if name:

@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import time
 
+from . import driver as _driver
 from .pool import Pool
 
 
@@ -28,13 +29,61 @@ async def visit(page, url, wait):
     return await text(page)
 
 
+_PROBE_JS = """() => ({webdriver: navigator.webdriver, userAgent: navigator.userAgent,
+    platform: navigator.platform, languages: navigator.languages,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, cores: navigator.hardwareConcurrency,
+    screen: [screen.width, screen.height, devicePixelRatio], plugins: navigator.plugins.length,
+    gpu: (() => { try {
+        const c = document.createElement('canvas').getContext('webgl');
+        const e = c && c.getExtension('WEBGL_debug_renderer_info');
+        return e ? {renderer: c.getParameter(e.UNMASKED_RENDERER_WEBGL), vendor: c.getParameter(e.UNMASKED_VENDOR_WEBGL)} : {};
+    } catch (_) { return {}; } })(),
+    uaData: (() => { const d = navigator.userAgentData; if (!d) return null;
+        const b = (d.brands || []).find(x => /Chromium|Google Chrome/.test(x.brand));
+        return {platform: d.platform, mobile: d.mobile, major: b ? parseInt(b.version) : null,
+                brands: (d.brands || []).map(x => x.brand + ';' + x.version)}; })()})"""
+
+
+async def probe_native(page):
+    """The fingerprint readings native_verdict judges, from the page as it stands (no navigation)."""
+    return await page.evaluate(_PROBE_JS, **_driver.main_world(page))
+
+
 async def basics(page):
     await page.goto("data:text/html,<title>selftest</title>")
-    return await page.evaluate("""() => ({webdriver: navigator.webdriver, userAgent: navigator.userAgent,
-        platform: navigator.platform, languages: navigator.languages,
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, cores: navigator.hardwareConcurrency,
-        screen: [screen.width, screen.height, devicePixelRatio], plugins: navigator.plugins.length})""",
-                               isolated_context=False)
+    return await probe_native(page)
+
+
+def _os(s):
+    s = (s or "").lower()
+    if "win" in s:
+        return "windows"
+    if "mac" in s or "darwin" in s:
+        return "mac"
+    if "linux" in s or "x11" in s or "android" in s:
+        return "linux"
+    return ""
+
+
+def native_verdict(b):
+    """Is this bare host Chrome with no fingerprint spoofing? Coherence only, no host lookup: a real
+    ``navigator.webdriver`` false, a userAgent / platform / userAgentData that agree on one OS, and a
+    userAgent Chrome version that matches userAgentData's brand version (a ``--user-agent`` override changes
+    the string but not the brand). The GPU renderer and timezone travel in the reading for the record; the
+    detector suite is what judges their coherence. Returns ``{native, reasons}``."""
+    reasons = []
+    if b.get("webdriver") is not False:
+        reasons.append(f"navigator.webdriver={b.get('webdriver')!r}, not false")
+    uad = b.get("uaData") or {}
+    oses = {_os(b.get("userAgent")), _os(b.get("platform")), _os(uad.get("platform"))}
+    oses.discard("")
+    if len(oses) > 1:
+        reasons.append(f"OS disagrees across userAgent/platform/userAgentData: {sorted(oses)}")
+    found = re.search(r"Chrome/(\d+)", b.get("userAgent") or "")
+    ua_major, brand_major = (int(found.group(1)) if found else None), uad.get("major")
+    if ua_major and brand_major and ua_major != brand_major:
+        reasons.append(f"userAgent Chrome {ua_major} != userAgentData brand {brand_major} (UA override)")
+    return {"native": not reasons, "reasons": reasons}
 
 
 async def rebrowser(page):
@@ -119,7 +168,10 @@ async def main(args):
     ]
     try:
         report["basics"] = await basics(page)
-        report["basics"]["pass"] = report["basics"]["webdriver"] is False
+        verdict = native_verdict(report["basics"])
+        report["basics"]["native"] = verdict["native"]
+        report["basics"]["native_reasons"] = verdict["reasons"]
+        report["basics"]["pass"] = report["basics"]["webdriver"] is False and verdict["native"]
         for name, run in checks:
             try:
                 report[name] = await run()
