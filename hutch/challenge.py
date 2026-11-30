@@ -26,6 +26,7 @@ import json
 import random
 import re
 import time
+from urllib.parse import parse_qs, urlparse
 
 from . import driver as _driver
 from . import human as _human
@@ -123,6 +124,41 @@ async def detect(surf):
         if signals:
             found.append({"vendor": vendor, "interactive": interactive, "visible": visible, "signals": signals})
     return found
+
+
+async def _hcaptcha_params(surf):
+    """What an external solver needs for an hCaptcha, read over DevTools (no page scripting): the page url,
+    the sitekey, enterprise ``rqdata`` and whether the widget is invisible. Any field the page does not
+    expose comes back empty. BBP routes these to 2Captcha ``HCaptchaTaskProxyless`` (websiteURL, websiteKey,
+    isInvisible, enterprisePayload.rqdata) or to the agent-as-vision-solver working the image grid."""
+    async def ask(method, params=None, default=None):
+        try:
+            return await surf.send(method, params)
+        except _CDP_FAILURES:
+            return default
+
+    out = {"url": (await surf.info()).get("url", ""), "sitekey": "", "rqdata": "", "invisible": False}
+    for frame in [*await surf.child_frames(), *await surf.local_frames()]:
+        u = frame.get("url", "")
+        if "hcaptcha.com" in u and ("sitekey=" in u or "rqdata=" in u or "/captcha/" in u):
+            parsed = urlparse(u)
+            q = parse_qs(parsed.query)
+            q.update(parse_qs(parsed.fragment))  # hCaptcha puts frame params after the '#'
+            out["sitekey"] = out["sitekey"] or (q.get("sitekey", [""])[0])
+            out["rqdata"] = out["rqdata"] or (q.get("rqdata", [""])[0])
+            out["invisible"] = out["invisible"] or q.get("size", [""])[0] == "invisible"
+    if await ask("DOM.enable", default=False) is not False:
+        root = ((await ask("DOM.getDocument", {"depth": 0}, {})).get("root") or {}).get("nodeId")
+        selector = "div.h-captcha[data-sitekey],[data-hcaptcha-widget-id],[data-sitekey]"
+        nodes = (await ask("DOM.querySelectorAll", {"nodeId": root, "selector": selector}, {})).get("nodeIds") or [] \
+            if root is not None else []
+        for node in nodes[:5]:
+            flat = (await ask("DOM.getAttributes", {"nodeId": node}, {})).get("attributes") or []
+            attrs = dict(zip(flat[::2], flat[1::2], strict=False))
+            out["sitekey"] = out["sitekey"] or attrs.get("data-sitekey", "")
+            out["rqdata"] = out["rqdata"] or attrs.get("data-rqdata", "")
+            out["invisible"] = out["invisible"] or attrs.get("data-size") == "invisible"
+    return out
 
 
 # the answer a widget leaves in the page once it is passed
@@ -489,7 +525,9 @@ async def clear(surf, *, timeout=60.0, forbids_bypass=False, settle=4.0, rng=Non
                     GeeTest, AWS WAF, ...); ``kind`` names it and nothing was touched
 
     ``clear`` and ``unsupported`` carry ``vendors``, every challenge vendor the page shows signs of (see
-    :func:`detect`), when there are any.
+    :func:`detect`), when there are any. When ``kind`` is ``hcaptcha`` the result also carries
+    ``hcaptcha`` ``{url, sitekey, rqdata, invisible}`` so a solver (2Captcha ``HCaptchaTaskProxyless``) or
+    the agent-as-vision-solver can take it from there.
 
     ``solver`` is an async callable, see :func:`solve`. Without one, a grid stops at ``grid-required``.
     """
@@ -548,9 +586,11 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
                 found = await detect(surf)
                 blocking = [v for v in found if v["interactive"] and v["visible"]]
                 if blocking:
-                    emit("challenge", status="unsupported", vendor=blocking[0]["vendor"])
-                    return done("unsupported", kind=blocking[0]["vendor"], vendors=found,
-                                reason="a challenge Hutch does not clear; hand it to a person (handoff)")
+                    vendor = blocking[0]["vendor"]
+                    extra = {"hcaptcha": await _hcaptcha_params(surf)} if vendor == "hcaptcha" else {}
+                    emit("challenge", status="unsupported", vendor=vendor, **extra)
+                    return done("unsupported", kind=vendor, vendors=found, **extra,
+                                reason="a challenge Hutch does not clear; hand it to a solver or a person")
                 return done("clear", **({"vendors": found} if found else {}))
             await asyncio.sleep(0.5)
             continue

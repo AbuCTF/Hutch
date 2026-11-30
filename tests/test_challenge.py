@@ -269,3 +269,52 @@ async def test_a_challenge_hutch_cannot_clear_is_unsupported_not_clear(monkeypat
     quiet.nodes = {}
     out = await challenge.clear(quiet, timeout=5, settle=0.1)
     assert out["status"] == "clear" and {v["vendor"] for v in out["vendors"]} == {"akamai", "kasada"}, out
+
+
+class _HCap(challenge.Surface):
+    """An hCaptcha whose sitekey, rqdata and invisibility are read from the widget iframe and host div."""
+
+    def __init__(self, frames=(
+        "https://newassets.hcaptcha.com/captcha/v1/a/static/hcaptcha.html"
+        "#frame=challenge&sitekey=10000000-ffff-ffff-ffff-000000000001&size=invisible&rqdata=RQDATA123",)):
+        self.frames = list(frames)
+
+    async def send(self, method, params=None):
+        return {
+            "DOM.getDocument": {"root": {"nodeId": 1}},
+            "DOM.querySelectorAll": {"nodeIds": [7]},
+            "DOM.getAttributes": {"attributes": ["class", "h-captcha", "data-sitekey", "div-sitekey-xyz"]},
+        }.get(method, {})
+
+    async def child_frames(self):
+        return []
+
+    async def local_frames(self):
+        return [{"id": "F", "url": u, "local": True} for u in self.frames]
+
+    async def info(self):
+        return {"title": "Sign up", "url": "https://signup.test/register"}
+
+
+@pytest.mark.asyncio
+async def test_hcaptcha_params_read_sitekey_rqdata_and_invisibility():
+    out = await challenge._hcaptcha_params(_HCap())
+    assert out["url"] == "https://signup.test/register"
+    assert out["sitekey"] == "10000000-ffff-ffff-ffff-000000000001"
+    assert out["rqdata"] == "RQDATA123"
+    assert out["invisible"] is True
+
+
+@pytest.mark.asyncio
+async def test_hcaptcha_sitekey_falls_back_to_the_host_div():
+    out = await challenge._hcaptcha_params(_HCap(frames=()))
+    assert out["sitekey"] == "div-sitekey-xyz" and out["invisible"] is False
+
+
+@pytest.mark.asyncio
+async def test_unsupported_hcaptcha_carries_solver_params(monkeypatch):
+    Script(monkeypatch)
+    out = await challenge.clear(_HCap(), timeout=5, settle=0.1)
+    assert out["status"] == "unsupported" and out["kind"] == "hcaptcha"
+    assert out["hcaptcha"]["sitekey"] == "10000000-ffff-ffff-ffff-000000000001"
+    assert out["hcaptcha"]["invisible"] is True

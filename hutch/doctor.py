@@ -85,6 +85,16 @@ def run(base_dir):
     else:
         _line(_WARN, "display", "none, headless only")
 
+    try:
+        one = os.getloadavg()[0]
+        cores = os.cpu_count() or 1
+        ratio = one / cores
+        _line(_WARN if ratio > 2.0 else _OK, "load",
+              f"{one:.2f} over {cores} cores ({ratio:.2f}/core)"
+              + ("; behavioural challenges degrade on a busy box" if ratio > 2.0 else ""))
+    except (OSError, AttributeError):
+        pass
+
     for name in ("chrome", "brave", "edge"):
         try:
             path = browser.find_executable(name)

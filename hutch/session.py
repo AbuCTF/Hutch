@@ -35,6 +35,25 @@ _log = logging.getLogger(__name__)
 # a page that is slow to answer is not a page that is down: wait a minute per attempt, not Playwright's 30s
 DEFAULT_NAV_TIMEOUT = 60000
 
+# an evaluate() that never returns means the tab is navigating or its handle detached; fail loud, don't hang
+_EVAL_TIMEOUT = 60
+# per-frame secret scan/mask runs before many calls: cap it so one busy frame can't stall the whole command
+_FRAME_EVAL_TIMEOUT = 5
+
+
+def load_state():
+    """1-minute load average, core count and the per-core ratio; empty where getloadavg is unavailable.
+
+    Cloudflare Turnstile and other behavioural challenges degrade when the box is saturated, so health
+    output and the optional challenge pacing read this to tell a quiet moment from a busy one.
+    """
+    try:
+        one = os.getloadavg()[0]
+    except (OSError, AttributeError):
+        return {}
+    cores = os.cpu_count() or 1
+    return {"load1": round(one, 2), "cores": cores, "ratio": round(one / cores, 2)}
+
 
 _REQUEST_JS = """async ([url, method, headers, body, credentials, max]) => {
     const started = performance.now();
@@ -116,8 +135,20 @@ _HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 
 _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
 
 
-_MASKED_JS = """() => {
+_MASKED_JS = """(mode) => {
     const out = [];
+    const mask = mode === 'mask';
+    const hit = (e, value, field) => {
+        if (!mask) { out.push(value); return; }
+        if (field) {
+            e.setAttribute('data-hutch-mask-ts', e.style.getPropertyValue('-webkit-text-security'));
+            e.style.setProperty('-webkit-text-security', 'disc', 'important');
+        } else {
+            e.setAttribute('data-hutch-mask-f', e.style.getPropertyValue('filter'));
+            e.style.setProperty('filter', 'blur(8px)', 'important');
+        }
+        out.push(1);
+    };
     const hint = /passw|passcode|passphrase|secret|token|api.?key|access.?key|otp|one.?time|mfa|2fa|private.?key|bearer|credential/i;
     const keyword = /\\bkeys?\\b/i;
     const verbs = /^(rotate|regenerate|roll|revoke|reveal|show|hide)\\b/i;
@@ -157,17 +188,38 @@ _MASKED_JS = """() => {
                 const named = labelled(e);
                 if (e.type === 'password' || (css && css !== 'none') || /password|one-time-code|cc-number|cc-csc/i.test(auto)
                     || hint.test([e.name, e.id, auto, named].join(' ')) || (!named && hint.test(before(e)))
-                    || (keyish(e.value) && (keyword.test(named || before(e)) || managed(e)))) out.push(e.value);
+                    || (keyish(e.value) && (keyword.test(named || before(e)) || managed(e)))) hit(e, e.value, true);
             } else if (!e.childElementCount && !/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT|TITLE|OPTION|TEXTAREA)$/.test(e.tagName)) {
                 const v = e.textContent.trim();
                 if (!keyish(v)) continue;
                 const label = before(e);
-                if (hint.test(label) || keyword.test(label) || managed(e)) out.push(v);
+                if (hint.test(label) || keyword.test(label) || managed(e)) hit(e, v, false);
             }
         }
     };
     walk(document);
-    return out;
+    return mask ? out.length : out;
+}"""
+
+_UNMASK_JS = """() => {
+    const walk = root => {
+        for (const e of root.querySelectorAll('[data-hutch-mask-ts],[data-hutch-mask-f]')) {
+            if (e.hasAttribute('data-hutch-mask-ts')) {
+                const prev = e.getAttribute('data-hutch-mask-ts');
+                if (prev) e.style.setProperty('-webkit-text-security', prev);
+                else e.style.removeProperty('-webkit-text-security');
+                e.removeAttribute('data-hutch-mask-ts');
+            }
+            if (e.hasAttribute('data-hutch-mask-f')) {
+                const prev = e.getAttribute('data-hutch-mask-f');
+                if (prev) e.style.setProperty('filter', prev);
+                else e.style.removeProperty('filter');
+                e.removeAttribute('data-hutch-mask-f');
+            }
+        }
+        for (const e of root.querySelectorAll('*')) if (e.shadowRoot) walk(e.shadowRoot);
+    };
+    walk(document);
 }"""
 
 _UNNAMED = re.compile(r'^- (?P<role>button|link|menuitem|tab|option) \[ref=(?P<ref>[\w]+)\](?P<rest>.*)$')
@@ -1035,6 +1087,22 @@ class Session:
         self._dialog_plans.append((bool(accept), text))
         return {"queued": len(self._dialog_plans)}
 
+    def _sync_pages(self):
+        """Adopt any live context tab we are not tracking yet (a 'page' event we missed, e.g. a tab the
+        site opened across a multi-step transition), so an existing tab is drivable instead of looking
+        like zero pages and making the next goto spawn a duplicate."""
+        if not self._context:
+            return
+        known = set(self._pages)
+        try:
+            current = list(self._context.pages)
+        except Exception:
+            return
+        for page in current:
+            if page not in known and not page.is_closed():
+                self._pages.append(page)
+                self._setup_page(page)
+
     def _active_page(self):
         """The tab this session drives: its focus, else the tab in front when it joined, else the newest.
 
@@ -1042,6 +1110,7 @@ class Session:
         """
         if not self._context:
             return None
+        self._sync_pages()
         pages = [p for p in self._pages if not p.is_closed()]
         newest = [p for p in pages[::-1] if _is_web(p)] + [p for p in pages[::-1] if not _is_web(p)]
         for page in [self._focus, self._front] + newest:
@@ -1159,11 +1228,19 @@ class Session:
         finally:
             await cdp.detach()
 
+    def _detached_error(self):
+        """A loud, actionable error for 'no drivable tab' so a command never returns silently empty."""
+        live = len([p for p in self._pages if not p.is_closed()])
+        return RuntimeError(
+            f"session '{self.name}': page detached — no drivable tab ({live} tracked live). The tab handle "
+            f"dropped, often across a cross-origin or multi-step SPA transition. See `hutch tabs {self.name}`; "
+            f"reattach with `hutch call {self.name} use_tab <target-id>` or reload the flow.")
+
     def _require_page(self):
         self._require_active()
         page = self._active_page()
         if not page:
-            raise RuntimeError(f"session '{self.name}' has no open page")
+            raise self._detached_error()
         self._last_activity = time.time()
         return page
 
@@ -1188,7 +1265,7 @@ class Session:
             except Exception:
                 pass
             if screenshot:
-                shot = await page.screenshot()
+                shot = await self._shoot(page, {}, True)
             if storage:
                 store = await page.evaluate("""() => {
                     const ls = {}; const ss = {};
@@ -1359,6 +1436,7 @@ class Session:
         the request's host (or one in ``hosts``), and a redirect anywhere else comes back unfollowed with its
         status and location, so a request never reaches a host it was not sent to.
         """
+        _refuse_masked(url, headers, body)
         base = None
         if seq is not None:
             base = next((e for e in (self.context.network.all() if self.context else []) if e.seq == seq), None)
@@ -1433,10 +1511,19 @@ class Session:
     async def evaluate(self, expression):
         page = self._active_page()
         if not page:
-            raise RuntimeError(f"session '{self.name}' has no open page")
+            raise self._detached_error()
         self._last_activity = time.time()
+        _refuse_masked(expression)
         await self._remember_masked(page)
-        return self.redact(await page.evaluate(expression, **_driver.main_world(page)))
+        try:
+            result = await asyncio.wait_for(
+                page.evaluate(expression, **_driver.main_world(page)), _EVAL_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                f"session '{self.name}': evaluate did not return after {_EVAL_TIMEOUT}s; the tab is likely "
+                f"navigating or its handle detached. Check `hutch tabs {self.name}` and reattach or reload."
+            ) from None
+        return self.redact(result)
 
     @_retry_on_disconnect
     async def wait_for(self, selector=None, *, state="visible",
@@ -1538,7 +1625,32 @@ class Session:
         await page.evaluate(
             f"{store}.setItem({json.dumps(key)}, {json.dumps(value)})")
 
-    async def screenshot(self, *, full_page=False, path=None):
+    async def _mask_secrets(self, page):
+        """Hide secret field values (passwords, tokens, keys) in the rendered page before a capture.
+
+        Masks exactly the fields and displayed values the text redaction hides, so an evidence image never
+        leaks a secret even on a site that shows its password field (a 'show password' toggle). Reversed by
+        ``_unmask_secrets``; the pair wraps every screenshot unless the caller opts out.
+        """
+        for frame in page.frames[:20]:
+            with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
+                await asyncio.wait_for(frame.evaluate(_MASKED_JS, "mask"), _FRAME_EVAL_TIMEOUT)
+
+    async def _unmask_secrets(self, page):
+        for frame in page.frames[:20]:
+            with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
+                await asyncio.wait_for(frame.evaluate(_UNMASK_JS), _FRAME_EVAL_TIMEOUT)
+
+    async def _shoot(self, page, kwargs, mask_secrets):
+        if not mask_secrets:
+            return await page.screenshot(**kwargs)
+        await self._mask_secrets(page)
+        try:
+            return await page.screenshot(**kwargs)
+        finally:
+            await self._unmask_secrets(page)
+
+    async def screenshot(self, *, full_page=False, path=None, mask_secrets=True):
         kwargs = {"full_page": full_page}
         if path:
             kwargs["path"] = path
@@ -1546,7 +1658,7 @@ class Session:
         page = self._active_page()
         if page:
             try:
-                return await page.screenshot(**kwargs)
+                return await self._shoot(page, kwargs, mask_secrets)
             except Exception as exc:
                 if not _is_disconnect(exc):
                     raise
@@ -1557,14 +1669,14 @@ class Session:
                 if await self._recover_page():
                     page = self._active_page()
                     if page:
-                        return await page.screenshot(**kwargs)
+                        return await self._shoot(page, kwargs, mask_secrets)
 
         # Fallback: try any remaining live page
         if self._context:
             for p in reversed(self._pages):
                 if not p.is_closed():
                     try:
-                        return await p.screenshot(**kwargs)
+                        return await self._shoot(p, kwargs, mask_secrets)
                     except Exception:
                         continue
 
@@ -1574,7 +1686,7 @@ class Session:
     async def page_state(self):
         page = self._active_page()
         if not page:
-            return {"url": "", "title": "", "dom": None}
+            raise self._detached_error()
         self._last_activity = time.time()
         dom = None
         try:
@@ -1627,8 +1739,9 @@ class Session:
         a rotate, regenerate or reveal button.
         """
         for frame in page.frames[:20]:
-            with contextlib.suppress(*_driver.ERRORS):
-                self._masked.update(v for v in await frame.evaluate(_MASKED_JS) if len(v) >= 4)
+            with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
+                found = await asyncio.wait_for(frame.evaluate(_MASKED_JS), _FRAME_EVAL_TIMEOUT)
+                self._masked.update(v for v in found if len(v) >= 4)
 
     def redact(self, value):
         """Output as an agent may see it: stored secrets as {{name}}, values seen in masked fields as [masked]."""
@@ -1649,7 +1762,7 @@ class Session:
                 lines[i] = f'- {m["role"]} "{text[:80]}" [ref={m["ref"]}]{m["rest"].split(" near ", 1)[0]}'
         return self.redact("\n".join(lines))
 
-    async def annotated_screenshot(self, *, path=None):
+    async def annotated_screenshot(self, *, path=None, mask_secrets=True):
         """Viewport screenshot with every actionable element boxed and labelled by its ref."""
         page = self._require_page()
         snap = await self._aria(page, boxes=True)
@@ -1657,9 +1770,13 @@ class Session:
         items = [b for b in _snapshot.boxes(snap)
                  if b["x"] < size[0] and b["y"] < size[1] and b["x"] + b["w"] > 0 and b["y"] + b["h"] > 0]
         await page.evaluate(_ANNOTATE_JS, items)
+        if mask_secrets:
+            await self._mask_secrets(page)
         try:
             image = await page.screenshot(path=path)
         finally:
+            if mask_secrets:
+                await self._unmask_secrets(page)
             await page.evaluate("document.getElementById('__hutch_annotations')?.remove()")
         legend = "\n".join(f'{b["ref"]} {b["role"]} "{b["name"]}"'.replace(' ""', "") for b in items)
         return image, legend
@@ -1669,7 +1786,7 @@ class Session:
         self._require_active()
         page = self._active_page()
         if not page:
-            return []
+            raise self._detached_error()
         self._last_activity = time.time()
         return await page.evaluate("""() => {
             const results = [];
@@ -2519,7 +2636,25 @@ class Session:
                 await page.close()
         return {"visited": visited, "seconds": round(time.time() - started)}
 
-    async def clear_challenge(self, *, timeout=60.0, forbids_bypass=None, solver=None):
+    async def _await_quiet(self, max_load, budget=20.0):
+        """Wait, up to ``budget`` seconds, for the per-core load to fall to ``max_load`` before a challenge,
+        since a saturated box makes a behavioural check (Turnstile) more likely to fail. Opt-in: no-op
+        unless ``max_load`` is set, and never blocks longer than the budget."""
+        if not max_load:
+            return
+        deadline = time.monotonic() + budget
+        while True:
+            st = load_state()
+            ratio = st.get("ratio")
+            if ratio is None or ratio <= max_load:
+                return
+            if time.monotonic() >= deadline:
+                self.events.emit("challenge", status="load-wait-timeout", load=st, target=max_load)
+                return
+            self.events.emit("challenge", status="load-wait", load=st, target=max_load)
+            await asyncio.sleep(2.0)
+
+    async def clear_challenge(self, *, timeout=60.0, forbids_bypass=None, solver=None, max_load=None):
         """Click the "verify you are human" checkbox on the active tab the way a person would.
 
         For accounts a site's rules let you create. Handles a Cloudflare Turnstile checkbox
@@ -2534,7 +2669,9 @@ class Session:
         as it is, unless a ``solver`` is given (or ``HUTCH_SOLVER`` names a command): then a grid, or a widget
         that never settles, goes to the solver and its token is put in the page, status "solved". With the
         ``forbids_bypass`` tag on the session (or ``forbids_bypass=True``) nothing is clicked and the status is
-        "hitl", for a site that does not allow bypassing its checks.
+        "hitl", for a site that does not allow bypassing its checks. ``max_load`` (per-core 1-min load, e.g.
+        1.5) waits up to 20s for the box to quiet down first, since a saturated box fails behavioural checks
+        more often; off by default.
         """
         self._require_active()
         page = self._active_page()
@@ -2543,6 +2680,8 @@ class Session:
         self._last_activity = time.time()
         if forbids_bypass is None:
             forbids_bypass = str(self.tags.get("forbids_bypass", "")).lower() in ("1", "true", "yes")
+        if not forbids_bypass:
+            await self._await_quiet(max_load)
         surf = _challenge.surface(page)
         try:
             result = await _challenge.clear(
@@ -2896,9 +3035,17 @@ class Session:
             "owned": self._owned if self.is_alive else None,
             "running": self.running,
             "pid": self._pid,
+            "load": load_state(),
         }
 
     def __repr__(self):
         state = "alive" if self.is_alive else "closed"
         proxy = self.proxy.server if self.proxy else "direct"
         return f"<Session '{self.name}' {state} proxy={proxy}>"
+
+
+def _refuse_masked(*values):
+    if "[masked]" in json.dumps(values, default=str):
+        raise ValueError("refusing to send '[masked]': that is a redaction marker, not the value. Read the "
+                         "token in the page (evaluate a script that uses it there) or store it as a secret and "
+                         "send its {{name}} placeholder")

@@ -586,16 +586,14 @@ async def cmd_auth(pool, args):
 
 async def cmd_screenshot(pool, args):
     s = await pool.get(args.name, launch=True)
-    page = None
     if args.url:
         page = await s.new_page()
         await page.goto(args.url)
-    else:
-        page = s._active_page()
-    if not page:
+    elif not s._active_page():
         print("no open pages, pass --url")
         return
-    await page.screenshot(path=args.output, full_page=args.full_page)
+    await s.screenshot(path=args.output, full_page=args.full_page,
+                       mask_secrets=not args.reveal_secrets)
     print(f"saved: {args.output}")
 
 
@@ -972,6 +970,8 @@ def main():
                    help="output file, default screenshot.png")
     c.add_argument("--url", metavar="URL", help="navigate to URL before capturing")
     c.add_argument("--full-page", action="store_true", help="capture full scrollable page")
+    c.add_argument("--reveal-secrets", action="store_true",
+                   help="do not mask password/secret fields in the image (off by default)")
     c.set_defaults(func=cmd_screenshot)
 
     c = _sub("close")
