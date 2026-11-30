@@ -2536,6 +2536,16 @@ class Session:
     # --- cdp ---
 
     async def cdp_send(self, method, params=None):
+        # a JSON object handed in as a positional reaches here as a string (the cli keeps positionals
+        # string-typed for otp/postcode safety); parse it, and reject a non-object rather than passing a
+        # bad type to the driver, which crashes it instead of erroring
+        if isinstance(params, str):
+            try:
+                params = json.loads(params)
+            except ValueError:
+                raise ValueError(f"cdp_send: params must be a JSON object, could not parse {params!r}") from None
+        if params is not None and not isinstance(params, dict):
+            raise TypeError(f"cdp_send: params must be a JSON object, got {type(params).__name__}")
         if not self._cdp_session:
             page = self._require_page()
             self._cdp_session = await self._context.new_cdp_session(page)
