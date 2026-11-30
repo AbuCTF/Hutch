@@ -1,0 +1,53 @@
+name: Bug report
+description: Something hutch does wrong, with a way to reproduce it
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Not a security issue? Those go to the [security policy](../blob/master/SECURITY.md), not here.
+        Leave out anything that identifies a site or account you were testing — use `example.com`.
+  - type: input
+    id: version
+    attributes:
+      label: hutch --version
+      placeholder: "0.38.3"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      placeholder: "Ubuntu 24.04 / macOS 14 / Windows 11 / WSL2"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: hutch doctor
+      description: Paste the full output.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Smallest script that shows the problem
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What happened, and what you expected instead
+    validations:
+      required: true
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Before submitting
+      options:
+        - label: This is not a security vulnerability (those go to the security policy).
+          required: true
+        - label: I removed anything that identifies sites or accounts I tested.
+          required: true
