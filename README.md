@@ -1,23 +1,150 @@
-# Hutch
+# `Hutch`
 
-Real Google Chrome, driven. Hutch starts the Chrome you already have as an ordinary process on a profile of
-its own, attaches to it, and gives an agent, a script or a person the same browser: persistent profiles,
-native input, and a DevTools-level view of every page.
+Hutch is a browser automation toolset built on the real Google Chrome. It launches the Chrome already on
+your machine as an ordinary process, attaches over CDP, and drives it for an agent, a script or a person:
+persistent profiles, native input, annotated page snapshots, network capture and replay, and a
+DevTools-level view of every page.
 
-Nothing is faked. There are no injected stealth scripts, no fingerprint presets, no user-agent, timezone or
-viewport overrides, and no warning-bar flags. A site sees the real browser on the real machine, so there is
-nothing for it to catch out.
+![An agent's view of a sign-up form: every control labelled by the reference it acts on, the password masked before the shot is taken.](docs/annotated-masked.png)
 
-## Install
+## What it is
 
-Requires Python 3.10+ and Google Chrome (Linux, macOS or Windows).
+- **Real Chrome, persistent profiles.** Cookies, storage and history stick, so a used profile looks used.
+  Run several for several accounts.
+- **An agent's hands.** `hutch-mcp` serves the browser as tools; the same session drives from Python and
+  the `hutch` CLI.
+- **Snapshots an agent can read.** Every actionable element boxed and labelled by the reference it acts on,
+  and the page read as an accessibility tree instead of a wall of pixels.
+- **Secrets it types but can't read.** A `{{name}}` value is typed into the page and never returned.
+  Passwords, one-time codes, masked and credential-named fields come back `[masked]`, and are masked in
+  screenshots too.
+- **Challenges.** Clicks a Turnstile or reCAPTCHA checkbox like a person. For the ones it won't clear
+  (hCaptcha, other vendors) it hands back the sitekey and state for a solver or a human.
+- **The tester kit.** Explorer, network capture and replay, login and TOTP health, a scoped network guard,
+  load-aware pacing. Detail under [Reference](#reference).
+
+## It reads as a real browser
+
+Fresh profile, real GPU, no proxy. The headed browser gets no injected scripts, no fingerprint presets,
+and no UA, timezone, locale, GPU or viewport overrides, so a site sees the real Chrome on the real machine.
+
+bot.sannysoft.com reads every check as human, down to the host's own Intel and Mesa WebGL:
+
+![bot.sannysoft.com: WebDriver missing, Chrome present, real Intel/Mesa WebGL, every row green.](docs/sannysoft-pass.png)
+
+CreepJS reports 0% headless and 0% stealth, on the real Intel GPU:
+
+![CreepJS: 0% headless, 0% stealth, GPU Google Inc. (Intel) ANGLE Mesa, confidence high.](docs/creepjs-tile.png)
+
+The reCAPTCHA v3 demo scores 0.9 on a cold profile:
+
+![reCAPTCHA v3 demo: score 0.9.](docs/recaptcha-v3.png)
+
+And the Cloudflare managed challenge clears with no clicks:
+
+![ScrapingCourse Cloudflare challenge: you bypassed the Cloudflare challenge.](docs/cloudflare-pass.png)
+
+## Numbers
+
+Measured runs only. Every cell is a real run on the date and build named. Nothing is projected or
+vendor-claimed. N is small and the losses are listed.
+
+**This build.** Hutch 0.38, Chrome 158, fresh residential profile, 2026-11-30. Reproduce with
+`hutch selftest --json out.json`.
+
+- `hutch selftest` 10 of 10. CreepJS 0% / 0%, Sannysoft clean, BrowserScan Normal, rebrowser all green,
+  deviceandbrowserinfo "human".
+- `navigator.webdriver` false. UA and GPU are the host's. JA4 and the HTTP/2 settings hash equal an
+  untouched Chrome 158 (`t13d1517h2_8daaf6152771_cb7bf5808d99`).
+- reCAPTCHA v3 scored 0.9 cold. A real hCaptcha widget passed with no image grid on a clean profile.
+  Turnstile, non-interactive and managed, passed with 0 to 1 click.
+
+**Drivers compared.** One run per cell (N=1), Chrome 156, Hutch 0.32.3, residential IP, no proxy,
+2026-11-21. Raw data `bench/stealth-bench-camoufox.json`; reproduce `python bench/stealth_bench.py`.
+
+| Page | Hutch (Patchright) | plain Playwright | Camoufox |
+|---|---|---|---|
+| CreepJS | pass, 0% / 0% | pass | pass |
+| reCAPTCHA v2 (checkbox) | pass, 6.1 s, 1 click | pass, 7.1 s | pass, 25.3 s, 2 clicks |
+| Cloudflare Turnstile | pass, 3.7 s, 1 click | pass, 4.4 s | pass, 6.3 s |
+| Cloudflare managed | pass, 19.0 s, 0 clicks | pass, 36.7 s | fail, stuck 38 s+ |
+| `Runtime.enable` leak | no leak | leaks | n/a (Firefox) |
+
+**Where it does not win.**
+
+- Hardest Cloudflare gates: standalone nodriver clears what the Patchright path does not. A third-party
+  sweep of 31 Cloudflare sites (N=3, one IP, one OS) scored nodriver 28, Patchright 25, Camoufox 25, plain
+  Playwright 24. A managed page nodriver answered in about 9 to 36 s returned 403 to the Patchright path on
+  the same IP (2026-11-08, Chrome 156). nodriver is AGPL; Hutch keeps Patchright and routes the rest to a
+  person or a solver.
+- hCaptcha solver *services*: when an hCaptcha does raise an image grid (likelier cold than warm), the paid
+  solver services return `ERROR_CAPTCHA_UNSOLVABLE`. That is a limit of the solver market, not the browser.
+  Hutch surfaces the sitekey and state for a vision solver, and a warm profile usually skips the grid.
+- Above roughly load 20 on 4 cores, challenge pages time out. Run on a quiet box.
+
+The driver table (Chrome 156, Hutch 0.32.3) and the current-build numbers (Chrome 158, Hutch 0.38) are
+different dates and machines. They are not merged.
+
+## Quickstart
+
+Five minutes from nothing to an agent driving your real Chrome. Needs Python 3.10+ and Google Chrome.
 
 ```bash
-uv tool install "hutch[mcp] @ git+https://github.com/AbuCTF/Hutch"
+curl -fsSL hutch.abu.rocks | sh
+```
+
+Windows, in PowerShell: `irm hutch.abu.rocks/ps1 | iex`. The installer finds your Python (or uv), installs
+hutch into its own virtualenv, finds or offers Chrome, runs doctor, and offers to wire hutch into any agent
+clients it finds. Re-run to upgrade in place. Remove with `curl -fsSL hutch.abu.rocks | HUTCH_UNINSTALL=1 sh`.
+Plain package install instead: `uv tool install "hutch[all] @ git+https://github.com/AbuCTF/Hutch"`.
+
+```bash
 hutch doctor
 ```
 
-## How a browser starts
+```
+hutch doctor: linux x86_64
+  ok    playwright       1.62.0
+  --    chromium         bundled build not installed, only needed for --browser chromium
+  ok    fonts            674
+  ok    display          available
+  ok    load             7.49 over 4 cores (1.87/core)
+  ok    chrome           /opt/google/chrome/chrome 158.0.8127.88 (default)
+  --    brave            not installed
+  --    edge             not installed
+  --    profiles         0 in ~/.hutch/profiles
+
+all good
+```
+
+A `FAIL` line prints the one command that fixes it. A box with no screen shows `display  none, headless
+only`, which is fine; hutch runs headless.
+
+```bash
+hutch create demo
+hutch screenshot demo shot.png --url https://example.com
+hutch mcp install --client claude      # or codex, cursor, vscode, claude-desktop
+```
+
+Then hand your agent a task: "Use hutch to open news.ycombinator.com and give me the top three titles."
+It drives your Chrome through hutch's MCP tools, in a tab of its own, and answers. Your own tabs and logins
+stay untouched.
+
+From Python:
+
+```python
+from hutch import Pool
+
+async with Pool() as pool:
+    session = await pool.create("work")          # headed, persistent profile in ~/.hutch/profiles/work
+    await session.goto("https://example.com")
+    await session.click("text=More information")
+    print(await session.snapshot())              # accessibility tree, the way an agent reads a page
+```
+
+## Reference
+
+**How a browser starts.**
 
 ```
 chrome --user-data-dir=<profile> --no-first-run --no-default-browser-check
@@ -25,128 +152,32 @@ chrome --user-data-dir=<profile> --no-first-run --no-default-browser-check
        [--restore-last-session] [--class=<name>] --start-maximized
 ```
 
-That is the whole command line. Two details matter:
+That is the whole command line. The debugging port is a free, non-zero port on 127.0.0.1. Hutch launches
+Chrome itself and skips Patchright's `--disable-blink-features=AutomationControlled` and `--no-sandbox`,
+which trip Chrome's "unsupported flag" bar. Patchright stays the driver because it does not leak
+`Runtime.enable`. `--restore-last-session` keeps cookies so a profile stays signed in; the tabs it would
+reopen are deleted first unless the profile was made with `restore=True`. On a visible browser Hutch did
+not start, an agent works in a tab of its own, never the person's.
 
-- The debugging port is a free, non-zero port on 127.0.0.1. Chrome reports `navigator.webdriver = true`
-  when it is started with port 0 or `--enable-automation`, and false with a real port.
-- Hutch launches Chrome itself and attaches with Patchright over CDP. Patchright's own launcher adds
-  `--disable-blink-features=AutomationControlled` and `--no-sandbox`, which put Chrome's "unsupported
-  command-line flag" bar on screen, so Hutch never uses it. Patchright stays as the driver because it
-  does not leak `Runtime.enable`.
+**Agent tools (MCP).** `hutch-mcp` serves `hutch_sessions`, `hutch_navigate`, `hutch_interact`,
+`hutch_observe`, `hutch_page_state`, `hutch_content`, `hutch_screenshot`, `hutch_evaluate`, `hutch_network`,
+`hutch_request`, `hutch_devtools`, `hutch_explore`, `hutch_events`, `hutch_cookies`, `hutch_pages`,
+`hutch_handoff`, `hutch_auth` and `hutch_call`. Everything an agent reads is taken from what Chrome already
+knows, so the page cannot tell it is watched. Network capture carries bodies, timing, TLS and the cookies
+each response set (names, not values); the repeater resends any captured request from the tab's own origin;
+DevTools exports HAR and names the API paths and source maps the page's scripts reference.
 
-`--restore-last-session` keeps session cookies, so a profile stays signed in across launches. The tabs it would
-reopen are deleted first unless the profile was created with `restore=True`, so a relaunch never loads a page on
-its own.
+**Explorer.** `hutch_explore` maps the app on the active tab like a tester: every control clicked, every
+field filled with a marker, every write held and classified before it may leave. `writes="none"` (default)
+refuses them all; `writes="own"` lets your own creates and updates through but still blocks deletes,
+sign-outs and password or email changes. Links off-origin are answered 204 and listed under `external`.
 
-On a visible browser Hutch did not start (an attached one, or a window left open for a person), an agent works in
-a tab of its own and never in the person's tabs. The next run reuses that tab when no other agent holds it, so tabs
-do not pile up across runs, and only the tabs the agent drives are watched (network, log, websockets), since every
-watched tab costs work on each request. `hutch tabs <name>` lists a browser's tabs and the agent holding each, and
-`--close N ...` closes them. `hutch call <name> --tab agent <cmd>` (or `--tab N`) drives the tab an agent such as the
-MCP server holds.
-
-Each profile refuses extensions the operating system pushes into every Chrome (KDE's Plasma integration,
-vendor add-ons), so no outside script runs in its pages. Stopping a pool closes the browsers it started,
-with their whole process group; pass `keep_windows=True` to leave headed windows open for a person.
-
-Checked on Chrome 158, Linux: rebrowser bot-detector all green, browserscan Normal, deviceandbrowserinfo
-"human", incolumitas OK, CreepJS 0% headless and 0% stealth, TLS and HTTP/2 fingerprints identical to an
-untouched Chrome.
-
-## Use
-
-```python
-from hutch import Pool
-
-async with Pool() as pool:
-    session = await pool.create("work")          # headed, persistent profile in ~/.hutch/profiles/work
-    page = await session.new_page()
-    await session.goto("https://example.com")
-    await session.click("text=More information")
-    print(await session.snapshot())              # accessibility tree, the way an agent reads a page
-```
-
-Profiles keep cookies, storage and history between runs, so a profile that has been used looks like one.
-Run several for several accounts.
-
-## Layers
-
-| Layer | Modules |
-|---|---|
-| Launch and profiles | `browser.py`, `driver.py`, `pool.py` |
-| Session and pages | `session.py` |
-| Hands | `session.py` actions, `human.py`, `secrets.py` (values agents type as `{{name}}` and never see) |
-| Eyes | `snapshot.py`, `context.py` (network and console), `events.py`, `artifacts.py` |
-| Challenges | `challenge.py`, `handoff.py` (hand the window to a person and wait) |
-| Explorer | `explore/` (map an app, hold and classify every write) |
-| Surfaces | `mcp.py`, `cli.py`, `commands.py`, `doctor.py` |
-| Guard (opt-in) | `netproxy.py`, `netguard.py` (keep a browser off private networks) |
-
-## For agents
-
-`hutch-mcp` serves the tools: `hutch_sessions`, `hutch_navigate`, `hutch_interact`, `hutch_observe`,
-`hutch_page_state`, `hutch_content`, `hutch_screenshot`, `hutch_evaluate`, `hutch_network`, `hutch_request`,
-`hutch_devtools`, `hutch_explore`, `hutch_events`, `hutch_cookies`, `hutch_pages`, `hutch_handoff`, `hutch_auth` and
-`hutch_call`.
-
-Everything below is read from what Chrome already knows, so the page cannot tell it is being watched.
-
-- Network (`hutch_network`): every request with type, status, headers, captured text bodies, transfer
-  size, timing phases (dns, connect, tls, wait, download), server address, TLS details, redirect source,
-  frame, service-worker origin and the cookies each response set (names and attributes, never values).
-  Its `log` list is the browser's own console: failed loads, CSP and security violations, deprecations.
-- Repeater (`hutch_request`): resend a captured request (by `seq`) or a new one, with method, url, headers and
-  body edited, from the session's tab on that origin, so it carries real Chrome's TLS, the tab's cookies and
-  the app's CORS context. Headers a page may not set are left to the browser and listed; the response comes
-  back with status, headers and body. The browser never follows a redirect itself: Hutch follows one only
-  while it stays on the request's host (or one you list), and returns any other unfollowed with its location.
-- Elements (`hutch_devtools panel=elements`): one element's attributes, box, computed styles and HTML.
-- Sources (`panel=sources`): the scripts a page loaded and the captured text of any of them.
-- Routes (`panel=routes`): the API paths, same-site URLs, GraphQL operations and source maps named in the
-  page's scripts, each path marked with whether the app has requested it yet, unrequested first. With
-  `maps=true` it reads the source maps on the page's host (and any `hosts` you add) the way DevTools does,
-  lists the original files and searches their code too.
-- Application (`panel=application`): cookies, local and session storage, IndexedDB, CacheStorage, service
-  workers.
-- Performance (`panel=performance`): navigation and paint timings, resource totals by type.
-- WebSockets (`panel=websockets`): sockets and their frames.
-- HAR (`panel=har`): every captured request as a HAR 1.2 file.
-- JavaScript: `hutch_evaluate` runs in an isolated world the page cannot see, or in the page itself.
-- Big pages: the page state an action returns stops at 30,000 characters; `hutch_content` and `hutch_evaluate` take
-  `path` to write a whole page or result to a file. `networkidle` waits at most 10 s after load, since a page that
-  holds a connection open (a listen channel, a chat widget) never goes quiet, and says so.
-- Challenges (`hutch_call clear_challenge`): passes a Turnstile or reCAPTCHA checkbox the way a person does and
-  reports `clear`, `passed` or `grid-required`; another vendor's challenge on screen (hCaptcha, Arkose,
-  DataDome, HUMAN press-and-hold, GeeTest, AWS WAF and more) comes back `unsupported` with its name, and
-  every vendor the page shows signs of (Akamai, Kasada and Imperva sensors included) is listed.
-- Page `console.*` calls need `Runtime.enable`, which pages can detect, so they are only captured with
-  `driver=playwright`, on pages you own.
-
-Secrets stay out of what an agent reads. Values typed as `{{name}}` come back as `{{name}}`, and the value of any
-password, one-time-code, CSS-masked or credential-named field on the page comes back as `[masked]`. A field with no
-label of its own counts when the text a person would read as its label names a secret (API Key, Client secret), and
-so does a key-shaped value, in a field or shown as text, under a label naming a key or secret or beside a rotate,
-regenerate or reveal button. So does any value held under a credential-named key (`apiKey`, `token`, `secret`,
-`password`, `Authorization`, `Cookie` and the like) in a JSON or form body or a header list. Once seen, a value stays masked everywhere for the session: in
-every snapshot, network body, DevTools panel, HAR file and command result.
-
-### Explorer
-
-`hutch_explore` (or `session.explore()`) maps the app on the active tab like a tester: every control clicked (including
-divs and rows that only have a click listener or a pointer cursor, which the accessibility tree misses), every
-field filled with a unique marker, every write held in the browser and classified before it may leave.
-`writes="none"` (default) refuses them all, so the app is mapped without being changed; `writes="own"` lets creates
-and updates of your own data through and still refuses deletes, sign-outs and password or email changes. It reports
-states, endpoints and whether each ran, held writes with their class, external links, and where a marker typed in
-one place showed up again. The tab never leaves the app: links and redirects to another origin, and links that
-open a new tab, are answered with 204 No Content and listed under `external`.
-
-## CLI
+**CLI.**
 
 ```
 hutch browse <name> [url]    open a persistent browser
 hutch call <name> <cmd> ...  run any session command (hutch call help); --tab N|agent picks the tab
-hutch ps / stop / clone / profile export|import / tabs / attach / doctor / gc
+hutch ps / stop / clone / profile export|import / tabs / attach / doctor / selftest / gc
 ```
 
 ## License
