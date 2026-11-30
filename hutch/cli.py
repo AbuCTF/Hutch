@@ -426,6 +426,13 @@ def _arg(value):
     return value
 
 
+def _pos_arg(value):
+    """A bare positional value is taken as typed: a form value like a postcode, OTP or PIN stays a string
+    (leading zeros and all), since that is almost always what it is. Only true/false/null are special.
+    Numeric options are given as name=value, where _arg still coerces them."""
+    return json.loads(value) if value in ("true", "false", "null") else value
+
+
 async def cmd_call(pool, args):
     from . import commands
     if args.name == "help" or args.cmd in (None, "help"):
@@ -441,7 +448,7 @@ async def cmd_call(pool, args):
         elif eq and key in known:
             kw[key] = _arg(value)
         else:
-            positional.append(_arg(token))
+            positional.append(_pos_arg(token))
     s = _load(args, args.name)
     if not s.endpoint and not browser.status(s.profile_dir):
         _launch(s, headless=True)

@@ -40,6 +40,8 @@ DEFAULT_NAV_TIMEOUT = 60000
 # /authorized-apps) is not mistaken for a login page.
 _LOGIN_REDIRECT = re.compile(r"login|logout|sign[-_]?(?:in|out)|/sso(?:/|\b)|/o?auth2?/|/authorize(?:[/?]|$)", re.I)
 
+# a tab just attached over CDP may not have its document ready; settle it before the first read (use_tab)
+_ATTACH_READY_TIMEOUT = 10
 # an evaluate() that never returns means the tab is navigating or its handle detached; fail loud, don't hang
 _EVAL_TIMEOUT = 60
 # per-frame secret scan/mask runs before many calls: cap it so one busy frame can't stall the whole command
@@ -1188,12 +1190,16 @@ class Session:
         if not self._lease(page):
             self._leased[target_id] = page
         self._focus = page
+        # a tab attached over CDP may still be loading its document; the next read returns '' if it races
+        # ahead of readiness, so settle it here before handing control over
+        with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
+            await asyncio.wait_for(page.wait_for_load_state("domcontentloaded"), _ATTACH_READY_TIMEOUT)
         return page
 
     def release_tab(self, index=None):
         """Let other agents drive this tab (the active one by default)."""
         pages = [p for p in self._pages if not p.is_closed()]
-        page = pages[index] if index is not None else self._active_page()
+        page = pages[int(index)] if index is not None else self._active_page()
         tid = self._target_ids.get(page) if page else None
         if tid:
             self._release(tid)
@@ -2458,6 +2464,7 @@ class Session:
     @_retry_on_disconnect
     async def mouse_click(self, x, y, *, button="left", click_count=1, delay=0):
         page = self._require_page()
+        x, y = float(x), float(y)
         if self.humanize:
             await _human.move(page, x, y)
             await page.mouse.click(x, y, button=button, click_count=click_count,
@@ -2470,12 +2477,14 @@ class Session:
     @_retry_on_disconnect
     async def mouse_dblclick(self, x, y, *, button="left", delay=0):
         page = self._require_page()
+        x, y = float(x), float(y)
         await page.mouse.dblclick(x, y, button=button, delay=delay)
         return await self.page_state()
 
     @_retry_on_disconnect
     async def mouse_move(self, x, y, *, steps=1):
         page = self._require_page()
+        x, y = float(x), float(y)
         if self.humanize:
             await _human.move(page, x, y)
         else:
