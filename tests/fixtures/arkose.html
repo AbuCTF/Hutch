@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>arkose fixture</title>
+<div id="arkose" data-pkey="ARK0SEPUBLICKEY" data-callback="onArk"></div>
+<input type="hidden" name="fc-token" value="">
+<script>
+  window.__arkCalled = null;
+  function onArk(o) { window.__arkCalled = o && o.token; }
+</script>

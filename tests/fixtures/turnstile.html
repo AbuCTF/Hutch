@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>turnstile fixture</title>
+<form>
+  <div class="cf-turnstile" data-sitekey="0x4AAAAAAATEST" data-action="signup"
+       data-cdata="blob123" data-callback="onTs"></div>
+  <input type="hidden" name="cf-turnstile-response" value="">
+  <button type="submit">go</button>
+</form>
+<script>
+  window.__tsCalled = null;
+  function onTs(t) { window.__tsCalled = t; }
+</script>

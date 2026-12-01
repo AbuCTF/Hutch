@@ -23,6 +23,7 @@ from . import driver as _driver
 from . import human as _human
 from . import secrets as _secrets
 from . import snapshot as _snapshot
+from . import solver as _solver
 from .context import Context, Snapshot
 from .events import EventLog
 
@@ -404,6 +405,7 @@ class Session:
         self._cdp_session = None
         self._webauthn_cdp = None       # a page CDP session with the WebAuthn domain enabled; off unless used
         self._authenticator_id = None   # the virtual authenticator added for this session, if any
+        self._solver_key = None         # random store key when the quiet challenge hook is armed; off unless used
         # re-add a stored passkey authenticator on attach, but only for profiles that already have one; opt
         # out with HUTCH_PASSKEY_RESTORE=0 or session.restore_passkeys = False
         self.restore_passkeys = os.environ.get("HUTCH_PASSKEY_RESTORE", "1") != "0"
@@ -656,6 +658,7 @@ class Session:
         self._cdp_session = None
         self._webauthn_cdp = None
         self._authenticator_id = None
+        self._solver_key = None  # the init-script hook lives on a context we just lost; re-arm on relaunch
         self._launched_at = None
         if self.state != SessionState.PAUSED:
             self.state = SessionState.HIBERNATED
@@ -1577,6 +1580,58 @@ class Session:
                 f"navigating or its handle detached. Check `hutch tabs {self.name}` and reattach or reload."
             ) from None
         return self.redact(result)
+
+    async def read_challenge(self):
+        """The challenge parameters an external solver needs, or None when no challenge is present.
+
+        Hutch does not solve: a gated adapter takes this descriptor, solves it (scope gate + ledger),
+        and hands back {token, user_agent} for apply_token. Kinds: turnstile, recaptcha_v2,
+        recaptcha_v3 (enterprise flagged), arkose. A v3 action is present only when the session was
+        armed with arm_solver before the page called grecaptcha.execute.
+        """
+        page = self._active_page()
+        if not page:
+            raise self._detached_error()
+        self._last_activity = time.time()
+        key = json.dumps(self._solver_key) if self._solver_key else "null"
+        return await page.evaluate(f"({_solver.READ_JS})({key})", **_driver.main_world(page))
+
+    async def apply_token(self, kind, token, *, user_agent=None):
+        """Inject a solver's answer for a challenge kind; returns {applied, field, callback_fired}.
+
+        Turnstile applies user_agent (CDP) before firing the callback so the verify request carries the
+        user agent the solver used; recaptcha_v3 stashes the token so the next grecaptcha.execute
+        resolves to it (single use, so the caller solves then applies at once).
+        """
+        if kind not in _solver.KINDS:
+            raise ValueError(f"apply_token: unknown kind {kind!r}; one of {', '.join(_solver.KINDS)}")
+        if not isinstance(token, str) or not token:
+            raise ValueError("apply_token: token must be a non-empty string")
+        page = self._active_page()
+        if not page:
+            raise self._detached_error()
+        self._last_activity = time.time()
+        if user_agent:
+            await self.cdp_send("Emulation.setUserAgentOverride", {"userAgent": user_agent})
+        args = {"kind": kind, "token": token, "key": self._solver_key}
+        return await page.evaluate(f"({_solver.APPLY_JS})({json.dumps(args)})", **_driver.main_world(page))
+
+    async def arm_solver(self):
+        """Opt this session into the quiet challenge hook (the factory arms signup sessions only).
+
+        Adds the init script to the context so it runs on every future document, and injects it into
+        the page already open. It captures only a reCAPTCHA (sitekey, action) and a Turnstile render's
+        parameters, under a random non-enumerable key, adding no identifiable global. Idempotent.
+        """
+        if not self._context:
+            raise RuntimeError(f"session '{self.name}' not launched")
+        if not self._solver_key:
+            self._solver_key = "k" + os.urandom(8).hex()
+            await self._context.add_init_script(_solver.hook_js(self._solver_key))
+            page = self._active_page()
+            if page:
+                await page.evaluate(_solver.hook_js(self._solver_key), **_driver.main_world(page))
+        return {"armed": True, "key": self._solver_key}
 
     @_retry_on_disconnect
     async def wait_for(self, selector=None, *, state="visible",

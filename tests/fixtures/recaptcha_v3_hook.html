@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>recaptcha v3 hook fixture</title>
+<script>
+  window.grecaptcha = {
+    enterprise: {
+      execute: function (sitekey, opts) {
+        return Promise.resolve('REAL-' + (opts && opts.action));
+      }
+    }
+  };
+</script>
+<form><button type="submit">go</button></form>

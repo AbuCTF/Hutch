@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>recaptcha v2 fixture</title>
+<form>
+  <div class="g-recaptcha" data-sitekey="6Lv2TESTKEY" data-callback="onRc"></div>
+  <textarea name="g-recaptcha-response"></textarea>
+</form>
+<script src="recaptcha/api.js"></script>
+<script>
+  window.__rcCalled = null;
+  function onRc(t) { window.__rcCalled = t; }
+</script>
