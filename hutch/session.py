@@ -21,6 +21,7 @@ from . import challenge as _challenge
 from . import devtools as _devtools
 from . import driver as _driver
 from . import human as _human
+from . import config as _config
 from . import secrets as _secrets
 from . import snapshot as _snapshot
 from . import solver as _solver
@@ -258,8 +259,10 @@ def _with_program(solver, program):
 
 
 def _command_solver():
-    """HUTCH_SOLVER names a command that reads one challenge as JSON on stdin and prints {"token": ...}."""
-    command = os.environ.get("HUTCH_SOLVER")
+    """The solver command -- env HUTCH_SOLVER, else the ``solver`` config key (so a CLI- or daemon-driven
+    session reads it off disk when the env did not reach the process) -- reads one challenge as JSON on
+    stdin and prints {"token": ...}."""
+    command = os.environ.get("HUTCH_SOLVER") or _config.get("solver")
     if not command:
         return None
 
@@ -291,6 +294,17 @@ def _ref(selector):
     if isinstance(selector, str) and _REF_RE.match(selector):
         return f"aria-ref={selector}"
     return selector
+
+
+def _find_frame(page, name, url):
+    """A child frame by exact name, or by URL SUBSTRING -- so a caller can pass e.g. 'bframe' to reach the
+    reCAPTCHA image frame without its full query string. ``page.frame(url=...)`` matches a glob/exact URL,
+    not a substring, which is why a substring came back 'frame not found'. None when nothing matches."""
+    if name:
+        return page.frame(name=name)
+    if url:
+        return next((f for f in page.frames if url in (f.url or "")), None)
+    return None
 
 
 # The point a click should land on for a selector. A visually hidden control -- a Radix-style role=checkbox
@@ -2272,14 +2286,18 @@ class Session:
             })
         return result
 
+    async def set_tag(self, key, value):
+        """Set a metadata tag on the session and persist it, so later ``hutch call`` processes read it
+        (the pool restores tags from session.json). The program tag (``set_tag program h1:gitlab``) routes
+        a session's captcha solves to that program, which the gated solver adapter requires."""
+        self.tags[str(key)] = value
+        self._save_meta()
+        return {"tags": dict(self.tags)}
+
     @_retry_on_disconnect
     async def frame_evaluate(self, expression, *, name=None, url=None):
         page = self._require_page()
-        frame = None
-        if name:
-            frame = page.frame(name=name)
-        elif url:
-            frame = page.frame(url=url)
+        frame = _find_frame(page, name, url)
         if not frame:
             raise RuntimeError("frame not found")
         return await frame.evaluate(expression, **_driver.main_world(frame))
@@ -2287,12 +2305,9 @@ class Session:
     @_retry_on_disconnect
     async def frame_click(self, selector, *, name=None, url=None):
         page = self._require_page()
-        if name:
-            frame = page.frame(name=name)
-        elif url:
-            frame = page.frame(url=url)
-        else:
+        if not (name or url):
             raise RuntimeError("specify frame name or url")
+        frame = _find_frame(page, name, url)
         if not frame:
             raise RuntimeError("frame not found")
         await frame.click(_ref(selector))
@@ -2301,12 +2316,9 @@ class Session:
     @_retry_on_disconnect
     async def frame_fill(self, selector, value, *, name=None, url=None):
         page = self._require_page()
-        if name:
-            frame = page.frame(name=name)
-        elif url:
-            frame = page.frame(url=url)
-        else:
+        if not (name or url):
             raise RuntimeError("specify frame name or url")
+        frame = _find_frame(page, name, url)
         if not frame:
             raise RuntimeError("frame not found")
         await frame.fill(_ref(selector), self._secret(value, frame))
@@ -2317,15 +2329,10 @@ class Session:
         """The element's rectangle ``{x, y, width, height}`` in page-viewport coordinates, resolved across
         frame boundaries including a cross-origin OOPIF, so a point inside it can be clicked with
         ``mouse_click``: a tile centre (x + width/2, y + height/2), or a chosen point (x + dx, y + dy) in a
-        single-image challenge. With ``name``/``url`` the element is looked up in that child frame, else on
-        the active page. ``None`` when the element has no box (not rendered)."""
+        single-image challenge. With ``name``/``url`` the element is looked up in that child frame (``url`` is
+        a substring match), else on the active page. ``None`` when the element has no box (not rendered)."""
         page = self._require_page()
-        if name:
-            frame = page.frame(name=name)
-        elif url:
-            frame = page.frame(url=url)
-        else:
-            frame = page
+        frame = _find_frame(page, name, url) if (name or url) else page
         if not frame:
             raise RuntimeError("frame not found")
         return await frame.locator(_ref(selector)).first.bounding_box()
@@ -2347,12 +2354,9 @@ class Session:
     @_retry_on_disconnect
     async def frame_content(self, *, name=None, url=None):
         page = self._require_page()
-        if name:
-            frame = page.frame(name=name)
-        elif url:
-            frame = page.frame(url=url)
-        else:
+        if not (name or url):
             raise RuntimeError("specify frame name or url")
+        frame = _find_frame(page, name, url)
         if not frame:
             raise RuntimeError("frame not found")
         return await frame.content()

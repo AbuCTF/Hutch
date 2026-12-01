@@ -515,6 +515,32 @@ async def cmd_secret(_pool, args):
         raise SystemExit(f"hutch: {e}")
 
 
+async def cmd_config(_pool, args):
+    from . import config
+    if args.action == "set":
+        if not args.key:
+            raise SystemExit("hutch: give a config key")
+        value = args.value if args.value is not None else sys.stdin.read().strip()
+        if not value:
+            raise SystemExit("hutch: empty value")
+        config.set(args.key, value)
+        print(f"set: {args.key}")
+    elif args.action == "unset":
+        if not args.key:
+            raise SystemExit("hutch: give a config key")
+        config.unset(args.key)
+        print(f"unset: {args.key}")
+    elif args.action == "get" and args.key:
+        value = config.get(args.key)
+        print(value if value is not None else "")
+    else:
+        rows = config.data()
+        for k, v in sorted(rows.items()):
+            print(f"{k} = {v}")
+        if not rows:
+            print("no config")
+
+
 def _running(args, headless):
     s = _load(args, args.name)
     st = s.endpoint or browser.status(s.profile_dir)
@@ -918,6 +944,12 @@ def main():
     c.add_argument("--key", help="import: the object inside the file, e.g. example")
     c.add_argument("--map", action="append", metavar="FIELD=NAME[:totp]", help="import: field to secret, repeatable")
     c.set_defaults(func=cmd_secret)
+
+    c = _sub("config")
+    c.add_argument("action", nargs="?", choices=["set", "get", "unset", "list"], default="list")
+    c.add_argument("key", nargs="?", help="config key, e.g. solver")
+    c.add_argument("value", nargs="?", help="value for set; omit to read it from stdin")
+    c.set_defaults(func=cmd_config)
 
     c = _sub("auth")
     c.add_argument("name", nargs="?", help="session; omit to check every running one with a probe")
