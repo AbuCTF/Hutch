@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>radix checkbox fixture</title>
+<form>
+  <span class="wrap" style="display:inline-flex;align-items:center;gap:8px">
+    <button type="button" role="checkbox" aria-checked="false" id="rx-btn"
+      style="width:20px;height:20px;display:inline-block"><span aria-hidden="true"></span></button>
+    <input type="checkbox" aria-hidden="true" tabindex="-1" id="rx-input"
+      style="position:absolute;opacity:0;width:1px;height:1px;margin:-1px;pointer-events:none;overflow:hidden">
+    <label for="rx-btn">Accept</label>
+  </span>
+</form>
+<script>
+  // Radix UI renders a visible <button role="checkbox"> next to a visually-hidden real <input>. Clicking
+  // the hidden input does nothing; the button is what toggles state.
+  window.__rxChecked = false;
+  const btn = document.getElementById('rx-btn');
+  btn.addEventListener('click', () => {
+    const on = btn.getAttribute('aria-checked') === 'true';
+    btn.setAttribute('aria-checked', on ? 'false' : 'true');
+    window.__rxChecked = !on;
+  });
+</script>

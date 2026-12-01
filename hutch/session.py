@@ -244,6 +244,19 @@ WARM_SITES = (
 )
 
 
+def _with_program(solver, program):
+    """Stamp the session's program onto every challenge task before the solver sees it.
+
+    A session tagged for a program (``tags["program"] = "h1:gitlab"``) routes its solves to that program,
+    so the gated adapter can scope-check and ledger against it. No program tag means no field, which the
+    adapter treats as a refusal, so a solve never leaves without a program behind it.
+    """
+    async def run(task):
+        return await solver({**task, "program": program})
+
+    return run
+
+
 def _command_solver():
     """HUTCH_SOLVER names a command that reads one challenge as JSON on stdin and prints {"token": ...}."""
     command = os.environ.get("HUTCH_SOLVER")
@@ -278,6 +291,42 @@ def _ref(selector):
     if isinstance(selector, str) and _REF_RE.match(selector):
         return f"aria-ref={selector}"
     return selector
+
+
+# The point a click should land on for a selector. A visually hidden control -- a Radix-style role=checkbox
+# keeps an sr-only <input> beside a visible <button role=checkbox> -- resolves to the control a person would
+# click: its <label>, the label that points at it, aria-labelledby, or a visible checkbox/switch/radio/button
+# in its wrapper. The target is scrolled into view and its viewport-centre point returned, for a CDP mouse
+# click that lands without Playwright actionability (which some pages stall for 30s even on visible elements).
+_PROXY_POINT_JS = r"""(e) => {
+  const vis = (n) => { if (!n || n.nodeType !== 1) return false;
+    const r = n.getBoundingClientRect(); const s = getComputedStyle(n);
+    return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
+  const pick = (e) => {
+    if (vis(e)) return e;
+    const role = e.getAttribute('role');
+    if (e.tagName !== 'INPUT' && role !== 'checkbox' && role !== 'switch' && role !== 'radio') return e;
+    if (e.id) { const l = document.querySelector('label[for="' + (window.CSS ? CSS.escape(e.id) : e.id) + '"]');
+      if (vis(l)) return l; }
+    const wrap = e.closest('label'); if (vis(wrap)) return wrap;
+    const lb = e.getAttribute('aria-labelledby');
+    if (lb) for (const id of lb.split(/\s+/)) { const n = document.getElementById(id); if (vis(n)) return n; }
+    const scope = e.parentElement || e;
+    const proxy = scope.querySelector('[role="checkbox"],[role="switch"],[role="radio"],button');
+    if (vis(proxy)) return proxy;
+    return e;
+  };
+  const t = pick(e);
+  t.scrollIntoView({block: 'center', inline: 'center'});
+  const r = t.getBoundingClientRect();
+  return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+}"""
+
+# Whether a click would actually reach this element. is_visible() is not enough: an sr-only control is
+# 1px with opacity 0 and pointer-events:none, which Playwright still calls visible, yet a click lands behind it.
+_CLICKABLE_JS = ("e => { const s = getComputedStyle(e), r = e.getBoundingClientRect();"
+                 " return r.width >= 4 && r.height >= 4 && s.visibility !== 'hidden' && s.display !== 'none'"
+                 " && parseFloat(s.opacity || '1') > 0.05 && s.pointerEvents !== 'none'; }")
 
 
 def _is_disconnect(exc):
@@ -1417,16 +1466,59 @@ class Session:
         if not page:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
-        if self.humanize:
-            await _human.click(page, page.locator(_ref(selector)).first)
+        ref = _ref(selector)
+        loc = page.locator(ref).first
+        if not await self._clickable(page, ref):
+            # a visually hidden form control (a Radix role=checkbox's sr-only input) does nothing when
+            # clicked; click the visible control it stands for instead
+            await self._click_proxy(page, ref)
         else:
-            await page.click(_ref(selector))
+            try:
+                if self.humanize:
+                    await asyncio.wait_for(_human.click(page, loc), 6)
+                else:
+                    await page.click(ref, timeout=5000)
+            except Exception:
+                # a visible element whose click never resolves (some pages stall actionability): CDP click
+                await self._click_proxy(page, ref)
         if wait_after:
             try:
                 await page.wait_for_load_state(wait_after, timeout=timeout)
             except Exception:
                 pass
         return await self.page_state()
+
+    async def _clickable(self, page, ref):
+        """Whether a click would actually land on ``ref`` (an sr-only control reads as visible but is not)."""
+        try:
+            return bool(await page.eval_on_selector(ref, _CLICKABLE_JS))
+        except Exception:
+            return True  # cannot evaluate it (missing/odd target): let the normal click path report it
+
+    async def _click_proxy(self, page, ref):
+        """Click ``ref`` over CDP: the target point comes from evaluate (which also resolves a hidden control
+        to its visible proxy, see _PROXY_POINT_JS) and the click is a page.mouse click, so it lands without
+        Playwright actionability -- which some pages stall for 30s even on visible elements."""
+        pt = await page.eval_on_selector(ref, _PROXY_POINT_JS)
+        await page.mouse.click(pt["x"], pt["y"])
+
+    async def _took_value(self, page, ref, min_len=1):
+        """Whether a field holds at least ``min_len`` chars: a React controlled input can drop a programmatic
+        set (ends empty), and a locator op cut short mid-type leaves a partial value -- both fall short."""
+        try:
+            return bool(await page.eval_on_selector(
+                ref, "(e, n) => (('value' in e ? e.value : e.textContent) || '').length >= n", min_len))
+        except Exception:
+            return True  # an odd target we cannot read: do not force a retype
+
+    async def _type_into(self, page, ref, value):
+        """Focus a field over evaluate (not a locator op that can stall) and type the real keystrokes a
+        controlled input accepts; select-all first so an existing value is replaced, not appended."""
+        try:
+            await page.eval_on_selector(ref, "e => { e.focus(); if (e.select) e.select(); }")
+        except Exception:
+            pass
+        await page.keyboard.type(value)
 
     @_retry_on_disconnect
     async def fill(self, selector, value, *, press_enter=False):
@@ -1435,15 +1527,35 @@ class Session:
         if not page:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
-        if self.humanize:
-            field = page.locator(_ref(selector)).first
-            await field.fill("")
-            await _human.click(page, field)
-            await _human.type_text(page, self._secret(value, page))
-        else:
-            await page.fill(_ref(selector), self._secret(value, page))
+        ref = _ref(selector)
+        val = self._secret(value, page)
+
+        async def _primary():
+            if self.humanize:
+                field = page.locator(ref).first
+                await _human.click(page, field)
+                try:
+                    await page.eval_on_selector(ref, "e => { if (e.select) e.select(); }")
+                except Exception:
+                    pass
+                await _human.type_text(page, val)
+            else:
+                await page.fill(ref, val, timeout=4000)
+
+        try:
+            await asyncio.wait_for(_primary(), 8)  # bounded: some pages stall a locator op for 30s
+        except Exception:
+            pass
+        # if the value did not land -- a React controlled input dropped it, or the op was cut short -- type it
+        # over CDP (evaluate focus + keyboard), which succeeds even where locator actionability stalls
+        if val and not await self._took_value(page, ref, len(val)):
+            await self._type_into(page, ref, val)
         if press_enter:
-            await page.press(_ref(selector), "Enter")
+            try:
+                await page.eval_on_selector(ref, "e => e.focus()")  # target the field without a locator op
+            except Exception:
+                pass
+            await page.keyboard.press("Enter")
         return await self.page_state()
 
     @_retry_on_disconnect
@@ -2029,8 +2141,24 @@ class Session:
     @_retry_on_disconnect
     async def check(self, selector):
         page = self._require_page()
-        await page.check(_ref(selector))
+        ref = _ref(selector)
+        try:
+            await page.check(ref, timeout=3000)
+            return await self.page_state()
+        except Exception:
+            pass
+        # a Radix-style checkbox hides the real input and toggles a visible button; click it, but only
+        # when it is not already checked (a click would toggle it back off)
+        if not await self._control_checked(page, ref):
+            await self._click_proxy(page, ref)
         return await self.page_state()
+
+    async def _control_checked(self, page, ref):
+        try:
+            return bool(await page.eval_on_selector(
+                ref, "e => !!e.checked || e.getAttribute('aria-checked') === 'true'"))
+        except Exception:
+            return False
 
     @_retry_on_disconnect
     async def uncheck(self, selector):
@@ -2895,8 +3023,10 @@ class Session:
         (managed, or the full-page check) and a reCAPTCHA v2 box; waits for the widget to settle and
         returns {"status": "clear" | "passed" | "grid-required" | "hitl" | "timeout" | "load-failed" |
         "unsupported", "kind", "seconds", "clicks"}. ``clear`` means the page loaded and showed no challenge;
-        ``unsupported`` that another vendor's challenge is on screen (hCaptcha, Arkose, DataDome, HUMAN
-        press-and-hold, GeeTest, AWS WAF, ...), named in ``kind`` and left untouched for a person. Both carry
+        ``unsupported`` that another vendor's challenge is on screen (hCaptcha, DataDome, HUMAN
+        press-and-hold, GeeTest, AWS WAF, ...; Arkose too without a solver), named in ``kind`` and left
+        untouched for a person. With a solver, an Arkose FunCaptcha is solved like a grid (status "solved").
+        When the session is tagged with a program, each solve task carries it so the adapter can scope it. Both carry
         ``vendors``, every challenge vendor the page shows signs of, when there are any;
         ``load-failed`` means it never loaded (an error page, or still loading when the time ran out),
         so nothing could be judged. An image grid is not attempted: the status is "grid-required" and the page is left
@@ -2917,9 +3047,13 @@ class Session:
         if not forbids_bypass:
             await self._await_quiet(max_load)
         surf = _challenge.surface(page)
+        active_solver = solver or _command_solver()
+        program = str(self.tags.get("program", "")).strip()
+        if active_solver and program:
+            active_solver = _with_program(active_solver, program)
         try:
             result = await _challenge.clear(
-                surf, timeout=timeout, forbids_bypass=forbids_bypass, solver=solver or _command_solver(),
+                surf, timeout=timeout, forbids_bypass=forbids_bypass, solver=active_solver,
                 on_event=lambda _kind, **data: self.events.emit("challenge", **data))
         finally:
             await surf.close()

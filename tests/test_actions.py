@@ -1,6 +1,9 @@
 import asyncio
+import functools
+import http.server
 import os
 import shutil
+import threading
 
 import pytest
 import pytest_asyncio
@@ -8,6 +11,7 @@ import pytest_asyncio
 from hutch.pool import Pool
 
 _TEST_BASE = os.path.expanduser("~/.hutch/test-actions-profiles")
+_FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 
 _FORM_PAGE = """data:text/html,
 <html><body>
@@ -45,6 +49,16 @@ async def pool():
     await p.stop()
     if os.path.isdir(_TEST_BASE):
         shutil.rmtree(_TEST_BASE)
+
+
+@pytest_asyncio.fixture
+async def site():
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=_FIX)
+    handler.log_message = lambda *a: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://localhost:{srv.server_port}/"
+    srv.shutdown()
 
 
 @pytest.mark.asyncio
@@ -171,3 +185,43 @@ class TestCookiesAndStorage:
             pytest.skip("sessionStorage not available on data: URLs")
 
 
+# v0.41 action-layer robustness (React controlled fill, Radix/hidden-input redirect), served from local fixtures.
+
+@pytest.mark.asyncio
+async def test_fill_falls_back_to_typing_when_the_value_does_not_stick(tmp_path, site):
+    # the fixture empties the field on a programmatic set (as a React controlled input does), so plain
+    # fill() leaves it blank; fill() must notice and type the value in for real
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("rf", headless=True)
+        await s.goto(site + "react_fill.html")
+        await s.fill("#ri", "hello world")
+        assert await s.evaluate("document.getElementById('ri').value") == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_fill_humanize_types_into_a_controlled_input(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("rfh", headless=True)
+        s.humanize = True
+        await s.goto(site + "react_fill.html")
+        await s.fill("#ri", "typed value")
+        assert await s.evaluate("document.getElementById('ri').value") == "typed value"
+
+
+@pytest.mark.asyncio
+async def test_check_redirects_a_hidden_radix_input_to_its_button(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("rx", headless=True)
+        await s.goto(site + "radix_checkbox.html")
+        await s.check("#rx-input")  # the real input is sr-only; the visible button is what toggles
+        assert await s.evaluate("window.__rxChecked") is True
+        assert await s.evaluate("document.getElementById('rx-btn').getAttribute('aria-checked')") == "true"
+
+
+@pytest.mark.asyncio
+async def test_click_redirects_a_hidden_radix_input_to_its_button(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("rxc", headless=True)
+        await s.goto(site + "radix_checkbox.html")
+        await s.click("#rx-input", wait_after=None)
+        assert await s.evaluate("window.__rxChecked") is True

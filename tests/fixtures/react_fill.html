@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>controlled-input fill fixture</title>
+<input id="ri" type="text">
+<script>
+  // Mimic a React controlled input: a programmatic value set (what fill() does, dispatching `input`
+  // without a keystroke) is rejected and the field empties, while real typed keystrokes are kept.
+  const el = document.getElementById('ri');
+  el.addEventListener('keydown', () => { el.__typed = true; });
+  el.addEventListener('input', () => {
+    if (!el.__typed) { el.value = ''; }
+    el.__typed = false;
+  });
+</script>

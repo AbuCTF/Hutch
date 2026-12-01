@@ -14,6 +14,7 @@ class Script:
         monkeypatch.setattr(challenge, "widgets", self._widgets)
         monkeypatch.setattr(challenge, "tokens", self._tokens)
         monkeypatch.setattr(challenge, "grid_open", self._grid)
+        monkeypatch.setattr(challenge, "_grid_box", self._grid_box)
         monkeypatch.setattr(challenge, "click_checkbox", self._click)
 
     async def _widgets(self, surf):
@@ -24,6 +25,11 @@ class Script:
 
     async def _grid(self, surf):
         return self.grid
+
+    async def _grid_box(self, surf):
+        if self.grid:
+            return {"id": "gridframe", "local": False}, {"x": 0, "y": 0, "width": 300, "height": 300}
+        return None, None
 
     async def _click(self, surf, widget, pointer):
         self.clicks.append(widget["kind"])
@@ -65,6 +71,44 @@ async def test_grid_stops_without_guessing(monkeypatch):
     s = Script(monkeypatch, shown=[widget("recaptcha", checkbox=False)], grid=True)
     out = await challenge.clear(challenge.Surface(), timeout=5, settle=0.1)
     assert out["status"] == "grid-required" and s.clicks == []
+
+
+@pytest.mark.asyncio
+async def test_grid_falls_back_to_the_image_path_when_no_token(monkeypatch):
+    Script(monkeypatch, shown=[widget("recaptcha", checkbox=False)], grid=True)
+    calls = []
+
+    async def no_token(surf, shown, solver, url):
+        calls.append("token")
+        return {"solved": False, "reason": "no token"}
+
+    async def image_ok(surf, pointer, solver, box, url, still_open, **kw):
+        calls.append("image")
+        return {"solved": True, "via": "image", "clicks": 3}
+
+    monkeypatch.setattr(challenge, "solve", no_token)
+    monkeypatch.setattr(challenge, "solve_image", image_ok)
+    out = await challenge.clear(challenge.Surface(), timeout=5, settle=0.1, solver=lambda t: {})
+    assert out["status"] == "solved" and out["via"] == "image" and calls == ["token", "image"]
+
+
+@pytest.mark.asyncio
+async def test_grid_token_success_skips_the_image_path(monkeypatch):
+    Script(monkeypatch, shown=[widget("recaptcha", checkbox=False)], grid=True)
+    calls = []
+
+    async def token_ok(surf, shown, solver, url):
+        calls.append("token")
+        return {"solved": True, "via": "solver", "sitekey": "K"}
+
+    async def image(surf, *a, **k):
+        calls.append("image")
+        return {"solved": True}
+
+    monkeypatch.setattr(challenge, "solve", token_ok)
+    monkeypatch.setattr(challenge, "solve_image", image)
+    out = await challenge.clear(challenge.Surface(), timeout=5, settle=0.1, solver=lambda t: {})
+    assert out["status"] == "solved" and calls == ["token"]
 
 
 @pytest.mark.asyncio

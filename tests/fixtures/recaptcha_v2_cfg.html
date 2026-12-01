@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>recaptcha v2 cfg-callback fixture</title>
+<form>
+  <div class="g-recaptcha" data-sitekey="6LvCFGKEY"></div>
+  <textarea name="g-recaptcha-response"></textarea>
+</form>
+<script>
+  window.__cfgCalled = null;
+  // reCAPTCHA keeps each widget's config -- including the callback the site set in render opts -- inside
+  // ___grecaptcha_cfg.clients, under obfuscated keys nested a few levels deep. No data-callback attribute
+  // and no global callback name, so the inject has to walk the config to fire it.
+  window.___grecaptcha_cfg = { clients: { 0: { aa: { bb: { callback: function (t) { window.__cfgCalled = t; } } } } } };
+</script>

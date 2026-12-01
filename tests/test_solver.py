@@ -1,11 +1,13 @@
 import functools
 import http.server
+import json
 import os
 import threading
 
 import pytest
 import pytest_asyncio
 
+from hutch import challenge
 from hutch.pool import Pool
 
 _FIX = os.path.join(os.path.dirname(__file__), "fixtures")
@@ -127,3 +129,16 @@ async def test_apply_token_rejects_unknown_kind_and_empty_token(tmp_path):
             await s.apply_token("hcaptcha", "tok")
         with pytest.raises(ValueError, match="non-empty"):
             await s.apply_token("turnstile", "")
+
+
+@pytest.mark.asyncio
+async def test_inject_fires_the_callback_from_grecaptcha_cfg(tmp_path, site):
+    # Accounts-2 field note: a site set its reCAPTCHA callback in render opts, not data-callback, so the
+    # token landed in the field but the callback never fired. The inject now walks ___grecaptcha_cfg.
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        s = await pool.create("cfg", headless=True)
+        await s.goto(site + "recaptcha_v2_cfg.html")
+        how = await s.evaluate(challenge._INJECT_JS % (json.dumps("TOK-CFG"), json.dumps("")))
+        assert how == "cfg-callback"
+        assert await s.evaluate("window.__cfgCalled") == "TOK-CFG"
+        assert await s.evaluate("document.querySelector('[name=g-recaptcha-response]').value") == "TOK-CFG"
