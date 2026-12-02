@@ -582,3 +582,49 @@ async def test_goto_opens_a_fresh_tab_instead_of_driving_an_off_allowlist_tab(tm
             assert any("localhost" in u and "secret_field" in u for u in urls)  # fresh tab for the goto
     finally:
         srv.shutdown()
+
+
+def test_retry_on_disconnect_does_not_rerun_a_non_idempotent_action():
+    # a click/submit whose first attempt may have dispatched must NOT be re-run on a disconnect (that is how
+    # braze_inc got 3 accounts); retry=False recovers the connection but runs the body exactly once
+    from hutch.session import _retry_on_disconnect
+    from hutch import driver as _driver
+    _Closed = _driver.TARGET_CLOSED[0]  # TARGET_CLOSED is a tuple of the playwright/patchright classes
+
+    noidem, idem = [], []
+
+    class Fake:
+        name = "t"
+
+        async def _recover_page(self):
+            return True
+
+        @_retry_on_disconnect(retry=False)
+        async def submit(self):
+            noidem.append(1)
+            raise _Closed("Target page, context or browser has been closed")
+
+        @_retry_on_disconnect  # default retry=True (idempotent)
+        async def read(self):
+            idem.append(1)
+            raise _Closed("Target page, context or browser has been closed")
+
+    f = Fake()
+    with pytest.raises(Exception):
+        asyncio.run(f.submit())
+    assert len(noidem) == 1  # non-idempotent: ran ONCE, never re-dispatched
+    with pytest.raises(Exception):
+        asyncio.run(f.read())
+    assert len(idem) == 2    # idempotent default: ran twice (once + one retry)
+
+
+@pytest.mark.asyncio
+async def test_click_dispatches_exactly_once(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("cc", headless=True)
+        await s.goto(site + "click_count.html")
+        await s.click("#submit")
+        assert await s.evaluate("window.__count") == 1  # no double dispatch (the re-click fallback is gone)
+        s.humanize = True
+        await s.click("#submit")
+        assert await s.evaluate("window.__count") == 2  # one more, not two

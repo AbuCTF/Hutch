@@ -407,11 +407,14 @@ def _is_disconnect(exc):
     return False
 
 
-def _retry_on_disconnect(method=None, *, fallback=_SENTINEL):
-    """Decorator: catch disconnect errors, recover page, retry once.
+def _retry_on_disconnect(method=None, *, fallback=_SENTINEL, retry=True):
+    """Decorator: catch disconnect errors, recover the page, and (by default) retry once.
 
-    If *fallback* is given and recovery + retry still fails, return
-    *fallback* (called if callable) instead of raising.
+    ``retry=False`` for a NON-IDEMPOTENT action (a click, a submit, a keystroke): on a disconnect the page
+    connection is recovered so the session stays usable, but the action is NOT re-run -- re-dispatching a
+    click or submit whose first attempt may already have fired creates duplicates (e.g. stray accounts).
+    If *fallback* is given and recovery (plus a retry, when enabled) still fails, return *fallback* instead
+    of raising.
     """
     def decorator(fn):
         @functools.wraps(fn)
@@ -422,10 +425,12 @@ def _retry_on_disconnect(method=None, *, fallback=_SENTINEL):
                 if not _is_disconnect(exc):
                     raise
                 _log.warning(
-                    "session '%s': %s in %s, attempting recovery",
+                    "session '%s': %s in %s, %s",
                     self.name, type(exc).__name__, fn.__name__,
+                    "recovering + retrying" if retry else "recovering connection, NOT retrying (non-idempotent)",
                 )
-                if await self._recover_page():
+                recovered = await self._recover_page()
+                if retry and recovered:
                     try:
                         return await fn(self, *args, **kwargs)
                     except Exception:
@@ -1567,7 +1572,7 @@ class Session:
         state = await self.page_state()
         return {**state, "note": note} if note else state
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def click(self, selector, *, wait_after="networkidle", timeout=5000):
         self._require_active()
         page = self._active_page()
@@ -1580,17 +1585,15 @@ class Session:
         loc = page.locator(ref).first
         if not await self._clickable(page, ref):
             # a visually hidden form control (a Radix role=checkbox's sr-only input) does nothing when
-            # clicked; click the visible control it stands for instead
+            # clicked; click the visible control it stands for instead (a single dispatch)
             await self._click_proxy(page, ref)
+        elif self.humanize:
+            # one humanized dispatch; a failure here may already have clicked, so do NOT re-click -- raise
+            # (a second click here once created duplicate accounts on a submit)
+            await asyncio.wait_for(_human.click(page, loc), 10)
         else:
-            try:
-                if self.humanize:
-                    await asyncio.wait_for(_human.click(page, loc), 6)
-                else:
-                    await page.click(ref, timeout=5000)
-            except Exception:
-                # a visible element whose click never resolves (some pages stall actionability): CDP click
-                await self._click_proxy(page, ref)
+            # Playwright's click raises on actionability BEFORE it dispatches, and never re-dispatches itself
+            await page.click(ref, timeout=5000)
         if wait_after:
             try:
                 await page.wait_for_load_state(wait_after, timeout=timeout)
@@ -1662,7 +1665,7 @@ class Session:
                 return
         await self._type_into(root, ref, val, keyboard)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def fill(self, selector, value, *, press_enter=False):
         self._require_active()
         page = self._active_page()
@@ -1701,7 +1704,7 @@ class Session:
             await page.keyboard.press("Enter")
         return await self.page_state()
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def type_text(self, selector, text, *, delay=50):
         self._require_active()
         page = self._active_page()
@@ -2867,7 +2870,7 @@ class Session:
 
     # --- mouse / keyboard ---
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def mouse_click(self, x, y, *, button="left", click_count=1, delay=0):
         page = self._require_page()
         self._guard_action_host(page)
@@ -2881,7 +2884,7 @@ class Session:
                                    delay=delay)
         return await self.page_state()
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def mouse_dblclick(self, x, y, *, button="left", delay=0):
         page = self._require_page()
         self._guard_action_host(page)
@@ -2898,13 +2901,13 @@ class Session:
         else:
             await page.mouse.move(x, y, steps=steps)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def mouse_down(self, *, button="left"):
         page = self._require_page()
         self._guard_action_host(page)
         await page.mouse.down(button=button)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def mouse_up(self, *, button="left"):
         page = self._require_page()
         self._guard_action_host(page)
@@ -2915,7 +2918,7 @@ class Session:
         page = self._require_page()
         await page.mouse.wheel(delta_x, delta_y)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def drag(self, x1, y1, x2, y2, *, steps=25, button="left"):
         """Press at (x1,y1), move to (x2,y2) along an eased path, release -- the whole gesture in one call,
         for a slider / jigsaw captcha. Split across ``hutch call`` processes a drag loses the mouse position
@@ -2940,14 +2943,14 @@ class Session:
             await page.mouse.up(button=button)
         return await self.page_state()
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def keyboard_press(self, key):
         page = self._require_page()
         self._guard_action_host(page)
         await page.keyboard.press(key)
         return await self.page_state()
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def keyboard_type(self, text, *, delay=0):
         page = self._require_page()
         self._guard_action_host(page)
