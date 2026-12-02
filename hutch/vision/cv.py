@@ -80,3 +80,21 @@ def grid(img, tol=10, gutter=0.9):
     if len(cols) < 2 or len(rows) < 2:
         return None
     return [[c[0], r[0], c[1] - c[0] + 1, r[1] - r[0] + 1] for r in rows for c in cols]
+
+
+BADGE = (38, 45, 56)
+
+
+def badges(img, tol=4, scale=2):
+    """Boxes ``[x, y, w, h]`` of the "+ Move" pills hCaptcha stamps on every draggable piece, left to right.
+    The pill colour is fixed UI, so a colour mask closed over its white label finds it exactly."""
+    a = np.asarray(img.convert("RGB"), int)
+    mask = Image.fromarray((np.abs(a - BADGE).max(2) < tol).astype(np.uint8) * 255)
+    mask = mask.resize((mask.width // scale, mask.height // scale), Image.BILINEAR).point(lambda v: 255 * (v > 60))
+    mask = mask.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))
+    out = []
+    for x0, y0, x1, y1, area in components(np.asarray(mask) > 0):
+        w, h = (x1 - x0) * scale, (y1 - y0) * scale
+        if 48 <= w <= 100 and 14 <= h <= 34 and area * scale * scale > 0.7 * w * h:
+            out.append([x0 * scale, y0 * scale, w, h])
+    return sorted(out)

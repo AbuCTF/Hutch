@@ -154,3 +154,16 @@ def test_pull_verifies_checksums(tmp_path, monkeypatch):
     monkeypatch.setitem(embed.MODEL, "files", {"onnx/m.onnx": "0" * 64})
     with pytest.raises(RuntimeError):
         embed.pull(str(tmp_path / "models"))
+
+
+def test_badges_find_move_pills_even_beside_a_dark_rail():
+    import pytest
+    np = pytest.importorskip("numpy")
+    from PIL import Image
+    from hutch.vision import cv
+    a = np.full((470, 500, 3), 120, "uint8")
+    a[140:460, 380:490] = (50, 50, 56)
+    for x, y in ((40, 210), (410, 350)):
+        a[y:y + 20, x:x + 60] = cv.BADGE
+        a[y + 6:y + 14, x + 20:x + 48] = 245
+    assert cv.badges(Image.fromarray(a)) == [[40, 210, 60, 20], [410, 350, 60, 20]]
