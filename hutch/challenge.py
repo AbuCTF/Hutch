@@ -110,13 +110,29 @@ async def detect(surf):
         scripts += [value for name, value in zip(flat[::2], flat[1::2], strict=False) if name == "src"]
     url = (await surf.info()).get("url", "")
     cookies = [c["name"] for c in (await ask("Network.getCookies", {"urls": [url]}, {})).get("cookies") or []]
+    iframes = []  # (src, nodeId) per iframe element, to tell a shown challenge frame from a parked one
+    for node in (await select("iframe"))[:40]:
+        flat = (await ask("DOM.getAttributes", {"nodeId": node}, {})).get("attributes") or []
+        src = dict(zip(flat[::2], flat[1::2], strict=False)).get("src")
+        if src:
+            iframes.append((src, node))
+
+    async def frame_shown(frame_re):
+        for src, node in iframes:
+            if frame_re.search(src) and await shown(node):
+                return True
+        return False
+
     found = []
     for vendor, interactive, frame_re, script_re, selector, cookie_names in VENDORS:
         signals, visible = [], False
-        for frame in frames:
-            if frame_re and frame_re.search(frame):
-                signals.append(f"frame {frame.split('?')[0][:120]}")
-                visible = True
+        if frame_re:
+            matched = [f for f in frames if frame_re.search(f)]
+            signals += [f"frame {f.split('?')[0][:120]}" for f in matched]
+            if matched:
+                # a frame counts as visible only if its iframe element has a box on screen -- a parked,
+                # 0-size or hidden challenge frame (e.g. a supabase background hCaptcha) is present, not blocking
+                visible = await frame_shown(frame_re)
         if script_re:
             signals += [f"script {src.split('?')[0][:120]}" for src in scripts if script_re.search(src)][:3]
         if selector and (nodes := await select(selector)):

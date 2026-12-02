@@ -249,3 +249,44 @@ def test_hutch_solver_command_reads_json_on_stdin_and_returns_its_json(tmp_path,
     monkeypatch.delenv("HUTCH_SOLVER")
     assert _command_solver() is None
     assert json.dumps(out)
+
+
+class DetectSurf:
+    """A minimal DevTools surface for detect(): one iframe whose src matches a vendor, with a box the test
+    controls (zeros = parked/hidden, real coords = shown)."""
+
+    def __init__(self, frame_url, iframe_src, box):
+        self._frame_url, self._iframe_src, self._box = frame_url, iframe_src, box
+
+    async def send(self, method, params=None):
+        p = params or {}
+        if method == "DOM.getDocument":
+            return {"root": {"nodeId": 1}}
+        if method == "DOM.querySelectorAll":
+            return {"nodeIds": [10] if p.get("selector") == "iframe" else []}
+        if method == "DOM.getAttributes":
+            return {"attributes": ["src", self._iframe_src] if p.get("nodeId") == 10 else []}
+        if method == "Network.getCookies":
+            return {"cookies": []}
+        if method == "DOM.getBoxModel":
+            return {"model": {"content": self._box}}
+        return {}
+
+    async def child_frames(self):
+        return [{"id": "f1", "url": self._frame_url}]
+
+    async def local_frames(self):
+        return []
+
+    async def info(self):
+        return {"url": "https://app.example/signup"}
+
+
+def test_detect_counts_a_frame_visible_only_when_its_iframe_has_a_box():
+    hc = "https://newassets.hcaptcha.com/captcha/v1/abc/frame"
+    parked = asyncio.run(challenge.detect(DetectSurf(hc, hc, [0, 0, 0, 0, 0, 0, 0, 0])))
+    shown = asyncio.run(challenge.detect(DetectSurf(hc, hc, [10, 20, 110, 20, 110, 70, 10, 70])))
+    hp = next(v for v in parked if v["vendor"] == "hcaptcha")
+    hs = next(v for v in shown if v["vendor"] == "hcaptcha")
+    assert hp["visible"] is False and any("frame" in s for s in hp["signals"])  # present, not blocking
+    assert hs["visible"] is True  # a real on-screen challenge frame blocks
