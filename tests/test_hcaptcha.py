@@ -19,7 +19,7 @@ FRAME = {"id": "f1", "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/
 
 
 def _drag_view():
-    a = np.full((470, 500, 3), (150, 90, 60), "uint8")
+    a = np.clip(np.array((150, 90, 60)) + np.random.default_rng(5).integers(-30, 30, (470, 500, 3)), 0, 255).astype("uint8")
     a[155:175, 40:100] = cv.BADGE
     a[160:168, 60:88] = 245
     return Image.fromarray(a)
@@ -324,3 +324,21 @@ async def test_a_node_that_vanishes_mid_read_is_read_again(tmp_path):
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
                                _solver({"drags": [[70, 175, 250, 300]]}, []), root=str(tmp_path))
     assert out["solved"] and out["pages"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_banner_over_an_empty_canvas_is_not_answered_and_a_failed_page_is_kept(tmp_path):
+    a = np.full((470, 500, 3), 235, "uint8")
+    a[10:100, 10:490] = (0, 128, 138)
+    seen = []
+    surf = Challenge(Image.fromarray(a), "Drag the correct shape to its matching outline")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"drags": []}, seen),
+                               root=str(tmp_path))
+    assert out["reason"] == "challenge never drew" and not seen
+    b = np.random.default_rng(9).integers(0, 255, (470, 500, 3), dtype="uint8")
+    b[10:100, 10:490] = (0, 128, 138)
+    surf = Challenge(Image.fromarray(b), "Drag the correct shape to its matching outline")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"error": "x"}, seen),
+                               root=str(tmp_path))
+    assert out["reason"] == "solver gave no usable answer"
+    assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["answer"] == {}

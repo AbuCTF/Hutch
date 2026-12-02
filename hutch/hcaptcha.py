@@ -108,6 +108,19 @@ async def find(surf):
     return None, None
 
 
+async def _boxes(surf):
+    """Every challenge frame with its owner box, on screen or not."""
+    out = []
+    for frame in await frames(surf):
+        if FRAME.search(frame.get("url", "")):
+            try:
+                owner = await surf.send("DOM.getFrameOwner", {"frameId": frame["id"]})
+                out.append((frame, await _challenge._quad_box(surf.send, backendNodeId=owner["backendNodeId"])))
+            except Exception:
+                pass
+    return out
+
+
 async def open_challenge(surf, pointer, wait=10.0, tries=2, trace=None):
     """Click the visible hCaptcha checkbox like a person and wait for its challenge frame; None if none opens.
     The checkbox is clicked again once when nothing opened; what it looked like each time goes to ``trace``."""
@@ -178,7 +191,7 @@ async def read(surf, frame, outer):
         page["submit"] = _rect(await dom.box(node[0]))
     page["crumbs"] = len(await dom.query(CRUMB, many=True))
     page["image"] = await _shot(surf, outer)
-    page["canvas"] = page["canvas"] or [0, 0, *page["image"].size]
+    page["canvas"] = page["canvas"] or _below_banner(page["image"])
     page["type"] = _kind(page)
     if "example" in page["prompt"].lower():
         from hutch.vision import cv
@@ -210,6 +223,14 @@ def _blank(page):
 
 
 _DRAG = re.compile(r"^\W*(please\s+)?(drag|move|place)\b", re.I)
+
+
+def _below_banner(img, footer=85):
+    """The puzzle area when the frame has no canvas element: everything between the banner and the footer."""
+    from hutch.vision import cv
+    box, _ = cv.header(img)
+    top = box[1] + box[3] + 12 if box else 0
+    return [0, top, img.width, max(img.height - top - footer, 1)]
 
 
 def _kind(page):
@@ -370,6 +391,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
                 elif trace:
                     outcome["checkbox"] = trace
                     outcome["token"] = token
+                    outcome["frames"] = [(f["url"][-40:], _rect(b)) for f, b in await _boxes(surf)]
             break
         try:
             page = await read_stable(surf, frame, outer)
@@ -401,6 +423,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             answer = await _fallback(solver, page, fam, page_url)
             if not answer:
                 outcome = {"solved": False, "reason": "solver gave no usable answer"}
+                history.append((page, {}, "llm", family))
                 break
         local += source == "local"
         history.append((page, {k: v for k, v in answer.items() if k != "confidence"}, source, family))
