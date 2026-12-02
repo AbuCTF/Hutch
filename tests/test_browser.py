@@ -198,11 +198,14 @@ def test_a_fixed_port_is_published_for_the_files_readers(tmp_path):
         server.shutdown()
 
 
-def test_forget_tabs_empties_every_sessions_folder_and_keeps_session_storage(tmp_path):
-    files = ["Default/Sessions/Tabs_1", "Default/Sessions_Encrypted/Tabs_2", "Profile 1/Sessions_Encrypted/Session_3",
-             "Default/Session Storage/000003.log", "Default/Current Session"]
-    for name in files:
+def test_forget_tabs_empties_sessions_but_keeps_cookies_storage_and_logins(tmp_path):
+    cleared = ["Default/Sessions/Tabs_1", "Default/Sessions_Encrypted/Tabs_2",
+               "Profile 1/Sessions_Encrypted/Session_3", "Default/Current Session", "Default/Last Tabs"]
+    kept = ["Default/Session Storage/000003.log", "Default/Cookies", "Default/Login Data",
+            "Default/Local Storage/leveldb/000005.log"]  # a warm profile lives on these -- never touched
+    for name in cleared + kept:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text("x")
     browser.forget_tabs(str(tmp_path))
-    assert [n for n in files if (tmp_path / n).exists()] == ["Default/Session Storage/000003.log"]
+    assert not [n for n in cleared if (tmp_path / n).exists()]       # every tab/session file gone
+    assert all((tmp_path / n).exists() for n in kept)               # cookies, storage and logins survive

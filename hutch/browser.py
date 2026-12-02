@@ -571,6 +571,13 @@ def spawn(user_data_dir, *, browser=None, headless=False, debug=True, tie_to_par
     if running:
         return running
     refuse_external_extensions(user_data_dir)
+    if not kw.get("restore"):
+        # a warm profile must not reopen its last tabs: a restored tab can load before set_allow and the
+        # route guard arm -- an unguarded off-scope window. Clear the saved session and do not restore unless
+        # a caller explicitly asks. Only tab/session state is cleared; cookies, storage and logins stay.
+        forget_tabs(user_data_dir)
+        kw["restore"] = False
+        kw.setdefault("url", "about:blank")
     executable = find_executable(browser)
     if kw.get("proxy"):
         _require_proxy(kw["proxy"])
