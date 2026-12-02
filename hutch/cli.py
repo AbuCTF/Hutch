@@ -777,6 +777,19 @@ async def cmd_daemon(_pool, args):
     await daemon.serve(base_dir=args.base_dir)
 
 
+async def cmd_models(_pool, args):
+    try:
+        from .vision import embed
+    except ImportError:
+        print("hutch: the vision extra is needed first -- pip install 'hutch[vision]'", file=sys.stderr)
+        sys.exit(1)
+    if args.action == "status":
+        print("ready" if embed.ready() else "not pulled (run: hutch models pull)")
+        return
+    for path in embed.pull():   # HF-pinned, sha256-verified, into ~/.cache/hutch/models
+        print(path)
+
+
 async def cmd_mcp_install(_pool, args):
     from . import clients
     if args.list:
@@ -996,6 +1009,10 @@ def main():
 
     c = _sub("daemon", help="run the opt-in session daemon (HUTCH_DAEMON=1 routes hutch call through it)")
     c.set_defaults(func=cmd_daemon)
+
+    c = _sub("models", help="fetch the local vision models for the hCaptcha solver (hutch models pull|status)")
+    c.add_argument("action", nargs="?", default="pull", choices=["pull", "status"])
+    c.set_defaults(func=cmd_models)
 
     c = _sub("clone")
     c.add_argument("src", help="existing session")

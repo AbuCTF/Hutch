@@ -25,6 +25,17 @@ async def site():
     srv.shutdown()
 
 
+def test_models_command_runs_and_degrades_without_the_extra():
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([sys.executable, "-m", "hutch", "models", "status"], cwd=root,
+                       env={**os.environ, "PYTHONPATH": root}, capture_output=True, text=True, timeout=30)
+    out = r.stdout + r.stderr
+    assert "Traceback" not in out  # never crashes
+    assert any(s in out for s in ("vision extra", "ready", "not pulled"))  # extra present -> status, else install hint
+
+
 def test_enabled_respects_the_opt_in_env(monkeypatch):
     monkeypatch.delenv("HUTCH_DAEMON", raising=False)
     monkeypatch.delenv("HUTCH_NO_DAEMON", raising=False)
