@@ -405,6 +405,13 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
                     outcome["checkbox"] = trace
                     outcome["token"] = token
                     outcome["frames"] = [(f["url"][-40:], _rect(b)) for f, b in await _boxes(surf)]
+                    if record:
+                        x, y, w, h = trace[0]["outer"]
+                        pad = {"x": max(x - 20, 0), "y": max(y - 20, 0), "width": w + 40, "height": h + 40}
+                        os.makedirs(root, exist_ok=True)
+                        _shot_png = await _shot(surf, pad)
+                        _shot_png.save(os.path.join(root, f"diag-{session}.png"))
+                        outcome["diag"] = f"diag-{session}.png"
             break
         mark = time.monotonic()
         try:
