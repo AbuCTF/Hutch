@@ -108,31 +108,37 @@ async def find(surf):
     return None, None
 
 
-async def open_challenge(surf, pointer, wait=10.0):
-    """Click the visible hCaptcha checkbox like a person and wait for its challenge frame; None if none opens."""
+async def open_challenge(surf, pointer, wait=10.0, tries=2, trace=None):
+    """Click the visible hCaptcha checkbox like a person and wait for its challenge frame; None if none opens.
+    The checkbox is clicked again once when nothing opened; what it looked like each time goes to ``trace``."""
     for frame in await frames(surf):
         if not CHECKBOX_FRAME.search(frame.get("url", "")):
             continue
-        try:
-            owner = await surf.send("DOM.getFrameOwner", {"frameId": frame["id"]})
-            outer = await _challenge._quad_box(surf.send, backendNodeId=owner["backendNodeId"])
-            dom = await dom_for(surf, frame, outer)
-            node = await dom.query(CHECKBOX)
-            inner = await dom.box(node[0]) if node else {"x": 14, "y": outer["height"] / 2 - 14, "width": 28, "height": 28}
-        except Exception:
-            continue
-        if outer["width"] < 50 or outer["y"] < 0:
-            continue
-        x, y = _human.target_point({"x": outer["x"] + inner["x"], "y": outer["y"] + inner["y"],
-                                    "width": inner["width"], "height": inner["height"]}, rng=pointer.rng)
-        await surf.send("Page.bringToFront")
-        await pointer.click(x, y, min(inner["width"], inner["height"]))
-        end = time.monotonic() + wait
-        while time.monotonic() < end:
-            await asyncio.sleep(0.5)
-            found = await find(surf)
-            if found[0] is not None:
-                return found
+        for attempt in range(tries):
+            try:
+                owner = await surf.send("DOM.getFrameOwner", {"frameId": frame["id"]})
+                outer = await _challenge._quad_box(surf.send, backendNodeId=owner["backendNodeId"])
+                dom = await dom_for(surf, frame, outer)
+                node = await dom.query(CHECKBOX)
+                inner = await dom.box(node[0]) if node else {"x": 14, "y": outer["height"] / 2 - 14, "width": 28, "height": 28}
+                attrs = (await dom.send("DOM.getAttributes", {"nodeId": node[0]})).get("attributes", []) if node else []
+            except Exception:
+                break
+            if trace is not None:
+                trace.append({"try": attempt, "outer": _rect(outer), "found": bool(node),
+                              "checked": dict(zip(attrs[::2], attrs[1::2])).get("aria-checked")})
+            if outer["width"] < 50 or outer["y"] < 0:
+                break
+            x, y = _human.target_point({"x": outer["x"] + inner["x"], "y": outer["y"] + inner["y"],
+                                        "width": inner["width"], "height": inner["height"]}, rng=pointer.rng)
+            await surf.send("Page.bringToFront")
+            await pointer.click(x, y, min(inner["width"], inner["height"]))
+            end = time.monotonic() + wait
+            while time.monotonic() < end:
+                await asyncio.sleep(0.5)
+                found = await find(surf)
+                if found[0] is not None:
+                    return found
         return None
     return None
 
@@ -337,15 +343,17 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
     """Clear the open hCaptcha challenge. Returns ``{"solved", "pages", "local", "fallbacks", ...}``."""
     from hutch import vision
 
-    history, used, local = [], 0, 0
+    history, used, local, trace = [], 0, 0, []
     session = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
     outcome = {"solved": False, "reason": "page budget exhausted"}
     for _ in range(pages):
         frame, outer = await find(surf)
         if frame is None and not history:
-            frame, outer = (await open_challenge(surf, pointer)) or (None, None)
+            frame, outer = (await open_challenge(surf, pointer, trace=trace)) or (None, None)
         if frame is None:
             outcome = {"solved": bool(history), "reason": "no challenge on screen"}
+            if trace and not history:
+                outcome["checkbox"] = trace
             break
         page = await read(surf, frame, outer)
         for _ in range(8):

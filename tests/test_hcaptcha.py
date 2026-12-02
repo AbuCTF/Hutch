@@ -276,3 +276,16 @@ def test_a_drag_prompt_is_a_drag_page_even_when_the_move_pills_are_hidden():
     assert hcaptcha._kind(page) == "drag"
     assert hcaptcha._kind({**page, "prompt": "Place the correct animal icon that fits the grid pattern"}) == "drag"
     assert hcaptcha._kind({**page, "prompt": "Click the flower the bee never lands on"}) == "area"
+
+
+@pytest.mark.asyncio
+async def test_a_checkbox_that_opens_nothing_is_clicked_twice_and_reported(tmp_path):
+    class Closed(Challenge):
+        async def child_frames(self):
+            return [{"id": "cb", "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=checkbox", "key": 2}]
+
+    surf = Closed(_drag_view(), "x")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), None, root=str(tmp_path))
+    assert out["reason"] == "no challenge on screen" and not out["solved"]
+    assert len(out["checkbox"]) == 2 and out["checkbox"][0]["outer"] == [100, 50, 500, 470]
+    assert len([e for e in surf.events if e["type"] == "mousePressed"]) == 2
