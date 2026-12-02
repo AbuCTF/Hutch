@@ -1681,9 +1681,13 @@ class Session:
                 await page.click(ref, timeout=5000)
             return
         if self.humanize:
-            await _human.move(page, pt["x"], pt["y"])  # move like a hand, then click dead-centre
+            await _human.move(page, pt["x"], pt["y"])  # move like a hand, then press-hold-release dead-centre
             await asyncio.sleep(random.uniform(0.04, 0.12))
-        await page.mouse.click(pt["x"], pt["y"])
+            await page.mouse.down()
+            await asyncio.sleep(random.uniform(0.055, 0.13))  # a human press-hold, not an instant bot click
+            await page.mouse.up()
+        else:
+            await page.mouse.click(pt["x"], pt["y"])
 
     async def _took_value(self, root, ref, min_len=1):
         """Whether a field holds at least ``min_len`` chars: a React controlled input can drop a programmatic
