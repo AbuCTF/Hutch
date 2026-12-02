@@ -300,6 +300,23 @@ def _is_web(page):
     return page.url.startswith(("http://", "https://"))
 
 
+def _host_in_allowlist(host, allow):
+    """Scope-gate host matching for the document guard. An exact entry matches only that host; a
+    ``*.domain`` entry matches its subdomains (sub.domain, a.b.domain) but NOT the apex (domain itself,
+    which is a separate exact entry) -- the same semantics as the BBP scope gate."""
+    host = (host or "").lower().rstrip(".")
+    if not host:
+        return False
+    for entry in allow:
+        entry = (entry or "").lower().rstrip(".")
+        if entry.startswith("*."):
+            if host.endswith("." + entry[2:]):
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
 def _ref(selector):
     """Accept aria snapshot refs (e12, f1e3) anywhere a selector is expected."""
     if isinstance(selector, str) and _REF_RE.match(selector):
@@ -430,6 +447,9 @@ class Session:
         self.block_private = block_private
         self._net_guard = None
         self._net_guard_on = None  # the context the guard's routes are installed on
+        self._doc_guard_on = None  # the context the document-scope guard's route is installed on
+        self._redirect_guarded = weakref.WeakSet()  # pages whose CDP redirect guard is installed
+        self._scope_blocks = []  # recent {from,to,host} top-level navigations the allowlist refused
         self._net_proxy = None  # the local proxy that enforces the block where connections are made
         self._deny = None  # callable(host) -> True for hosts never to contact (deny_hosts)
         self.profile_dir = profile_dir
@@ -446,6 +466,7 @@ class Session:
         self.launcher = "external" if endpoint else "native"
         self.ignore_https_errors = ignore_https_errors
         self.tags = tags or {}
+        self._allow = list(self.tags.get("allow", []))  # document-scope allowlist, restored from meta
         self.capture = capture
         self.context = Context() if capture else None
         self.state = SessionState.ACTIVE
@@ -775,6 +796,8 @@ class Session:
             self._claim(page)
         elif self._owned:
             self._watch(page)
+        if self._allow:  # re-arm the CDP redirect guard on every tab, including on a fresh attach
+            asyncio.ensure_future(self._guard_redirects(page))
 
     def _watch(self, page):
         """Capture a tab's network, log, websockets and hosts. Every tab of a browser this session owns; on one
@@ -3330,6 +3353,8 @@ class Session:
             await self._context.route(pattern, handler)
         if self.block_private:
             await self.block_private_networks()
+        if self._allow:
+            await self._install_doc_guard()
 
     async def _start_net_proxy(self, running):
         """Start the private-network proxy. A browser that is already open must be using it."""
@@ -3385,6 +3410,103 @@ class Session:
         blocked = self._net_guard.blocked + (self._net_proxy.blocked if self._net_proxy else [])
         return {"block_private": True, "active": True, "proxy": self._net_proxy is not None,
                 "blocked": blocked[-10:]}
+
+    async def set_allow(self, hosts=""):
+        """Restrict TOP-LEVEL document navigations to an explicit host allowlist -- a browser-level scope
+        gate. An off-allowlist top-level load (including a redirect hop, which arrives as its own navigation
+        request) is blocked at the browser; subresources and iframes are untouched, so a reCAPTCHA or SSO
+        iframe still loads. ``hosts`` is a comma/space list of exact hosts and ``*.domain`` wildcards
+        (subdomains only, not the apex); empty clears the guard. The list is EXPLICIT -- Hutch does not
+        resolve a program to its hosts; the caller (BBP's scope gate) owns it. Persisted in the session meta,
+        so it survives across ``hutch call`` processes."""
+        items = [h.rstrip(".") for h in re.split(r"[,\s]+", (hosts or "").lower()) if h]
+        self._allow = items
+        self.tags["allow"] = items
+        self._save_meta()
+        if self._context and items:
+            await self._install_doc_guard()
+        return {"allow": items, "active": bool(items and self._context)}
+
+    def scope_blocks(self):
+        """The recent top-level navigations the allowlist refused, each ``{from, to, host}`` -- the scope
+        gate's refusal log."""
+        return list(self._scope_blocks)
+
+    async def _install_doc_guard(self):
+        if self._doc_guard_on is not self._context:
+            await self._context.route("**/*", self._doc_guard_route)
+            self._doc_guard_on = self._context
+        for page in list(self._pages):
+            if not page.is_closed():
+                await self._guard_redirects(page)
+
+    async def _guard_redirects(self, page):
+        if not self._allow or page in self._redirect_guarded:
+            return
+        self._redirect_guarded.add(page)
+        await self._watch_doc_redirects(page)
+
+    async def _watch_doc_redirects(self, page):
+        """A CDP Fetch guard (Response stage) that neutralises a SERVER redirect whose Location leaves the
+        allowlist. The route guard catches a direct or scripted off-list navigation at the request, but the
+        browser follows a 3xx without re-firing the route; this sees the 3xx on the main frame and replaces
+        it with an empty 204, so the off-scope redirect target is never requested."""
+        try:
+            cdp = await page.context.new_cdp_session(page)
+            main_frame = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+        except Exception:
+            self._redirect_guarded.discard(page)
+            return
+
+        async def on_paused(event):
+            rid = event.get("requestId")
+            try:
+                headers = {h["name"].lower(): h["value"] for h in event.get("responseHeaders") or []}
+                status = event.get("responseStatusCode") or 0
+                loc = headers.get("location", "")
+                if self._allow and event.get("frameId") == main_frame and 300 <= status < 400 and loc:
+                    target = urllib.parse.urljoin(event["request"]["url"], loc)
+                    host = (urllib.parse.urlparse(target).hostname or "").lower()
+                    if not _host_in_allowlist(host, self._allow):
+                        self._scope_blocks = (self._scope_blocks
+                                              + [{"from": event["request"]["url"], "to": target, "host": host}])[-100:]
+                        self.events.emit("navigation_blocked",
+                                         **{"from": event["request"]["url"], "to": target, "host": host})
+                        with contextlib.suppress(*_driver.ERRORS):
+                            await cdp.send("Fetch.fulfillRequest", {
+                                "requestId": rid, "responseCode": 204,
+                                "responseHeaders": [{"name": "content-length", "value": "0"}], "body": ""})
+                        return
+            except Exception:
+                pass
+            with contextlib.suppress(*_driver.ERRORS):
+                await cdp.send("Fetch.continueRequest", {"requestId": rid})
+
+        cdp.on("Fetch.requestPaused", lambda e: asyncio.ensure_future(on_paused(e)))
+        with contextlib.suppress(*_driver.ERRORS):
+            await cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Response"}]})
+
+    async def _doc_guard_route(self, route):
+        from urllib.parse import urlparse
+        req = route.request
+        if not self._allow or req.resource_type != "document":
+            await route.fallback()
+            return
+        try:
+            frame = req.frame
+            if frame is not None and frame.parent_frame is not None:  # an iframe document, not top-level
+                await route.fallback()
+                return
+            src = frame.url if frame else ""
+        except Exception:
+            src = ""
+        host = (urlparse(req.url).hostname or "").lower()
+        if _host_in_allowlist(host, self._allow):
+            await route.fallback()
+            return
+        self._scope_blocks = (self._scope_blocks + [{"from": src, "to": req.url, "host": host}])[-100:]
+        self.events.emit("navigation_blocked", **{"from": src, "to": req.url, "host": host})
+        await route.abort("blockedbyclient")
 
     def deny_hosts(self, check):
         """Never contact hosts for which ``check(host)`` is true, from any tab, worker or socket.

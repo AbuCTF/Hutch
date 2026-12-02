@@ -351,3 +351,54 @@ async def test_click_follows_an_agent_opened_tab(tmp_path, site):
         await s.click("#go", wait_after=None)
         await asyncio.sleep(0.4)  # let the new tab open, be adopted, and load
         assert (await s.evaluate("location.href")).endswith("newtab_child.html")
+
+
+def test_host_in_allowlist_wildcard_vs_apex():
+    from hutch.session import _host_in_allowlist
+    assert _host_in_allowlist("sub.example.com", ["*.example.com"])
+    assert _host_in_allowlist("a.b.example.com", ["*.example.com"])
+    assert not _host_in_allowlist("example.com", ["*.example.com"])    # apex NOT matched by a wildcard
+    assert _host_in_allowlist("example.com", ["example.com"])           # apex matched by an exact entry
+    assert not _host_in_allowlist("evil.com", ["example.com"])
+    assert not _host_in_allowlist("notexample.com", ["*.example.com"])  # suffix must be a dotted boundary
+    assert _host_in_allowlist("API.Example.com", ["*.example.com"])     # case-insensitive
+
+
+@pytest.mark.asyncio
+async def test_document_guard_blocks_an_offsite_redirect(tmp_path):
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/bounce":  # 302 to the off-allowlist host (127.0.0.1)
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/offsite.html")
+                self.end_headers()
+            else:
+                body = b"<h1>offsite</h1>" if self.path == "/offsite.html" else b"<h1>onsite</h1>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    try:
+        async with Pool(base_dir=str(tmp_path)) as p:
+            s = await p.create("dg", headless=True)
+            await s.set_allow("localhost")  # only localhost allowed; 127.0.0.1 is off-list
+            await s.goto(f"http://localhost:{port}/onsite.html")
+            try:
+                await s.goto(f"http://localhost:{port}/bounce")  # 302 -> 127.0.0.1 -> blocked
+            except Exception:
+                pass
+            blocks = s.scope_blocks()
+            assert any(b["host"] == "127.0.0.1" and b["to"].endswith("offsite.html") for b in blocks)
+            assert "127.0.0.1" not in (await s.evaluate("location.hostname"))  # never landed off-scope
+    finally:
+        srv.shutdown()
