@@ -740,3 +740,23 @@ async def test_coord_point_confirms_the_centre_and_detects_an_overlay(tmp_path, 
         assert clear["hit"] is True  # centre now lands on the button -> confirmed
         await s.click("#b")
         assert await s.evaluate("window.__c") == 1  # single coordinate dispatch fired the handler once
+
+
+@pytest.mark.asyncio
+async def test_capture_failure_masks_the_submitted_password_and_stays_capped(tmp_path, site):
+    # the wall-capture bundle must never leak a credential and must stay cheap in a worker's context
+    import json
+    from hutch import secrets as _secrets
+    _secrets.set_secret("pw", "STOREDPW123", ["localhost"])
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("wc", headless=True)
+        await s.goto(site + "submit_form.html")
+        await s.click("#go")
+        await asyncio.sleep(0.5)  # let the POST be captured
+        bundle = await s.capture_failure()
+        blob = json.dumps(bundle)
+        assert "STOREDPW123" not in blob  # the stored password never surfaces
+        assert bundle["submit"]["method"] == "POST" and "[masked]" in bundle["submit"]["req_body"]
+        assert "cookie" not in {k.lower() for k in bundle["submit"]["req_headers"]}  # no credential headers
+        assert any("CAPTCHA" in t for t in bundle["toasts"])  # the inline error is surfaced for diagnosis
+        assert len(blob) <= 4096  # capped

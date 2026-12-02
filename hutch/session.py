@@ -408,6 +408,49 @@ _NATIVE_SET_JS = (
     " e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); }"
 )
 
+# visible toast / inline-error text, for diagnosing why a signup step failed
+_TOAST_JS = """() => {
+  const sel = '[data-sonner-toast],[role="alert"],[role="status"],.Toastify__toast,.toast,[class*="toast" i]';
+  const seen = new Set(), out = [];
+  for (const n of document.querySelectorAll(sel)) {
+    const t = ((n.innerText || n.textContent) || '').trim();
+    if (t && t.length <= 300 && !seen.has(t)) { seen.add(t); out.push(t); }
+    if (out.length >= 5) break;
+  }
+  return out;
+}"""
+
+# a diagnostic bundle must never carry a credential: drop these headers and any token-like-named one
+_BUNDLE_HEADER_DENY = ("cookie", "set-cookie", "authorization", "proxy-authorization")
+_BUNDLE_TOKENISH_HEADER = re.compile(r"(?i)(token|auth|bearer|api[-_]?key|secret|credential|csrf|xsrf|session)")
+# mask the value of a sensitive-named form field whether or not it is a stored secret
+_BUNDLE_SECRET_JSON = re.compile(r'(?i)("(?:password|passwd|pwd|otp|token|secret|cvv|code)"\s*:\s*)"[^"]*"')
+_BUNDLE_SECRET_FORM = re.compile(r'(?i)(\b(?:password|passwd|pwd|otp|token|secret|cvv|code)=)[^&\s"]*')
+# response headers that name a challenge vendor -- surfaced as a short signal, never a raw token
+_BUNDLE_VENDORS = {
+    "x-amzn-waf-action": "awswaf", "cf-mitigated": "cloudflare", "cf-chl-bypass": "turnstile",
+    "x-datadome": "datadome", "x-dd-b": "datadome", "x-kpsdk-ct": "kasada", "x-kpsdk-cd": "kasada",
+}
+
+
+def _bundle_safe_headers(h):
+    """Drop cookies, auth and any token-like-named header before a header map enters a diagnostic bundle."""
+    out = {}
+    for k, v in (h or {}).items():
+        kl = str(k).lower()
+        if kl in _BUNDLE_HEADER_DENY or _BUNDLE_TOKENISH_HEADER.search(kl):
+            continue
+        out[k] = str(v)[:200]
+    return out
+
+
+def _bundle_mask_fields(body):
+    """Mask the values of sensitive-named fields (password/otp/code/token/...) in a urlencoded or JSON body,
+    whether or not they are stored secrets. Works on the raw string so it covers both encodings."""
+    if not body:
+        return body
+    return _BUNDLE_SECRET_FORM.sub(r"\1[masked]", _BUNDLE_SECRET_JSON.sub(r'\1"[masked]"', body))
+
 
 def _is_disconnect(exc):
     """Return True if exc signals a dead page/context/browser."""
@@ -2699,6 +2742,70 @@ class Session:
             "headers": dict(req.headers),
             "post_data": req.post_data,
         }
+
+    async def capture_failure(self, *, limit=4096):
+        """A compact, redacted diagnostic for a failed signup step -- enough to tell a captcha from a score
+        gate, a validation error, a rate limit or a vendor block, and cheap in a worker's context (capped
+        ~``limit`` bytes). Returns the current url/title, any visible toast text, the most recent app submit
+        (status + masked req/resp bodies, with no cookie/auth/token headers), and challenge-vendor signals.
+        Never carries a credential: sensitive headers are dropped, password/otp/code/token fields are masked
+        whether or not they are stored secrets, and every string goes through redact()."""
+        page = self._active_page()
+        if page is None:
+            return {}
+        out = {}
+        try:
+            out["url"] = page.url
+            out["title"] = self.redact((await page.title())[:120])
+        except Exception:
+            pass
+        try:
+            out["toasts"] = [self.redact(t) for t in (await page.evaluate(_TOAST_JS))[:5]]
+        except Exception:
+            out["toasts"] = []
+        entries = list(self.context.network.all()) if self.context else []
+        submit = next((e for e in reversed(entries)
+                       if e.resource_type in ("xhr", "fetch") and e.method in ("POST", "PUT", "PATCH")), None)
+        if submit is None:
+            submit = next((e for e in reversed(entries)
+                           if e.resource_type in ("xhr", "fetch") and (e.status or 0) >= 400), None)
+        if submit is not None:
+            out["submit"] = {
+                "url": submit.url,
+                "method": submit.method,
+                "status": submit.status,
+                "req_headers": _bundle_safe_headers(submit.request_headers),
+                "resp_headers": _bundle_safe_headers(submit.response_headers),
+                "req_body": self.redact(_bundle_mask_fields((submit.request_body or "")[:1024])),
+                "resp_body": self.redact(_bundle_mask_fields((submit.response_body or "")[:1024])),
+            }
+        vendor = {}
+        for e in entries[-40:]:
+            for k, v in (e.response_headers or {}).items():
+                label = _BUNDLE_VENDORS.get(str(k).lower())
+                if label and label not in vendor:
+                    vendor[label] = (str(v)[:40] or "present")
+        if vendor:
+            out["vendor"] = vendor
+        return self._clamp_bundle(out, limit)
+
+    @staticmethod
+    def _clamp_bundle(out, limit):
+        """Keep the bundle under ``limit`` bytes: trim the response then request body, then drop headers,
+        then shorten the toast list -- the heaviest, least-essential parts go first."""
+        if len(json.dumps(out, default=str)) <= limit:
+            return out
+        sub = out.get("submit") or {}
+        for key in ("resp_body", "req_body"):
+            if sub.get(key):
+                sub[key] = sub[key][:256]
+                if len(json.dumps(out, default=str)) <= limit:
+                    return out
+        sub.pop("req_headers", None)
+        sub.pop("resp_headers", None)
+        if len(json.dumps(out, default=str)) > limit:
+            out["toasts"] = out.get("toasts", [])[:2]
+        return out
 
     # --- popup / new tab handling ---
 
