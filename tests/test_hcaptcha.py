@@ -1,0 +1,158 @@
+import asyncio
+import base64
+import io
+import json
+import random
+
+import pytest
+
+from hutch import challenge, hcaptcha
+
+np = pytest.importorskip("numpy")
+from PIL import Image  # noqa: E402
+
+from hutch.vision import cv  # noqa: E402
+
+OUTER = {"x": 100, "y": 50, "width": 500, "height": 470}
+FRAME = {"id": "f1", "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=challenge",
+         "key": 1}
+
+
+def _drag_view():
+    a = np.full((470, 500, 3), (150, 90, 60), "uint8")
+    a[155:175, 40:100] = cv.BADGE
+    a[160:168, 60:88] = 245
+    return Image.fromarray(a)
+
+
+def _grid_view():
+    return Image.fromarray(np.full((470, 500, 3), 200, "uint8"))
+
+
+class Challenge(challenge.Surface):
+    """An open hCaptcha frame: DOM answers from ``dom``, pixels from ``view``, and it closes after Submit."""
+
+    def __init__(self, view, prompt, tiles=None, submit=(380, 400, 100, 40)):
+        self.view, self.prompt, self.tiles, self.submit = view, prompt, tiles or [], submit
+        self.open, self.events, self.frame_calls = True, [], []
+
+    async def send(self, method, params=None):
+        params = params or {}
+        if method == "Input.dispatchMouseEvent":
+            self.events.append(params)
+            x, y, w, h = self.submit
+            ox, oy = OUTER["x"], OUTER["y"]
+            if params["type"] == "mouseReleased" and x + ox <= params["x"] <= x + ox + w and y + oy <= params["y"] <= y + oy + h:
+                self.open = False
+        if method == "Page.captureScreenshot":
+            out = io.BytesIO()
+            self.view.save(out, "PNG")
+            return {"data": base64.b64encode(out.getvalue()).decode()}
+        if method == "DOM.getFrameOwner":
+            return {"backendNodeId": 7}
+        if method == "DOM.getBoxModel":
+            b = OUTER
+            q = [b["x"], b["y"], b["x"] + b["width"], b["y"], b["x"] + b["width"], b["y"] + b["height"], b["x"], b["y"] + b["height"]]
+            return {"model": {"content": q}}
+        if method == "Runtime.evaluate":
+            return {"result": {"value": [1280, 720]}}
+        return {}
+
+    async def evaluate(self, expression):
+        return [1280, 720]
+
+    async def child_frames(self):
+        return [FRAME] if self.open else []
+
+    async def frame_send(self, frame):
+        async def send(method, params=None):
+            params = params or {}
+            self.frame_calls.append(method)
+            sel = params.get("selector", "")
+            if method == "DOM.getDocument":
+                return {"root": {"nodeId": 1}}
+            if method == "DOM.querySelector":
+                return {"nodeId": {".prompt-text": 2, ".button-submit": 3}.get(sel, 0)}
+            if method == "DOM.querySelectorAll":
+                return {"nodeIds": list(range(100, 100 + len(self.tiles))) if sel == "div.task" else []}
+            if method == "DOM.getOuterHTML":
+                return {"outerHTML": f"<div class='prompt-text'><span>{self.prompt}</span></div>"}
+            if method == "DOM.getBoxModel":
+                x, y, w, h = self.submit if params["nodeId"] == 3 else self.tiles[params["nodeId"] - 100]
+                return {"model": {"content": [x, y, x + w, y, x + w, y + h, x, y + h]}}
+            return {}
+        return send
+
+
+@pytest.fixture(autouse=True)
+def fast(monkeypatch):
+    real = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda *_: real(0))
+    monkeypatch.setattr(hcaptcha, "_local", lambda page: None)
+
+
+def _solver(answer, seen):
+    async def solver(task):
+        seen.append(task)
+        return answer
+    return solver
+
+
+@pytest.mark.asyncio
+async def test_drag_page_goes_to_the_solver_and_is_dragged_with_the_button_held(tmp_path):
+    surf, seen = Challenge(_drag_view(), "Please drag the screw to the empty joint"), []
+    pointer = challenge.Pointer(surf, random.Random(3))
+    out = await hcaptcha.solve(surf, pointer, _solver({"drags": [[70, 175, 250, 300]]}, seen), "https://x/", root=str(tmp_path))
+    assert out["solved"] and out["pages"] == 1 and out["fallbacks"] == 1 and out["local"] == 0
+    task = seen[0]
+    assert task["kind"] == "image" and task["mode"] == "drag" and task["family"] == "screw"
+    assert task["prompt"] == "Please drag the screw to the empty joint"
+    kinds = [e["type"] for e in surf.events]
+    down = kinds.index("mousePressed")
+    assert surf.events[down]["x"] == 170 and surf.events[down]["y"] == 225
+    held = [e for e in surf.events[down + 1:kinds.index("mouseReleased")] if e["type"] == "mouseMoved"]
+    assert held and all(e["buttons"] == 1 for e in held)
+    dropped = next(e for e in surf.events if e["type"] == "mouseReleased")
+    assert (dropped["x"], dropped["y"]) == (350, 350)
+    assert not any(m.startswith("Runtime.") for m in surf.frame_calls)
+
+
+@pytest.mark.asyncio
+async def test_binary_page_clicks_tiles_then_submit_and_records_the_corpus(tmp_path):
+    tiles = [(20 + 100 * (i % 3), 130 + 100 * (i // 3), 90, 90) for i in range(9)]
+    surf, seen = Challenge(_grid_view(), "Select vehicles that could be towed by this one", tiles), []
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
+                               _solver({"cells": [1, 9]}, seen), root=str(tmp_path))
+    assert out["solved"] and seen[0]["mode"] == "grid" and seen[0]["rows"] == 3
+    pressed = [(e["x"] - 100, e["y"] - 50) for e in surf.events if e["type"] == "mousePressed"]
+    assert len(pressed) == 3
+    assert 20 <= pressed[0][0] <= 110 and 130 <= pressed[0][1] <= 220
+    assert 220 <= pressed[1][0] <= 310 and 330 <= pressed[1][1] <= 420
+    meta = json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())
+    assert meta["outcome"] == "pass" and meta["source"] == "llm" and meta["family"] == "vehicles"
+    assert meta["answer"] == {"cells": [1, 9]} and meta["type"] == "binary"
+
+
+@pytest.mark.asyncio
+async def test_an_answer_outside_the_view_is_never_clicked(tmp_path):
+    surf = Challenge(_drag_view(), "Please drag the screw to the empty joint")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
+                               _solver({"drags": [[70, 175, 900, 300]]}, []), root=str(tmp_path))
+    assert not out["solved"] and not [e for e in surf.events if e["type"] == "mousePressed"]
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_local_answer_spends_no_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(hcaptcha, "_local", lambda page: {"drags": [[70, 175, 250, 300]], "confidence": 0.9})
+    surf, seen = Challenge(_drag_view(), "Please drag the screw to the empty joint"), []
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({}, seen), root=str(tmp_path))
+    assert out["solved"] and out["local"] == 1 and out["fallbacks"] == 0 and not seen
+    assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["source"] == "local"
+
+
+@pytest.mark.asyncio
+async def test_no_challenge_frame_means_nothing_to_solve(tmp_path):
+    surf = Challenge(_drag_view(), "x")
+    surf.open = False
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), None, root=str(tmp_path))
+    assert not out["solved"] and out["pages"] == 0
