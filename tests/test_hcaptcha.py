@@ -303,3 +303,24 @@ async def test_a_token_after_the_checkbox_without_a_challenge_is_a_passive_pass(
     surf = Passive(_drag_view(), "x")
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), None, root=str(tmp_path))
     assert out["solved"] and out["reason"] == "passed passively" and out["pages"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_vanishes_mid_read_is_read_again(tmp_path):
+    class Flaky(Challenge):
+        failed = False
+
+        async def frame_send(self, frame):
+            send = await super().frame_send(frame)
+
+            async def wrapped(method, params=None):
+                if method == "DOM.getOuterHTML" and not self.failed:
+                    self.failed = True
+                    raise RuntimeError("Could not find node with given id")
+                return await send(method, params)
+            return wrapped
+
+    surf = Flaky(_drag_view(), "Please drag the screw to the empty joint")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
+                               _solver({"drags": [[70, 175, 250, 300]]}, []), root=str(tmp_path))
+    assert out["solved"] and out["pages"] == 1

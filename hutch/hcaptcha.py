@@ -186,6 +186,17 @@ async def read(surf, frame, outer):
     return page
 
 
+async def read_stable(surf, frame, outer, tries=4):
+    """:func:`read`, tried again when the frame redraws mid-read and a DOM node disappears."""
+    for attempt in range(tries):
+        try:
+            return await read(surf, frame, outer)
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            await asyncio.sleep(0.6)
+
+
 def _blank(page):
     """Whether the page has not drawn yet: a flat canvas, or a tile grid with an empty tile."""
     import numpy as np
@@ -360,12 +371,16 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
                     outcome["checkbox"] = trace
                     outcome["token"] = token
             break
-        page = await read(surf, frame, outer)
+        try:
+            page = await read_stable(surf, frame, outer)
+        except Exception:
+            outcome = {"solved": False, "reason": "challenge page unreadable"}
+            break
         for _ in range(8):
             if not _blank(page):
                 break
             await asyncio.sleep(0.7)
-            page = await read(surf, frame, outer)
+            page = await read_stable(surf, frame, outer)
         else:
             outcome = {"solved": False, "reason": "challenge never drew"}
             break
