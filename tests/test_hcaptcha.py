@@ -256,3 +256,16 @@ async def test_an_animated_family_records_frames_and_sends_the_trail(tmp_path):
                                root=str(tmp_path))
     assert "Red rings" in seen[0]["hint"]
     assert len(list(next(tmp_path.glob("live-*")).glob("frames/*.png"))) == 8
+
+
+@pytest.mark.asyncio
+async def test_a_tile_grid_with_an_unloaded_tile_is_not_answered(tmp_path):
+    view = _grid_view()
+    a = np.asarray(view).copy()
+    a[130:220, 20:110] = 245
+    tiles = [(20 + 100 * (i % 3), 130 + 100 * (i // 3), 90, 90) for i in range(9)]
+    seen = []
+    surf = Challenge(Image.fromarray(a), "Find everything you take camping", tiles)
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"cells": [1]}, seen),
+                               root=str(tmp_path))
+    assert out["reason"] == "challenge never drew" and not seen

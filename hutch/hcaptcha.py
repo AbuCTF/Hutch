@@ -181,10 +181,15 @@ async def read(surf, frame, outer):
 
 
 def _blank(page):
-    """Whether the page's canvas has not drawn yet: one flat colour."""
+    """Whether the page has not drawn yet: a flat canvas, or a tile grid with an empty tile."""
     import numpy as np
-    x, y, w, h = _work_box(page)
-    return float(np.asarray(page["image"].crop((x, y, x + w, y + h)).convert("L"), float).std()) < 4
+
+    def flat(x, y, w, h):
+        return float(np.asarray(page["image"].crop((x, y, x + w, y + h)).convert("L"), float).std()) < 4
+
+    if page["tiles"]:
+        return any(flat(*t) for t in page["tiles"])
+    return flat(*_work_box(page))
 
 
 def _kind(page):
