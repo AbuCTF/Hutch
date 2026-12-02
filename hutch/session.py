@@ -3453,9 +3453,34 @@ class Session:
         return {"allow": items, "active": bool(items and self._context)}
 
     def scope_blocks(self):
-        """The recent top-level navigations the allowlist refused, each ``{from, to, host}`` -- the scope
-        gate's refusal log."""
-        return list(self._scope_blocks)
+        """The recent top-level navigations the allowlist refused, each ``{from, to, host, at}`` -- the
+        scope gate's refusal log, persisted on disk so a later ``hutch call`` process reads what was blocked
+        (the block happens in one process, the worker reads it in another)."""
+        try:
+            with open(self._blocks_file()) as f:
+                return json.load(f)
+        except Exception:
+            return list(self._scope_blocks)
+
+    def _blocks_file(self):
+        return os.path.join(self.profile_dir, "hutch_scope_blocks.json")
+
+    def _record_block(self, src, to, host):
+        """Record a guard refusal (request route, redirect, or popup/new-tab) with the full target URL,
+        in memory and on disk, and emit the event."""
+        entry = {"from": src or "", "to": to, "host": host, "at": time.time()}
+        self._scope_blocks = (self._scope_blocks + [entry])[-100:]
+        self.events.emit("navigation_blocked", **{"from": entry["from"], "to": to, "host": host})
+        with contextlib.suppress(Exception):
+            log = []
+            with contextlib.suppress(Exception):
+                with open(self._blocks_file()) as f:
+                    log = json.load(f)
+            log = (log + [entry])[-100:]
+            tmp = self._blocks_file() + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(log, f)
+            os.replace(tmp, self._blocks_file())
 
     async def _install_doc_guard(self):
         if self._doc_guard_on is not self._context:
@@ -3493,10 +3518,7 @@ class Session:
                     target = urllib.parse.urljoin(event["request"]["url"], loc)
                     host = (urllib.parse.urlparse(target).hostname or "").lower()
                     if not _host_in_allowlist(host, self._allow):
-                        self._scope_blocks = (self._scope_blocks
-                                              + [{"from": event["request"]["url"], "to": target, "host": host}])[-100:]
-                        self.events.emit("navigation_blocked",
-                                         **{"from": event["request"]["url"], "to": target, "host": host})
+                        self._record_block(event["request"]["url"], target, host)
                         with contextlib.suppress(*_driver.ERRORS):
                             await cdp.send("Fetch.fulfillRequest", {
                                 "requestId": rid, "responseCode": 204,
@@ -3529,8 +3551,7 @@ class Session:
         if _host_in_allowlist(host, self._allow):
             await route.fallback()
             return
-        self._scope_blocks = (self._scope_blocks + [{"from": src, "to": req.url, "host": host}])[-100:]
-        self.events.emit("navigation_blocked", **{"from": src, "to": req.url, "host": host})
+        self._record_block(src, req.url, host)
         await route.abort("blockedbyclient")
 
     def deny_hosts(self, check):

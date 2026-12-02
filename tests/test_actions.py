@@ -484,3 +484,49 @@ async def test_document_guard_blocks_an_offsite_redirect(tmp_path):
             assert "127.0.0.1" not in (await s.evaluate("location.hostname"))  # never landed off-scope
     finally:
         srv.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_doc_guard_mid_label_glob_allows_and_logs_blocks_to_disk(tmp_path):
+    # the hubspot field case: app*.hubspot.com must ALLOW app.hubspot.com (not a false block), and an
+    # off-list host must be blocked AND logged to disk so a separate hutch call process can read it
+    from hutch.session import Session
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("hg", headless=True)
+        await s.set_allow("api.hubspot.com, app*.hubspot.com")  # intentionally no *.hubspot.com
+
+        def mock_route(url):
+            box = {"v": None}
+
+            class _Frame:
+                parent_frame = None
+                url = ""
+
+            class _Req:
+                resource_type = "document"
+                frame = _Frame()
+
+            class R:
+                request = _Req()
+
+                async def fallback(self):
+                    box["v"] = "allow"
+
+                async def abort(self, *a):
+                    box["v"] = "block"
+
+            R.request.url = url
+            return R(), box
+
+        r, box = mock_route("https://app.hubspot.com/login")
+        await s._doc_guard_route(r)
+        assert box["v"] == "allow"  # app.hubspot.com matches app*.hubspot.com -- NOT a false block
+
+        r, box = mock_route("https://login.hubspot-sso.example/oauth")
+        await s._doc_guard_route(r)
+        assert box["v"] == "block"  # off-list host refused
+
+        assert any(b["host"] == "login.hubspot-sso.example" for b in s.scope_blocks())
+        # cross-process: a fresh Session on the same profile reads the refusal log from disk
+        s2 = Session.from_profile_dir(s.profile_dir)
+        assert any(b["host"] == "login.hubspot-sso.example" for b in s2.scope_blocks())
