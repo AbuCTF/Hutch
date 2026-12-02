@@ -240,7 +240,8 @@ def test_image_solver_error_stops_the_round():
     assert surf.presses == []
 
 
-def test_hutch_solver_command_reads_json_on_stdin_and_returns_its_json(monkeypatch):
+def test_hutch_solver_command_reads_json_on_stdin_and_returns_its_json(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUTCH_CONFIG", str(tmp_path / "config.json"))  # isolate from a user-configured solver
     echo = 'import json,sys; t=json.load(sys.stdin); print(json.dumps({"token": "tok-" + t["sitekey"]}))'
     monkeypatch.setenv("HUTCH_SOLVER", f"{sys.executable} -c '{echo}'")
     out = asyncio.run(_command_solver()({"kind": "turnstile", "sitekey": "0xABC"}))
