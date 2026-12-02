@@ -343,3 +343,20 @@ async def test_a_banner_over_an_empty_canvas_is_not_answered_and_a_failed_page_i
                                root=str(tmp_path))
     assert out["reason"] == "solver gave no usable answer"
     assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["answer"] == {}
+
+
+@pytest.mark.asyncio
+async def test_a_drag_page_waits_for_its_pieces_but_still_answers_when_none_show(tmp_path, monkeypatch):
+    reads = []
+    real = hcaptcha.read
+
+    async def counting(*a, **k):
+        reads.append(1)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(hcaptcha, "read", counting)
+    seen = []
+    surf = Challenge(_grid_view(), "Please drag the square to the loop that is closed")
+    await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"drags": [[50, 50, 200, 200]]}, seen),
+                         root=str(tmp_path))
+    assert seen and len(reads) >= 6

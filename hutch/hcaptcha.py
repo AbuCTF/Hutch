@@ -211,6 +211,12 @@ async def read_stable(surf, frame, outer, tries=4):
             await asyncio.sleep(0.6)
 
 
+def _pieceless(page):
+    """A drag page whose movable pieces have not drawn yet: no "+ Move" pill anywhere."""
+    from hutch.vision import cv
+    return page["type"] == "drag" and not cv.badges(page["image"])
+
+
 def _blank(page):
     """Whether the page has not drawn yet: a flat canvas, or a tile grid with an empty tile."""
     import numpy as np
@@ -343,7 +349,7 @@ async def _settled(surf, before, wait=6.0):
         if frame is None:
             return "gone"
         try:
-            page = await read(surf, frame, outer)
+            page = await asyncio.wait_for(read(surf, frame, outer), 4)
         except Exception:
             continue
         if page["prompt"] != before["prompt"] or page["image"].tobytes() != before["image"].tobytes():
@@ -406,8 +412,8 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
         except Exception:
             outcome = {"solved": False, "reason": "challenge page unreadable"}
             break
-        for _ in range(8):
-            if not _blank(page):
+        for attempt in range(8):
+            if not _blank(page) and not (attempt < 5 and _pieceless(page)):
                 break
             await asyncio.sleep(0.7)
             page = await read_stable(surf, frame, outer)
