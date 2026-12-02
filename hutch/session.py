@@ -1962,7 +1962,12 @@ class Session:
         leaks a secret even on a site that shows its password field (a 'show password' toggle). Reversed by
         ``_unmask_secrets``; the pair wraps every screenshot unless the caller opts out.
         """
-        arg = {"mode": "mask", "secrets": [v for v in self._masked if v]}
+        values = set(v for v in self._masked if v)
+        with contextlib.suppress(Exception):
+            # load secrets bound to this page from the on-disk store, so a screenshot in a different process
+            # from the fill still blurs the field (self._masked does not cross hutch call processes)
+            values.update(v for v in _secrets.values_for(page.url) if v)
+        arg = {"mode": "mask", "secrets": list(values)}
         for frame in page.frames[:20]:
             with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
                 await asyncio.wait_for(frame.evaluate(_MASKED_JS, arg), _FRAME_EVAL_TIMEOUT)

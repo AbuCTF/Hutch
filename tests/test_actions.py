@@ -342,6 +342,71 @@ async def test_screenshot_masks_a_secret_filled_reformatting_field(tmp_path, sit
 
 
 @pytest.mark.asyncio
+async def test_screenshot_masks_from_disk_without_in_process_state(tmp_path, site, monkeypatch):
+    # a separate hutch call process does the fill and the screenshot, so self._masked is empty at screenshot
+    # time; the blur must come from the on-disk secret store, not in-process memory
+    monkeypatch.setenv("HUTCH_SECRETS", str(tmp_path / "secrets.json"))
+    from hutch import secrets as _secrets
+    _secrets.set_secret("phone_pii", "919876543210", ["localhost"])
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("sd", headless=True)
+        await s.goto(site + "secret_field.html")
+        await s.fill("#phone", "{{phone_pii}}")
+        s._masked.clear()  # simulate the fresh screenshot process: no in-process secret memory
+        masked = await s.screenshot()
+        plain = await s.screenshot(mask_secrets=False)
+        assert masked != plain  # still blurred, from the on-disk store
+
+
+def test_screenshot_blurs_a_secret_across_two_cli_processes(tmp_path, monkeypatch):
+    # the regression that would have caught the live miss: fill in ONE hutch call process, screenshot in
+    # ANOTHER, and the secret-filled field must still be blurred -- the blur cannot depend on in-process state
+    import subprocess
+    import sys
+    import threading
+    import http.server
+
+    secrets_file = str(tmp_path / "secrets.json")
+    monkeypatch.setenv("HUTCH_SECRETS", secrets_file)
+    from hutch import secrets as _secrets
+    _secrets.set_secret("phone_pii", "919876543210", ["localhost"])
+
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=_FIX)
+    handler.log_message = lambda *a: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+
+    worktree = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = {**os.environ, "PYTHONPATH": worktree, "HUTCH_SECRETS": secrets_file}
+    base = str(tmp_path / "profiles")
+    name = "xproc"
+    masked, plain = str(tmp_path / "masked.png"), str(tmp_path / "plain.png")
+
+    def hutch(*a, timeout=120):
+        r = subprocess.run([sys.executable, "-m", "hutch.cli", "--base-dir", base, *a],
+                           env=env, capture_output=True, text=True, timeout=timeout)
+        assert r.returncode == 0, f"hutch {a}: {r.stderr[-400:]}"
+        return r
+
+    try:
+        hutch("create", name)                                                      # create the persistent profile
+        hutch("call", name, "goto", f"http://localhost:{port}/secret_field.html")  # process: auto-launch + nav
+        hutch("call", name, "fill", "#phone", "{{phone_pii}}")                      # process 2: the FILL
+        hutch("screenshot", name, masked)                                          # process 3: the SCREENSHOT
+        hutch("screenshot", name, plain, "--reveal-secrets")                       # reference, unmasked
+        with open(masked, "rb") as f:
+            mb = f.read()
+        with open(plain, "rb") as f:
+            pb = f.read()
+        assert mb and pb and mb != pb  # blurred only in the masked shot, though fill and screenshot were separate processes
+    finally:
+        subprocess.run([sys.executable, "-m", "hutch.cli", "--base-dir", base, "destroy", name],
+                       env=env, capture_output=True, text=True, timeout=60)
+        srv.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_click_follows_an_agent_opened_tab(tmp_path, site):
     # a verify link (target=_blank rel=noopener) fires the context 'page' event but not 'popup'; the agent's
     # click should still move focus to the opened tab, not leave it stranded on the opener

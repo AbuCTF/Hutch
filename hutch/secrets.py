@@ -216,6 +216,29 @@ def placeholder_for(value):
     return None
 
 
+def values_for(url):
+    """Sensitive strings to redact from a screenshot of ``url``: the stored value of each secret whose
+    domains allow the page (a password, a phone, or a totp seed), plus a totp secret's current codes. Read
+    fresh from disk each call, so a screenshot taken in a different process from the fill still masks the
+    field -- the in-process masked set does not cross ``hutch call`` process boundaries."""
+    out = []
+    now = time.time()
+    for name, entry in _load().items():
+        if name in _RESERVED or not isinstance(entry, dict):
+            continue
+        if not _allowed(entry.get("domains"), url):
+            continue
+        val = entry.get("value")
+        if val:
+            out.append(val)
+        if entry.get("kind") == "totp":
+            period = entry.get("period", 30)
+            for code in (totp(entry, now), totp(entry, now - period)):
+                if code:
+                    out.append(code)
+    return out
+
+
 _CREDENTIAL_KEY = re.compile(r"(?:api[_-]?key|apikey|secret|passw(?:or)?d|pwd|token|bearer|private[_-]?key|"
                              r"authorization|cookie|session[_-]?id|sessionid|sid)$", re.IGNORECASE)
 
