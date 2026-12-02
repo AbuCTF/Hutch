@@ -186,3 +186,25 @@ def test_live_prompt_variants_route_to_their_family():
     assert vision.route("Find everything you take camping")["name"] == "camping"
     assert vision.route("Please drag the square to the loop that is closed")["name"] == "loop-square"
     assert vision.route("Click the flower the bee never lands on")["animated"]
+
+
+def _meadow(bee):
+    from PIL import Image
+    import numpy as np
+    a = np.full((330, 500, 3), 130, "uint8")
+    for x, y, c in ((60, 60, (230, 40, 150)), (300, 80, (240, 120, 20)), (200, 220, (220, 30, 30))):
+        a[y:y + 50, x:x + 50] = c
+    x, y = bee
+    a[y:y + 12, x:x + 16] = (10, 10, 10)
+    return Image.fromarray(a)
+
+
+def test_untouched_flower_is_the_one_the_bee_never_visits():
+    from hutch.vision import skills
+    frames = [_meadow(b) for b in [(70, 70), (200, 140), (310, 90), (74, 72), (312, 92), (200, 140)]]
+    page = {"frames": frames, "canvas": [0, 0, 500, 330], "prompt": "Click the flower the bee never lands on"}
+    got = skills.untouched(page, {})
+    assert got and 190 <= got["points"][0][0] <= 260 and 220 <= got["points"][0][1] <= 270
+    frames = [_meadow(b) for b in [(70, 70), (310, 90), (210, 230), (74, 72)]]
+    assert skills.untouched({**page, "frames": frames}, {}) is None
+    assert skills.untouched({**page, "frames": None}, {}) is None

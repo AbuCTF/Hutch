@@ -192,9 +192,14 @@ def _blank(page):
     return flat(*_work_box(page))
 
 
+_DRAG = re.compile(r"^\W*(please\s+)?(drag|move|place)\b", re.I)
+
+
 def _kind(page):
     if page["tiles"]:
         return "binary"
+    if _DRAG.match(page["prompt"]):
+        return "drag"
     from hutch.vision import cv
     return "drag" if cv.badges(page["image"]) else "area"
 

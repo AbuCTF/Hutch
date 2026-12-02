@@ -46,14 +46,33 @@ def labels(page, family):
             "confidence": confidence}
 
 
-HANDLERS = {"labels": labels}
+def untouched(page, family, margin=14):
+    """Animated 'the flower the bee never lands on': flowers are the static coloured blobs of the median frame,
+    the bee is what moves. Answers only when exactly one of at least three flowers was never visited."""
+    frames = page.get("frames")
+    if not frames:
+        return None
+    x, y, w, h = page["canvas"]
+    crops = [f.crop((x, y, x + w, y + h)) for f in frames]
+    flowers = cv.blobs(Image.fromarray(np.median(np.stack([np.asarray(c) for c in crops]), axis=0).astype("uint8")))
+    spots = [s for frame in cv.motion(crops) for s in frame]
+    seen = [b for b in flowers if any(b[0] - margin <= sx <= b[0] + b[2] + margin
+                                      and b[1] - margin <= sy <= b[1] + b[3] + margin for sx, sy in spots)]
+    left = [b for b in flowers if b not in seen]
+    if len(flowers) < 3 or len(left) != 1 or not seen:
+        return None
+    bx, by, bw, bh = left[0]
+    return {"points": [[x + bx + bw / 2, y + by + bh * 0.35]], "confidence": 0.9}
+
+
+HANDLERS = {"labels": labels, "untouched": untouched}
 
 
 def answer(page):
     """The handler's raw answer, ignoring the threshold (for calibration)."""
     family = vision.route(page["prompt"])
     handler = family and HANDLERS.get(family["handler"])
-    return handler(page, family) if handler and embed.ready() else None
+    return handler(page, family) if handler and (handler is untouched or embed.ready()) else None
 
 
 def solve(page):

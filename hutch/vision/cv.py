@@ -163,3 +163,17 @@ def trail(frames, radius=22):
                 seen.append((x, y))
                 draw.ellipse([x - radius, y - radius, x + radius, y + radius], outline=(255, 0, 0), width=3)
     return base, seen
+
+
+def blobs(img, sat=0.6, scale=2, min_area=40):
+    """Boxes ``[x, y, w, h]`` of strongly coloured objects (flowers on a grey marble), largest first; regions that
+    touch the image border (a coloured frame) are dropped."""
+    hsv = np.asarray(img.convert("HSV"), float) / 255
+    mask = (hsv[..., 1] > sat) & (hsv[..., 2] > 0.25)
+    small = Image.fromarray(mask[::scale, ::scale].astype(np.uint8) * 255)
+    small = small.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.MinFilter(3))
+    out = []
+    for x0, y0, x1, y1, area in components(np.asarray(small) > 0):
+        if area >= min_area and x0 > 1 and y0 > 1 and x1 < small.width - 1 and y1 < small.height - 1:
+            out.append((area, [x0 * scale, y0 * scale, (x1 - x0) * scale, (y1 - y0) * scale]))
+    return [box for _, box in sorted(out, key=lambda o: -o[0])]

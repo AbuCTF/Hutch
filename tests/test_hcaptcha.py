@@ -269,3 +269,10 @@ async def test_a_tile_grid_with_an_unloaded_tile_is_not_answered(tmp_path):
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"cells": [1]}, seen),
                                root=str(tmp_path))
     assert out["reason"] == "challenge never drew" and not seen
+
+
+def test_a_drag_prompt_is_a_drag_page_even_when_the_move_pills_are_hidden():
+    page = {"tiles": None, "prompt": "Please drag the square to the loop that is closed", "image": _grid_view()}
+    assert hcaptcha._kind(page) == "drag"
+    assert hcaptcha._kind({**page, "prompt": "Place the correct animal icon that fits the grid pattern"}) == "drag"
+    assert hcaptcha._kind({**page, "prompt": "Click the flower the bee never lands on"}) == "area"

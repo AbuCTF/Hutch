@@ -512,12 +512,13 @@ class Pointer:
         await self._event("mouseReleased", x, y, button="left", buttons=0, clickCount=1, force=0)
 
     async def drag(self, x1, y1, x2, y2, width=30.0):
-        """Pick up at ``(x1, y1)``, carry along a human path with the button held, drop at ``(x2, y2)``."""
+        """Pick up at ``(x1, y1)``, hold about a second so a locked piece unlocks, carry along a human path with the
+        button held, drop at ``(x2, y2)``."""
         rng = self.rng
         await self.move(x1, y1, width)
         await asyncio.sleep(rng.uniform(0.2, 0.5))
         await self._event("mousePressed", x1, y1, button="left", buttons=1, clickCount=1, force=HELD)
-        await asyncio.sleep(rng.uniform(0.12, 0.3))
+        await asyncio.sleep(rng.uniform(0.9, 1.3))
         for px, py, dt in _human.path((x1, y1), (x2, y2), target_width=width, rng=rng):
             await self._event("mouseMoved", px, py, button="left", buttons=1, force=HELD)
             await asyncio.sleep(dt)
