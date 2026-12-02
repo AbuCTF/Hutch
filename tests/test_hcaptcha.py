@@ -111,7 +111,8 @@ async def test_drag_page_goes_to_the_solver_and_is_dragged_with_the_button_held(
     down = kinds.index("mousePressed")
     assert surf.events[down]["x"] == 170 and surf.events[down]["y"] == 225
     held = [e for e in surf.events[down + 1:kinds.index("mouseReleased")] if e["type"] == "mouseMoved"]
-    assert held and all(e["buttons"] == 1 for e in held)
+    assert held and all(e["buttons"] == 1 and e["force"] == challenge.HELD for e in held)
+    assert surf.events[down]["force"] == challenge.HELD and surf.events[kinds.index("mouseReleased")]["force"] == 0
     dropped = next(e for e in surf.events if e["type"] == "mouseReleased")
     assert (dropped["x"], dropped["y"]) == (350, 350)
     assert not any(m.startswith("Runtime.") for m in surf.frame_calls)

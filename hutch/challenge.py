@@ -479,6 +479,9 @@ async def grid_open(surf):
     return box is not None
 
 
+HELD = 0.5  # the pressure a real mouse button reports while held
+
+
 class Pointer:
     """The pointer's last position, so successive moves start where the previous one ended."""
 
@@ -504,22 +507,22 @@ class Pointer:
         rng = self.rng
         await self.move(x, y, width)
         await asyncio.sleep(rng.uniform(0.25, 0.7))  # hover on the box before pressing
-        await self._event("mousePressed", x, y, button="left", buttons=1, clickCount=1)
+        await self._event("mousePressed", x, y, button="left", buttons=1, clickCount=1, force=HELD)
         await asyncio.sleep(rng.uniform(0.06, 0.14))
-        await self._event("mouseReleased", x, y, button="left", buttons=0, clickCount=1)
+        await self._event("mouseReleased", x, y, button="left", buttons=0, clickCount=1, force=0)
 
     async def drag(self, x1, y1, x2, y2, width=30.0):
         """Pick up at ``(x1, y1)``, carry along a human path with the button held, drop at ``(x2, y2)``."""
         rng = self.rng
         await self.move(x1, y1, width)
         await asyncio.sleep(rng.uniform(0.2, 0.5))
-        await self._event("mousePressed", x1, y1, button="left", buttons=1, clickCount=1)
+        await self._event("mousePressed", x1, y1, button="left", buttons=1, clickCount=1, force=HELD)
         await asyncio.sleep(rng.uniform(0.12, 0.3))
         for px, py, dt in _human.path((x1, y1), (x2, y2), target_width=width, rng=rng):
-            await self._event("mouseMoved", px, py, button="left", buttons=1)
+            await self._event("mouseMoved", px, py, button="left", buttons=1, force=HELD)
             await asyncio.sleep(dt)
         await asyncio.sleep(rng.uniform(0.1, 0.25))
-        await self._event("mouseReleased", x2, y2, button="left", buttons=0, clickCount=1)
+        await self._event("mouseReleased", x2, y2, button="left", buttons=0, clickCount=1, force=0)
         self.pos = (x2, y2)
 
 
