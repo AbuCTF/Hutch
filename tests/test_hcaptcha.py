@@ -106,6 +106,7 @@ async def test_drag_page_goes_to_the_solver_and_is_dragged_with_the_button_held(
     pointer = challenge.Pointer(surf, random.Random(3))
     out = await hcaptcha.solve(surf, pointer, _solver({"drags": [[70, 175, 250, 300]]}, seen), "https://x/", root=str(tmp_path))
     assert out["solved"] and out["pages"] == 1 and out["fallbacks"] == 1 and out["local"] == 0
+    assert set(out["timing"][0]) == {"read", "answer", "act", "settle"}
     task = seen[0]
     assert task["kind"] == "image" and task["mode"] == "drag" and task["family"] == "screw"
     assert task["prompt"] == "Please drag the screw to the empty joint"

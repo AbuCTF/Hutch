@@ -381,7 +381,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
                 "local": 0, "fallbacks": 0}
     from hutch import vision
 
-    history, used, local, trace = [], 0, 0, []
+    history, used, local, trace, timing = [], 0, 0, [], []
     session = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
     outcome = {"solved": False, "reason": "page budget exhausted"}
     for _ in range(pages):
@@ -399,6 +399,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
                     outcome["token"] = token
                     outcome["frames"] = [(f["url"][-40:], _rect(b)) for f, b in await _boxes(surf)]
             break
+        mark = time.monotonic()
         try:
             page = await read_stable(surf, frame, outer)
         except Exception:
@@ -418,6 +419,8 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             page["frames"] = await burst(surf, outer)
         answer = _local(page) if fam else None
         source = "local"
+        step = {"read": round(time.monotonic() - mark, 1)}
+        mark = time.monotonic()
         if answer:
             answer = _inside(answer, page["image"].size)
         if not answer:
@@ -433,8 +436,14 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
                 break
         local += source == "local"
         history.append((page, {k: v for k, v in answer.items() if k != "confidence"}, source, family))
+        step["answer"] = round(time.monotonic() - mark, 1)
+        mark = time.monotonic()
         await _act(surf, pointer, outer, page, answer)
+        step["act"] = round(time.monotonic() - mark, 1)
+        mark = time.monotonic()
         state = await _settled(surf, page)
+        step["settle"] = round(time.monotonic() - mark, 1)
+        timing.append(step)
         if state == "gone":
             token = await _token(surf)
             outcome = ({"solved": True} if token is not False else
@@ -442,4 +451,4 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             break
     if record and history:
         _record(root, session, history, "pass" if outcome["solved"] else "unknown")
-    return {**outcome, "via": "hcaptcha", "pages": len(history), "local": local, "fallbacks": used}
+    return {**outcome, "via": "hcaptcha", "pages": len(history), "local": local, "fallbacks": used, "timing": timing}
