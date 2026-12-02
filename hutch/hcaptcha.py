@@ -12,6 +12,7 @@ written to the corpus with the challenge's outcome so the bench keeps learning f
 import asyncio
 import base64
 import io
+import os
 import re
 import time
 import uuid
@@ -136,10 +137,28 @@ async def open_challenge(surf, pointer, wait=10.0):
     return None
 
 
-async def read(surf, frame, outer):
-    """One challenge page: prompt, crumb count, tile and canvas boxes, submit button, and the view image."""
+async def _shot(surf, outer):
+    """The challenge frame as an image in frame pixels."""
     from PIL import Image
 
+    shot = await surf.send("Page.captureScreenshot", {
+        "format": "png", "captureBeyondViewport": False,
+        "clip": {"x": outer["x"], "y": outer["y"], "width": outer["width"], "height": outer["height"], "scale": 1}})
+    view = Image.open(io.BytesIO(base64.b64decode(shot["data"]))).convert("RGB")
+    return view.resize((round(outer["width"]), round(outer["height"])))
+
+
+async def burst(surf, outer, count=8, gap=0.5):
+    """Frames of a scene that moves, ``gap`` seconds apart."""
+    out = []
+    for _ in range(count):
+        out.append(await _shot(surf, outer))
+        await asyncio.sleep(gap)
+    return out
+
+
+async def read(surf, frame, outer):
+    """One challenge page: prompt, crumb count, tile and canvas boxes, submit button, and the view image."""
     dom = await dom_for(surf, frame, outer)
     page = {"prompt": "", "tiles": None, "canvas": None, "example": None, "submit": None, "crumbs": 0}
     if node := await dom.query(PROMPT):
@@ -152,11 +171,7 @@ async def read(surf, frame, outer):
     if node := await dom.query(SUBMIT):
         page["submit"] = _rect(await dom.box(node[0]))
     page["crumbs"] = len(await dom.query(CRUMB, many=True))
-    shot = await surf.send("Page.captureScreenshot", {
-        "format": "png", "captureBeyondViewport": False,
-        "clip": {"x": outer["x"], "y": outer["y"], "width": outer["width"], "height": outer["height"], "scale": 1}})
-    view = Image.open(io.BytesIO(base64.b64decode(shot["data"]))).convert("RGB")
-    page["image"] = view.resize((round(outer["width"]), round(outer["height"])))
+    page["image"] = await _shot(surf, outer)
     page["canvas"] = page["canvas"] or [0, 0, *page["image"].size]
     page["type"] = _kind(page)
     if "example" in page["prompt"].lower():
@@ -233,12 +248,18 @@ async def _fallback(solver, page, fam, url):
     mode = {"binary": "grid", "area": "coordinates", "drag": "drag"}[page["type"]]
     family = fam["name"] if fam else None
     x, y, w, h = _work_box(page)
-    task = {"kind": "image", "mode": mode, "url": url, "image": _png(page["image"].crop((x, y, x + w, y + h))),
+    shown = page["image"].crop((x, y, x + w, y + h))
+    note = ""
+    if page.get("frames"):
+        from hutch.vision import cv
+        shown = cv.trail([f.crop((x, y, x + w, y + h)) for f in page["frames"]])[0]
+        note = " Red rings mark every spot where something moved to over a few seconds (the bee's visits)."
+    task = {"kind": "image", "mode": mode, "url": url, "image": _png(shown),
             "prompt": page["prompt"], "family": family, "cropped": True,
             "instructions": page["prompt"] or "Follow the instructions shown in the image.",
             "rows": 3 if mode == "grid" else None, "cols": 3 if mode == "grid" else None}
     if hint := (fam or {}).get("hint"):
-        task["hint"] = hint
+        task["hint"] = hint + note
     if page["example"]:
         ex, ey, ew, eh = page["example"]
         task["example"] = _png(page["image"].crop((ex, ey, ex + ew, ey + eh)).resize((ew * 2, eh * 2)))
@@ -296,7 +317,10 @@ def _record(root, session, history, outcome):
                 "family": family, "type": page["type"], "canvas": page["canvas"], "example": page["example"],
                 "tiles": page["tiles"], "answer": answer, "source": source, "outcome": outcome,
                 "origin": "live"}
-        corpus.write(meta, base64.b64decode(_png(page["image"])), root)
+        path = corpus.write(meta, base64.b64decode(_png(page["image"])), root)
+        for n, frame in enumerate(page.get("frames") or []):
+            os.makedirs(f"{path}/frames", exist_ok=True)
+            frame.save(f"{path}/frames/{n:02d}.png")
 
 
 async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, root=corpus.ROOT, record=True):
@@ -324,6 +348,8 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             break
         fam = vision.route(page["prompt"])
         family = fam["name"] if fam else None
+        if fam and fam.get("animated"):
+            page["frames"] = await burst(surf, outer)
         answer = _local(page) if fam else None
         source = "local"
         if answer:

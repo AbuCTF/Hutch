@@ -227,3 +227,32 @@ async def test_a_canvas_that_never_draws_is_not_sent_to_the_solver(tmp_path):
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"points": [[5, 5]]}, seen),
                                root=str(tmp_path))
     assert not out["solved"] and out["reason"] == "challenge never drew" and not seen
+
+
+def _scene(bee):
+    a = np.full((330, 480, 3), 120, "uint8")
+    a[40:90, 40:90] = (230, 60, 160)
+    a[200:250, 300:350] = (240, 240, 240)
+    if bee:
+        x, y = bee
+        a[y:y + 14, x:x + 18] = (250, 200, 0)
+    return Image.fromarray(a)
+
+
+def test_trail_rings_where_the_bee_went_and_leaves_the_untouched_flower():
+    frames = [_scene(b) for b in [(50, 50), (60, 60), (50, 50), (310, 210), (320, 215), (310, 210), (50, 52), (312, 212)]]
+    img, seen = cv.trail(frames)
+    near = lambda p, q: abs(p[0] - q[0]) < 30 and abs(p[1] - q[1]) < 30
+    assert any(near(s, (59, 57)) for s in seen) and any(near(s, (319, 217)) for s in seen)
+    assert not any(near(s, (10, 10)) for s in seen)
+    assert img.size == (480, 330)
+
+
+@pytest.mark.asyncio
+async def test_an_animated_family_records_frames_and_sends_the_trail(tmp_path):
+    seen = []
+    surf = Challenge(_wheels_view(), "Click the flower the bee never lands on")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"points": [[30, 40]]}, seen),
+                               root=str(tmp_path))
+    assert "Red rings" in seen[0]["hint"]
+    assert len(list(next(tmp_path.glob("live-*")).glob("frames/*.png"))) == 8

@@ -135,3 +135,31 @@ def example(img):
         return None
     return [int(left + cols.min()), int(y + 2 + rows.min()), int(cols.max() - cols.min() + 1),
             int(rows.max() - rows.min() + 1)]
+
+
+def motion(frames, scale=4, floor=40, min_area=6):
+    """Per frame, the centres ``[x, y]`` of what moved against the median of all frames, largest first.
+    A scene of static sprites with one animated bee gives the bee's position in every frame."""
+    small = [np.asarray(f.convert("RGB").resize((max(f.width // scale, 1), max(f.height // scale, 1)),
+                                                Image.BILINEAR), float) for f in frames]
+    median = np.median(np.stack(small), axis=0)
+    out = []
+    for a in small:
+        found = components(np.abs(a - median).max(2) > floor)
+        found = sorted((c for c in found if c[4] >= min_area), key=lambda c: -c[4])
+        out.append([[(c[0] + c[2]) * scale // 2, (c[1] + c[3]) * scale // 2] for c in found])
+    return out
+
+
+def trail(frames, radius=22):
+    """The median frame with a ring on every spot something moved to, for a model to read where the bee went."""
+    from PIL import ImageDraw
+    base = Image.fromarray(np.median(np.stack([np.asarray(f.convert("RGB")) for f in frames]), axis=0).astype("uint8"))
+    draw = ImageDraw.Draw(base)
+    seen = []
+    for spots in motion(frames):
+        for x, y in spots[:1]:
+            if all(abs(x - sx) + abs(y - sy) > radius for sx, sy in seen):
+                seen.append((x, y))
+                draw.ellipse([x - radius, y - radius, x + radius, y + radius], outline=(255, 0, 0), width=3)
+    return base, seen
