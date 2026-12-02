@@ -18,8 +18,15 @@ import time
 import hutch
 from hutch.vision import corpus, skills
 
+def _gold(page):
+    gold = page.get("gold") or page["answer"]
+    if "boxes" in gold:
+        return {"points": [[x + w / 2, y + h / 2] for x, y, w, h in gold["boxes"]]}
+    return gold
+
+
 HANDLERS = {
-    "oracle": lambda page: {**page["answer"], "confidence": 1.0},
+    "oracle": lambda page: {**_gold(page), "confidence": 1.0},
     "stub": lambda page: None,
     "local": lambda page: skills.solve(page),
     "local-raw": lambda page: skills.answer(page),
@@ -44,7 +51,7 @@ def run(pages, handler):
         row = rows[page.get("family") or "unknown"]
         row["ms"].append((time.perf_counter() - started) * 1000)
         row["pages"] += 1
-        right = corpus.correct(answer, page["answer"])
+        right = corpus.correct(answer, page.get("gold") or page["answer"])
         row["answered"] += answer is not None
         row["right"] += right
         sessions[page.get("session") or page["id"]].append(right)

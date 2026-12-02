@@ -213,6 +213,7 @@ async def test_fallback_gets_only_the_canvas_and_the_example_and_answers_shift_b
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
                                _solver({"points": [[30, 40]]}, seen), root=str(tmp_path))
     task = seen[0]
+    assert task["family"] == "wheels" and "wheel" in task["hint"]
     assert task["cropped"] and Image.open(io.BytesIO(base64.b64decode(task["image"]))).size == (480, 350)
     assert Image.open(io.BytesIO(base64.b64decode(task["example"]))).size == (164, 148)
     meta = json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())

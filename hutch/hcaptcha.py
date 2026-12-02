@@ -226,16 +226,19 @@ def _shift(answer, dx, dy):
     return out
 
 
-async def _fallback(solver, page, family, url):
+async def _fallback(solver, page, fam, url):
     """Ask the solver with only the puzzle pixels: the prompt travels as text, so the banner and footer are not
     sent. ``image`` is the work area (answers come back in its pixels and are shifted to the view), ``example``
     the reference picture upscaled, when the page has one."""
     mode = {"binary": "grid", "area": "coordinates", "drag": "drag"}[page["type"]]
+    family = fam["name"] if fam else None
     x, y, w, h = _work_box(page)
     task = {"kind": "image", "mode": mode, "url": url, "image": _png(page["image"].crop((x, y, x + w, y + h))),
             "prompt": page["prompt"], "family": family, "cropped": True,
             "instructions": page["prompt"] or "Follow the instructions shown in the image.",
             "rows": 3 if mode == "grid" else None, "cols": 3 if mode == "grid" else None}
+    if hint := (fam or {}).get("hint"):
+        task["hint"] = hint
     if page["example"]:
         ex, ey, ew, eh = page["example"]
         task["example"] = _png(page["image"].crop((ex, ey, ex + ew, ey + eh)).resize((ew * 2, eh * 2)))
@@ -331,7 +334,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
                 outcome = {"solved": False, "reason": "no local answer and no fallback left"}
                 break
             used += 1
-            answer = await _fallback(solver, page, family, page_url)
+            answer = await _fallback(solver, page, fam, page_url)
             if not answer:
                 outcome = {"solved": False, "reason": "solver gave no usable answer"}
                 break

@@ -167,3 +167,22 @@ def test_badges_find_move_pills_even_beside_a_dark_rail():
         a[y:y + 20, x:x + 60] = colour
         a[y + 6:y + 14, x + 20:x + 48] = 245
     assert cv.badges(Image.fromarray(a)) == [[40, 210, 60, 20], [410, 350, 60, 20]]
+
+
+def test_gold_boxes_and_labels(tmp_path):
+    gold = {"boxes": [[40, 40, 100, 80], [300, 200, 50, 50]]}
+    assert corpus.correct({"points": [[320, 220], [60, 100]]}, gold)
+    assert not corpus.correct({"points": [[320, 220], [60, 130]]}, gold)
+    assert not corpus.correct({"points": [[60, 100]]}, gold)
+    path = corpus.write({"id": "p1", "prompt": "x", "answer": {"points": [[1, 1]]}}, b"png", str(tmp_path))
+    corpus.label(path, gold)
+    page = next(corpus.pages(str(tmp_path)))
+    assert page["gold"] == gold and page["answer"] == {"points": [[1, 1]]}
+    assert bench.run([page], bench.HANDLERS["oracle"])["sessions_local"] == 1
+
+
+def test_live_prompt_variants_route_to_their_family():
+    assert vision.route("Find the vehicle with the same number of wheels as the example")["name"] == "wheels"
+    assert vision.route("Find everything you take camping")["name"] == "camping"
+    assert vision.route("Please drag the square to the loop that is closed")["name"] == "loop-square"
+    assert vision.route("Click the flower the bee never lands on")["animated"]

@@ -47,13 +47,34 @@ def _matched(pairs, tols):
                for perm in itertools.permutations(pred))
 
 
+def label(page_dir, gold):
+    """Attach a reviewed ``gold`` answer to a stored page; it outranks the recorded ``answer`` when benching.
+    ``gold`` may use ``boxes`` (``[x, y, w, h]``, one click inside each) besides the answer keys."""
+    path = os.path.join(page_dir, "meta.json")
+    with open(path) as f:
+        meta = json.load(f)
+    meta["gold"] = gold
+    with open(path, "w") as f:
+        json.dump(meta, f, indent=1)
+
+
+def _in_boxes(points, boxes):
+    """True when the points can be matched one to one to the boxes, each point inside its box."""
+    if len(points) != len(boxes):
+        return False
+    return any(all(b[0] <= p[0] <= b[0] + b[2] and b[1] <= p[1] <= b[1] + b[3] for p, b in zip(perm, boxes))
+               for perm in itertools.permutations(points))
+
+
 def correct(answer, gold, tol=30, end_tol=20):
-    """Does ``answer`` solve the page ``gold`` solves? Points within ``tol``; a drag must pick up within
-    ``tol`` of the gold start and drop within ``end_tol`` of the gold end."""
+    """Does ``answer`` solve the page ``gold`` solves? Points within ``tol`` (or inside the gold ``boxes``); a
+    drag must pick up within ``tol`` of the gold start and drop within ``end_tol`` of the gold end."""
     if not answer:
         return False
     if "cells" in gold:
         return sorted(answer.get("cells") or []) == sorted(gold["cells"])
+    if "boxes" in gold:
+        return _in_boxes(answer.get("points") or [], gold["boxes"])
     if "points" in gold:
         return _matched((answer.get("points") or [], gold["points"]), (tol,))
     return _matched((answer.get("drags") or [], gold["drags"]), (tol, end_tol))
