@@ -2411,24 +2411,56 @@ class Session:
 
     # --- locator helpers ---
 
+    @staticmethod
+    def _by(page, *, text=None, role=None, name=None, label=None, placeholder=None, exact=False):
+        """Build a human-readable locator and return (locator, term). ``term`` is the text being matched,
+        used in an ambiguity message; ``None`` when there is no text to be exact about (a bare role)."""
+        if role:
+            return (page.get_by_role(role, name=name, exact=exact) if name else page.get_by_role(role)), name
+        if label:
+            return page.get_by_label(label, exact=exact), label
+        if placeholder:
+            return page.get_by_placeholder(placeholder, exact=exact), placeholder
+        if text:
+            return page.get_by_text(text, exact=exact), text
+        return None, None
+
+    async def _resolve_one(self, page, *, nth=None, exact=False, **by):
+        """Resolve a text/role/label locator to ONE element. With ``nth`` the caller picks that index. Else
+        a lone match is returned; a substring that matches several is first narrowed to a single EXACT
+        match, and if that is still not unique the call is refused -- never click an arbitrary first, which
+        once followed 'Devam Et' into 'Google ile devam et' (an SSO button) and navigated off-scope."""
+        loc, term = self._by(page, exact=exact, **by)
+        if loc is None:
+            return None
+        if nth is not None:
+            return loc.nth(nth)
+        count = await loc.count()
+        if count <= 1 or exact or term is None:
+            return loc.first
+        exact_loc, _ = self._by(page, exact=True, **by)
+        if await exact_loc.count() == 1:
+            return exact_loc.first
+        raise RuntimeError(f"'{term}' matched {count} elements; use exact=true or nth=")
+
     @_retry_on_disconnect
-    async def query(self, selector, *, text=None, role=None, label=None,
-                    placeholder=None, alt_text=None, title=None, test_id=None):
+    async def query(self, selector, *, text=None, role=None, label=None, placeholder=None,
+                    alt_text=None, title=None, test_id=None, exact=False):
         page = self._require_page()
         if role:
-            loc = page.get_by_role(role, name=text)
+            loc = page.get_by_role(role, name=text, exact=exact) if text else page.get_by_role(role)
         elif label:
-            loc = page.get_by_label(label)
+            loc = page.get_by_label(label, exact=exact)
         elif placeholder:
-            loc = page.get_by_placeholder(placeholder)
+            loc = page.get_by_placeholder(placeholder, exact=exact)
         elif alt_text:
-            loc = page.get_by_alt_text(alt_text)
+            loc = page.get_by_alt_text(alt_text, exact=exact)
         elif title:
-            loc = page.get_by_title(title)
+            loc = page.get_by_title(title, exact=exact)
         elif test_id:
             loc = page.get_by_test_id(test_id)
         elif text:
-            loc = page.get_by_text(text)
+            loc = page.get_by_text(text, exact=exact)
         elif selector:
             loc = page.locator(_ref(selector))
         else:
@@ -2447,32 +2479,24 @@ class Session:
 
     @_retry_on_disconnect
     async def locator_click(self, *, text=None, role=None, name=None,
-                            label=None, nth=0):
+                            label=None, nth=None, exact=False):
         page = self._require_page()
-        if role:
-            loc = page.get_by_role(role, name=name)
-        elif label:
-            loc = page.get_by_label(label)
-        elif text:
-            loc = page.get_by_text(text)
-        else:
+        target = await self._resolve_one(page, text=text, role=role, name=name, label=label,
+                                         nth=nth, exact=exact)
+        if target is None:
             raise RuntimeError("specify text, role, or label")
-        await loc.nth(nth).click()
+        await target.click()
         return await self.page_state()
 
     @_retry_on_disconnect
     async def locator_fill(self, value, *, label=None, placeholder=None,
-                           role=None, name=None, nth=0):
+                           role=None, name=None, nth=None, exact=False):
         page = self._require_page()
-        if label:
-            loc = page.get_by_label(label)
-        elif placeholder:
-            loc = page.get_by_placeholder(placeholder)
-        elif role:
-            loc = page.get_by_role(role, name=name)
-        else:
+        target = await self._resolve_one(page, label=label, placeholder=placeholder,
+                                         role=role, name=name, nth=nth, exact=exact)
+        if target is None:
             raise RuntimeError("specify label, placeholder, or role")
-        await loc.nth(nth).fill(self._secret(value, page))
+        await target.fill(self._secret(value, page))
         return await self.page_state()
 
     # --- advanced waits ---

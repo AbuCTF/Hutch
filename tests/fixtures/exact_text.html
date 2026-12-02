@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>exact text-match fixture</title>
+<script>window.__hit = null;</script>
+<!-- "Devam Et" is a substring of the SSO button text, so a substring match is ambiguous; the dup pair has
+     no exact winner at all. -->
+<button id="b1" onclick="window.__hit = 'b1'">Devam Et</button>
+<button id="b2" onclick="window.__hit = 'b2'">Google ile devam et</button>
+<button class="dup" onclick="window.__hit = (window.__hit || '') + 'd1'">Submit</button>
+<button class="dup" onclick="window.__hit = (window.__hit || '') + 'd2'">Submit</button>

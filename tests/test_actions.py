@@ -293,3 +293,33 @@ async def test_drag_runs_the_whole_gesture_in_one_call(tmp_path, site):
         assert await s.evaluate("window.__down") == {"x": 30, "y": 40}  # pressed at the start, not 0,0
         assert await s.evaluate("window.__up") == {"x": 200, "y": 40}   # released exactly at the target
         assert await s.evaluate("window.__moves") >= 10                 # eased path, not a single jump
+
+
+@pytest.mark.asyncio
+async def test_locator_click_prefers_the_exact_match(tmp_path, site):
+    # "Devam Et" is a substring of the SSO button "Google ile devam et"; the click must land on the exact
+    # match, not an arbitrary first (which once navigated off-scope to accounts.google.com)
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("ex1", headless=True)
+        await s.goto(site + "exact_text.html")
+        await s.locator_click(text="Devam Et")
+        assert await s.evaluate("window.__hit") == "b1"
+
+
+@pytest.mark.asyncio
+async def test_locator_click_refuses_an_ambiguous_match(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("ex2", headless=True)
+        await s.goto(site + "exact_text.html")
+        with pytest.raises(Exception, match="matched 2 elements"):
+            await s.locator_click(text="Submit")  # two identical buttons, no exact winner
+        assert await s.evaluate("window.__hit") is None  # nothing was clicked
+
+
+@pytest.mark.asyncio
+async def test_locator_click_nth_overrides_the_refusal(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("ex3", headless=True)
+        await s.goto(site + "exact_text.html")
+        await s.locator_click(text="Submit", nth=1)
+        assert await s.evaluate("window.__hit") == "d2"
