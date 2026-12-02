@@ -200,6 +200,8 @@ def _meadow(bee):
 
 
 def test_untouched_flower_is_the_one_the_bee_never_visits():
+    import pytest
+    pytest.importorskip("numpy")
     from hutch.vision import skills
     frames = [_meadow(b) for b in [(70, 70), (200, 140), (310, 90), (74, 72), (312, 92), (200, 140)]]
     page = {"frames": frames, "canvas": [0, 0, 500, 330], "prompt": "Click the flower the bee never lands on"}

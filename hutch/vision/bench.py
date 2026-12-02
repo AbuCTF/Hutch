@@ -16,7 +16,12 @@ import statistics
 import time
 
 import hutch
-from hutch.vision import corpus, skills
+from hutch.vision import corpus
+
+def _skills():
+    from hutch.vision import skills
+    return skills
+
 
 def _gold(page):
     gold = page.get("gold") or page["answer"]
@@ -28,8 +33,8 @@ def _gold(page):
 HANDLERS = {
     "oracle": lambda page: {**_gold(page), "confidence": 1.0},
     "stub": lambda page: None,
-    "local": lambda page: skills.solve(page),
-    "local-raw": lambda page: skills.answer(page),
+    "local": lambda page: _skills().solve(page),
+    "local-raw": lambda page: _skills().answer(page),
 }
 
 HISTORY = os.path.expanduser("~/.hutch/hcaptcha/bench.jsonl")

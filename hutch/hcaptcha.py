@@ -373,6 +373,12 @@ def _record(root, session, history, outcome):
 
 async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, root=corpus.ROOT, record=True):
     """Clear the open hCaptcha challenge. Returns ``{"solved", "pages", "local", "fallbacks", ...}``."""
+    try:
+        import numpy  # noqa: F401
+        import PIL  # noqa: F401
+    except ImportError:
+        return {"solved": False, "reason": "vision extra not installed", "via": "hcaptcha", "pages": 0,
+                "local": 0, "fallbacks": 0}
     from hutch import vision
 
     history, used, local, trace = [], 0, 0, []
