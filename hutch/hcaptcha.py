@@ -138,13 +138,14 @@ async def open_challenge(surf, pointer, wait=10.0, tries=2, trace=None):
             except Exception:
                 break
             if trace is not None:
-                trace.append({"try": attempt, "outer": _rect(outer), "found": bool(node),
+                trace.append({"try": attempt, "path": "pointer", "outer": _rect(outer), "found": bool(node),
                               "checked": dict(zip(attrs[::2], attrs[1::2])).get("aria-checked")})
             if outer["width"] < 50 or outer["y"] < 0:
                 break
             x, y = _human.target_point({"x": outer["x"] + inner["x"], "y": outer["y"] + inner["y"],
                                         "width": inner["width"], "height": inner["height"]}, rng=pointer.rng)
             await surf.send("Page.bringToFront")
+            await asyncio.sleep(pointer.rng.uniform(0.8, 1.8))
             await pointer.click(x, y, min(inner["width"], inner["height"]))
             end = time.monotonic() + wait
             while time.monotonic() < end:
