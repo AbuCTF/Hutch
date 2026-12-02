@@ -1,0 +1,6 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>opener</title>
+<!-- a verify-style link: target=_blank rel=noopener opens a new tab with no opener, so it fires the context
+     'page' event but NOT the opener's 'popup' event -- the case _follow_popup misses. -->
+<a id="go" href="newtab_child.html" target="_blank" rel="noopener">open verify tab</a>

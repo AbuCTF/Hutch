@@ -497,6 +497,7 @@ class Session:
         self._pid = None
         self._playwright = None
         self._focus = None
+        self._follow_new_tab_until = 0.0
         self._close_callbacks = []
         self.auth = None
         self.challenge = None  # the last clear_challenge() result: "grid-required" waits for a solver
@@ -608,6 +609,7 @@ class Session:
         def _on_new_page(page):
             self._pages.append(page)
             self._setup_page(page)
+            self._maybe_follow_new_tab(page)
         self._context.on("page", _on_new_page)
         await self._find_front()
         self._start_watchdog()
@@ -1028,6 +1030,22 @@ class Session:
         elif opener in self._watched:
             self._watch(popup)
         asyncio.ensure_future(self._report_popup(opener, popup))
+
+    def _maybe_follow_new_tab(self, page):
+        """Follow a tab opened as a direct result of an agent action -- a verify link's target=_blank, which
+        with rel=noopener fires the context 'page' event but not the opener's 'popup' event, so _follow_popup
+        never sees it. Only within the brief window an agent click arms, and only the first such tab, so a
+        human or background tab never steals the agent's focus."""
+        if not self._follow_new_tab_until or time.time() >= self._follow_new_tab_until:
+            return
+        self._follow_new_tab_until = 0.0  # consume: just the first tab this action opened
+        self._claim(page)
+        self._focus = page
+
+        async def _bring_front():
+            with contextlib.suppress(Exception):
+                await page.bring_to_front()
+        asyncio.ensure_future(_bring_front())
 
     async def _report_popup(self, opener, popup):
         try:
@@ -1502,6 +1520,7 @@ class Session:
         if not page:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
+        self._follow_new_tab_until = time.time() + 2.0  # follow a tab this click opens (e.g. a verify link)
         ref = _ref(selector)
         loc = page.locator(ref).first
         if not await self._clickable(page, ref):
@@ -2502,6 +2521,7 @@ class Session:
                                          nth=nth, exact=exact)
         if target is None:
             raise RuntimeError("specify text, role, or label")
+        self._follow_new_tab_until = time.time() + 2.0  # follow a tab this click opens (e.g. a verify link)
         await target.click()
         return await self.page_state()
 

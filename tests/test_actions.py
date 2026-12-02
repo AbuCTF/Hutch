@@ -339,3 +339,15 @@ async def test_screenshot_masks_a_secret_filled_reformatting_field(tmp_path, sit
         masked = await s.screenshot()
         plain = await s.screenshot(mask_secrets=False)
         assert masked != plain  # the secret-filled tel field is blurred only in the masked screenshot
+
+
+@pytest.mark.asyncio
+async def test_click_follows_an_agent_opened_tab(tmp_path, site):
+    # a verify link (target=_blank rel=noopener) fires the context 'page' event but not 'popup'; the agent's
+    # click should still move focus to the opened tab, not leave it stranded on the opener
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("nt", headless=True)
+        await s.goto(site + "newtab.html")
+        await s.click("#go", wait_after=None)
+        await asyncio.sleep(0.4)  # let the new tab open, be adopted, and load
+        assert (await s.evaluate("location.href")).endswith("newtab_child.html")
