@@ -323,3 +323,19 @@ async def test_locator_click_nth_overrides_the_refusal(tmp_path, site):
         await s.goto(site + "exact_text.html")
         await s.locator_click(text="Submit", nth=1)
         assert await s.evaluate("window.__hit") == "d2"
+
+
+@pytest.mark.asyncio
+async def test_screenshot_masks_a_secret_filled_reformatting_field(tmp_path, site, monkeypatch):
+    # a {{secret}} filled into a plain tel field (which reformats on input) must be blurred in a screenshot;
+    # redact covers text but not pixels, and the field matches no masking heuristic -- only the value match
+    monkeypatch.setenv("HUTCH_SECRETS", str(tmp_path / "secrets.json"))
+    from hutch import secrets as _secrets
+    _secrets.set_secret("phone_pii", "919876543210", ["localhost"])
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("sc", headless=True)
+        await s.goto(site + "secret_field.html")
+        await s.fill("#phone", "{{phone_pii}}")  # the page reformats it to +91 98765-43210
+        masked = await s.screenshot()
+        plain = await s.screenshot(mask_secrets=False)
+        assert masked != plain  # the secret-filled tel field is blurred only in the masked screenshot

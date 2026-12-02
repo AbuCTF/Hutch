@@ -145,8 +145,10 @@ _HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 
 _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
 
 
-_MASKED_JS = """(mode) => {
+_MASKED_JS = """(arg) => {
     const out = [];
+    const mode = typeof arg === 'string' ? arg : (arg && arg.mode);
+    const secrets = (arg && arg.secrets) || [];
     const mask = mode === 'mask';
     const hit = (e, value, field) => {
         if (!mask) { out.push(value); return; }
@@ -159,6 +161,14 @@ _MASKED_JS = """(mode) => {
         }
         out.push(1);
     };
+    const digits = s => (s || '').replace(/\\D/g, '');
+    const phoney = s => /^[\\d\\s()+.\\-]+$/.test(s);
+    const secretHit = val => !!val && secrets.some(sv => {
+        if (val === sv) return true;
+        if (!phoney(sv)) return false;  // only fuzzy-match numeric secrets; a phone reformats as you type
+        const sd = digits(sv), vd = digits(val);  // compare digits-only, and the local form (country code off)
+        return sd.length >= 7 && vd.length >= 7 && (sd === vd || sd.endsWith(vd) || vd.endsWith(sd));
+    });
     const hint = /passw|passcode|passphrase|secret|token|api.?key|access.?key|otp|one.?time|mfa|2fa|private.?key|bearer|credential/i;
     const keyword = /\\bkeys?\\b/i;
     const verbs = /^(rotate|regenerate|roll|revoke|reveal|show|hide)\\b/i;
@@ -196,11 +206,12 @@ _MASKED_JS = """(mode) => {
                 const auto = e.getAttribute('autocomplete') || '';
                 const css = getComputedStyle(e).webkitTextSecurity;
                 const named = labelled(e);
-                if (e.type === 'password' || (css && css !== 'none') || /password|one-time-code|cc-number|cc-csc/i.test(auto)
+                if (secretHit(e.value) || e.type === 'password' || (css && css !== 'none') || /password|one-time-code|cc-number|cc-csc/i.test(auto)
                     || hint.test([e.name, e.id, auto, named].join(' ')) || (!named && hint.test(before(e)))
                     || (keyish(e.value) && (keyword.test(named || before(e)) || managed(e)))) hit(e, e.value, true);
             } else if (!e.childElementCount && !/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT|TITLE|OPTION|TEXTAREA)$/.test(e.tagName)) {
                 const v = e.textContent.trim();
+                if (secretHit(v)) { hit(e, v, false); continue; }
                 if (!keyish(v)) continue;
                 const label = before(e);
                 if (hint.test(label) || keyword.test(label) || managed(e)) hit(e, v, false);
@@ -1097,9 +1108,14 @@ class Session:
         await chooser.set_files(files)
         return {"files": files if isinstance(files, list) else [files]}
 
-    @staticmethod
-    def _secret(value, page):
-        return _secrets.resolve(value, page.url)
+    def _secret(self, value, page):
+        resolved = _secrets.resolve(value, page.url)
+        # a {{placeholder}} that resolved to a real secret: remember the value so a screenshot blurs the
+        # field it is typed into (a plain tel/text field matches no masking heuristic) and text output
+        # redacts it -- redact already covers text/snapshots, this closes the pixel gap
+        if isinstance(value, str) and isinstance(resolved, str) and resolved and resolved != value:
+            self._masked.add(resolved)
+        return resolved
 
 
     # --- login health ---
@@ -1904,9 +1920,10 @@ class Session:
         leaks a secret even on a site that shows its password field (a 'show password' toggle). Reversed by
         ``_unmask_secrets``; the pair wraps every screenshot unless the caller opts out.
         """
+        arg = {"mode": "mask", "secrets": [v for v in self._masked if v]}
         for frame in page.frames[:20]:
             with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
-                await asyncio.wait_for(frame.evaluate(_MASKED_JS, "mask"), _FRAME_EVAL_TIMEOUT)
+                await asyncio.wait_for(frame.evaluate(_MASKED_JS, arg), _FRAME_EVAL_TIMEOUT)
 
     async def _unmask_secrets(self, page):
         for frame in page.frames[:20]:
