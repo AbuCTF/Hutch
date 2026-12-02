@@ -382,7 +382,10 @@ _PROXY_POINT_JS = r"""(e) => {
   const t = pick(e);
   t.scrollIntoView({block: 'center', inline: 'center'});
   const r = t.getBoundingClientRect();
-  return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const top = document.elementFromPoint(x, y);
+  const hit = !!top && (t === top || t.contains(top));
+  return {x: x, y: y, hit: hit};
 }"""
 
 # Whether a click would actually reach this element. is_visible() is not enough: an sr-only control is
@@ -396,6 +399,14 @@ _CLICKABLE_JS = ("e => { const s = getComputedStyle(e), r = e.getBoundingClientR
 # a working controlled input can be opacity:0, so opacity is deliberately not part of this gate.
 _FILLABLE_JS = ("e => { const s = getComputedStyle(e), r = e.getBoundingClientRect();"
                 " return r.width >= 4 && r.height >= 4 && s.visibility !== 'hidden' && s.display !== 'none'; }")
+
+# set a controlled input's value through the native prototype setter (not the React-overridden instance setter)
+# and fire input + change, which is how React's value tracker commits the new state
+_NATIVE_SET_JS = (
+    "(e, v) => { const p = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+    " const d = Object.getOwnPropertyDescriptor(p, 'value'); (d && d.set ? d.set.call(e, v) : (e.value = v));"
+    " e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); }"
+)
 
 
 def _is_disconnect(exc):
@@ -1590,13 +1601,8 @@ class Session:
             # a visually hidden form control (a Radix role=checkbox's sr-only input) does nothing when
             # clicked; click the visible control it stands for instead (a single dispatch)
             await self._click_proxy(page, ref)
-        elif self.humanize:
-            # one humanized dispatch; a failure here may already have clicked, so do NOT re-click -- raise
-            # (a second click here once created duplicate accounts on a submit)
-            await asyncio.wait_for(_human.click(page, loc), 10)
         else:
-            # Playwright's click raises on actionability BEFORE it dispatches, and never re-dispatches itself
-            await page.click(ref, timeout=5000)
+            await self._coord_click(page, ref, loc)
         if wait_after:
             try:
                 await page.wait_for_load_state(wait_after, timeout=timeout)
@@ -1616,6 +1622,24 @@ class Session:
         to its visible proxy, see _PROXY_POINT_JS) and the click is a page.mouse click, so it lands without
         Playwright actionability -- which some pages stall for 30s even on visible elements."""
         pt = await page.eval_on_selector(ref, _PROXY_POINT_JS)
+        await page.mouse.click(pt["x"], pt["y"])
+
+    async def _coord_click(self, page, ref, loc):
+        """Primary click: one raw pointer click at the element's elementFromPoint-confirmed centre -- the point
+        a React/overlay submit handler accepts where Playwright's own dispatch is swallowed (vendasta, twilio,
+        tines, front). 'Confirmed' means the centre actually lands on the target or a descendant, so an overlay
+        is never mis-clicked; a covered or off-screen target defers to the actionability-aware path. ONE dispatch
+        only -- never re-clicked (a second submit once made duplicate accounts)."""
+        pt = await page.eval_on_selector(ref, _PROXY_POINT_JS)
+        if not pt.get("hit"):  # centre covered/off-screen: let the actionability path wait + report
+            if self.humanize:
+                await asyncio.wait_for(_human.click(page, loc), 10)
+            else:
+                await page.click(ref, timeout=5000)
+            return
+        if self.humanize:
+            await _human.move(page, pt["x"], pt["y"])  # move like a hand, then click dead-centre
+            await asyncio.sleep(random.uniform(0.04, 0.12))
         await page.mouse.click(pt["x"], pt["y"])
 
     async def _took_value(self, root, ref, min_len=1):
@@ -1656,17 +1680,35 @@ class Session:
         if not ok:
             raise RuntimeError(f"'{selector}' is hidden; reveal it first")
 
+    async def _native_set(self, root, ref, value):
+        """Last-resort fill for a controlled input the keyboard cannot reach: set the value through the native
+        prototype setter and fire input + change, which React's value tracker commits. ``value`` is the already
+        domain-resolved string (same path as fill) -- never a {{placeholder}}."""
+        try:
+            await root.eval_on_selector(ref, _NATIVE_SET_JS, value)
+        except Exception:
+            pass
+
     async def _ensure_filled(self, root, ref, val, keyboard):
-        """After a fill, make sure the value actually stuck. A React controlled input can drop a programmatic
-        set outright, or accept it and clear it a tick later; re-check after a short settle and, if the field
-        falls short, retype the real keystrokes over CDP (which a controlled input keeps)."""
+        """After a fill, make sure the value actually stuck, and fail loud if it never does -- a silent empty
+        fill is the worst failure mode. A React controlled input can drop a programmatic set outright or clear
+        it a tick later. Re-check (by length, never by content) after a settle; if the field falls short,
+        retype real keystrokes, then the native setter + input/change; if it is still empty, raise."""
         if not val:
             return
-        if await self._took_value(root, ref, len(val)):
+        need = len(val)
+        if await self._took_value(root, ref, need):
             await asyncio.sleep(0.15)  # a controlled input can clear a programmatic set a tick later
-            if await self._took_value(root, ref, len(val)):
+            if await self._took_value(root, ref, need):
                 return
-        await self._type_into(root, ref, val, keyboard)
+        await self._type_into(root, ref, val, keyboard)  # real keystrokes a controlled input keeps
+        if await self._took_value(root, ref, need):
+            return
+        await self._native_set(root, ref, val)  # native setter + events for a field the keyboard can't reach
+        if await self._took_value(root, ref, need):
+            return
+        if not await self._took_value(root, ref, 1):  # truly empty after every strategy -- never echo the value
+            raise RuntimeError(f"fill: '{ref}' is still empty after programmatic, keyboard and native-set")
 
     @_retry_on_disconnect(retry=False)
     async def fill(self, selector, value, *, press_enter=False):

@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>native input events</title>
+<input id="f">
+<script>
+  window.__events = [];
+  const i = document.getElementById('f');
+  i.addEventListener('input', () => window.__events.push('input'));
+  i.addEventListener('change', () => window.__events.push('change'));
+</script>

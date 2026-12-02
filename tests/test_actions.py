@@ -697,3 +697,46 @@ async def test_goto_reuses_a_non_web_tab_instead_of_spawning_duplicates(tmp_path
             assert len(tabs) == 1  # one working tab, not a duplicate per goto
     finally:
         srv.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_fill_raises_without_leaking_the_value_when_a_field_stays_empty(tmp_path, site):
+    # a controlled input that drops every set must fail LOUD, never silently -- and never echo the value
+    secret = "topsecretvalue99"
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("fe", headless=True)
+        await s.goto(site + "revert_empty.html")
+        with pytest.raises(RuntimeError) as ei:
+            await s.fill("#f", secret)
+        msg = str(ei.value)
+        assert "empty" in msg and secret not in msg
+
+
+@pytest.mark.asyncio
+async def test_native_set_fills_a_controlled_input_and_fires_events(tmp_path, site):
+    # the last-resort fallback: native prototype setter + input/change events (what React commits)
+    from hutch.session import _ref
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("ns", headless=True)
+        await s.goto(site + "native_input.html")
+        await s._native_set(s._active_page(), _ref("#f"), "hello-native")
+        val = await s.evaluate("document.getElementById('f').value")
+        fired = await s.evaluate("window.__events.join(',')")
+        assert val == "hello-native" and "input" in fired and "change" in fired
+
+
+@pytest.mark.asyncio
+async def test_coord_point_confirms_the_centre_and_detects_an_overlay(tmp_path, site):
+    # the coordinate-primary click confirms the centre with elementFromPoint, so an overlay is never mis-clicked
+    from hutch.session import _ref, _PROXY_POINT_JS
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("cp", headless=True)
+        await s.goto(site + "overlay_button.html")
+        page = s._active_page()
+        covered = await page.eval_on_selector(_ref("#b"), _PROXY_POINT_JS)
+        assert covered["hit"] is False  # overlay sits over the button centre -> not confirmed
+        await s.evaluate("document.getElementById('ov').remove()")
+        clear = await page.eval_on_selector(_ref("#b"), _PROXY_POINT_JS)
+        assert clear["hit"] is True  # centre now lands on the button -> confirmed
+        await s.click("#b")
+        assert await s.evaluate("window.__c") == 1  # single coordinate dispatch fired the handler once

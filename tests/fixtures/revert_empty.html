@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>reverts to empty</title>
+<input id="f">
+<script>
+  const i = document.getElementById('f');
+  const clear = () => { if (i.value !== '') i.value = ''; };
+  i.addEventListener('input', clear);
+  i.addEventListener('change', clear);
+  setInterval(clear, 5);
+</script>
