@@ -292,7 +292,8 @@ async def test_a_checkbox_that_opens_nothing_is_clicked_twice_and_reported(tmp_p
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), None, root=str(tmp_path))
     assert out["reason"] == "no challenge on screen" and not out["solved"]
     assert len(out["checkbox"]) == 2 and out["checkbox"][0]["outer"] == [100, 50, 500, 470]
-    assert len([e for e in surf.events if e["type"] == "mousePressed"]) == 2
+    assert len([e for e in surf.events if e["type"] == "mousePressed"]) == 1
+    assert [c["path"] for c in out["checkbox"]] == ["pointer", "keyboard"]
 
 
 @pytest.mark.asyncio

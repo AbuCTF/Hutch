@@ -121,6 +121,14 @@ async def _boxes(surf):
     return out
 
 
+async def _press_space(surf, rng):
+    """Activate the focused checkbox from the keyboard, the way an assistive-technology user would."""
+    key = {"key": " ", "code": "Space", "windowsVirtualKeyCode": 32, "text": " "}
+    await surf.send("Input.dispatchKeyEvent", {"type": "keyDown", **key})
+    await asyncio.sleep(rng.uniform(0.06, 0.14))
+    await surf.send("Input.dispatchKeyEvent", {"type": "keyUp", **{k: v for k, v in key.items() if k != "text"}})
+
+
 async def open_challenge(surf, pointer, wait=10.0, tries=2, trace=None):
     """Click the visible hCaptcha checkbox like a person and wait for its challenge frame; None if none opens.
     The checkbox is clicked again once when nothing opened; what it looked like each time goes to ``trace``."""
@@ -138,7 +146,7 @@ async def open_challenge(surf, pointer, wait=10.0, tries=2, trace=None):
             except Exception:
                 break
             if trace is not None:
-                trace.append({"try": attempt, "path": "pointer", "outer": _rect(outer), "found": bool(node),
+                trace.append({"try": attempt, "path": "keyboard" if attempt else "pointer", "outer": _rect(outer), "found": bool(node),
                               "checked": dict(zip(attrs[::2], attrs[1::2])).get("aria-checked")})
             if outer["width"] < 50 or outer["y"] < 0:
                 break
@@ -146,7 +154,10 @@ async def open_challenge(surf, pointer, wait=10.0, tries=2, trace=None):
                                         "width": inner["width"], "height": inner["height"]}, rng=pointer.rng)
             await surf.send("Page.bringToFront")
             await asyncio.sleep(pointer.rng.uniform(0.8, 1.8))
-            await pointer.click(x, y, min(inner["width"], inner["height"]))
+            if attempt:
+                await _press_space(surf, pointer.rng)
+            else:
+                await pointer.click(x, y, min(inner["width"], inner["height"]))
             end = time.monotonic() + wait
             while time.monotonic() < end:
                 await asyncio.sleep(0.5)
