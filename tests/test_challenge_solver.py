@@ -176,9 +176,9 @@ def test_with_program_stamps_the_program_onto_every_task():
         seen.append(task)
         return {"token": "T"}
 
-    wrapped = _with_program(solver, "h1:gitlab")
+    wrapped = _with_program(solver, "h1:example")
     asyncio.run(wrapped({"kind": "arkose", "sitekey": "K"}))
-    assert seen[0] == {"kind": "arkose", "sitekey": "K", "program": "h1:gitlab"}
+    assert seen[0] == {"kind": "arkose", "sitekey": "K", "program": "h1:example"}
 
 
 def test_image_geometry_helpers():

@@ -259,7 +259,7 @@ WARM_SITES = (
 def _with_program(solver, program):
     """Stamp the session's program onto every challenge task before the solver sees it.
 
-    A session tagged for a program (``tags["program"] = "h1:gitlab"``) routes its solves to that program,
+    A session tagged for a program (``tags["program"] = "h1:example"``) routes its solves to that program,
     so the gated adapter can scope-check and ledger against it. No program tag means no field, which the
     adapter treats as a refusal, so a solve never leaves without a program behind it.
     """
@@ -300,19 +300,39 @@ def _is_web(page):
     return page.url.startswith(("http://", "https://"))
 
 
+def _label_glob(host, base, subdomains):
+    """A dotted pattern with a ``*`` inside a label (scope-gate semantics): a ``*`` is ``[a-z0-9-]*``
+    within one label and never crosses a dot, a ``*`` is never allowed in the last two labels (the
+    registrable domain and TLD stay literal), and ``subdomains`` prefixes one or more subdomain labels."""
+    labels = base.split(".")
+    if len(labels) < 3 or any("*" in x for x in labels[-2:]):
+        return False
+    pat = r"\.".join(re.escape(x).replace(r"\*", "[a-z0-9-]*") for x in labels)
+    return re.fullmatch((r"(?:[a-z0-9-]+\.)+" if subdomains else "") + pat, host) is not None
+
+
 def _host_in_allowlist(host, allow):
-    """Scope-gate host matching for the document guard. An exact entry matches only that host; a
-    ``*.domain`` entry matches its subdomains (sub.domain, a.b.domain) but NOT the apex (domain itself,
-    which is a separate exact entry) -- the same semantics as the BBP scope gate."""
+    """Scope-gate host matching for the document guard, matching the scope gate host-for-host. An entry
+    with no ``*`` is an exact host. A ``*.domain`` entry matches the subdomains of ``domain`` only, not the
+    apex (list the apex as its own exact entry). A ``*`` inside a label is ``[a-z0-9-]*`` within that label
+    (never crossing a dot), and a ``*`` is never allowed in the last two labels, so ``www.amazon.*`` is
+    refused."""
     host = (host or "").lower().rstrip(".")
     if not host:
         return False
     for entry in allow:
         entry = (entry or "").lower().rstrip(".")
-        if entry.startswith("*."):
-            if host.endswith("." + entry[2:]):
+        if not entry:
+            continue
+        if "*" not in entry:
+            if host == entry:
                 return True
-        elif host == entry:
+            continue
+        base = entry[2:] if entry.startswith("*.") else entry
+        if "*" in base:
+            if _label_glob(host, base, entry.startswith("*.")):
+                return True
+        elif host.endswith("." + base):
             return True
     return False
 
@@ -2390,7 +2410,7 @@ class Session:
 
     async def set_tag(self, key, value):
         """Set a metadata tag on the session and persist it, so later ``hutch call`` processes read it
-        (the pool restores tags from session.json). The program tag (``set_tag program h1:gitlab``) routes
+        (the pool restores tags from session.json). The program tag (``set_tag program h1:example``) routes
         a session's captcha solves to that program, which the gated solver adapter requires."""
         self.tags[str(key)] = value
         self._save_meta()
@@ -3422,7 +3442,7 @@ class Session:
         request) is blocked at the browser; subresources and iframes are untouched, so a reCAPTCHA or SSO
         iframe still loads. ``hosts`` is a comma/space list of exact hosts and ``*.domain`` wildcards
         (subdomains only, not the apex); empty clears the guard. The list is EXPLICIT -- Hutch does not
-        resolve a program to its hosts; the caller (BBP's scope gate) owns it. Persisted in the session meta,
+        resolve a program to its hosts; the caller (the scope gate) owns it. Persisted in the session meta,
         so it survives across ``hutch call`` processes."""
         items = [h.rstrip(".") for h in re.split(r"[,\s]+", (hosts or "").lower()) if h]
         self._allow = items

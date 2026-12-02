@@ -331,7 +331,7 @@ async def test_screenshot_masks_a_secret_filled_reformatting_field(tmp_path, sit
     # redact covers text but not pixels, and the field matches no masking heuristic -- only the value match
     monkeypatch.setenv("HUTCH_SECRETS", str(tmp_path / "secrets.json"))
     from hutch import secrets as _secrets
-    _secrets.set_secret("phone_pii", "919876543210", ["localhost"])
+    _secrets.set_secret("phone_pii", "915550100100", ["localhost"])
     async with Pool(base_dir=str(tmp_path)) as p:
         s = await p.create("sc", headless=True)
         await s.goto(site + "secret_field.html")
@@ -347,7 +347,7 @@ async def test_screenshot_masks_from_disk_without_in_process_state(tmp_path, sit
     # time; the blur must come from the on-disk secret store, not in-process memory
     monkeypatch.setenv("HUTCH_SECRETS", str(tmp_path / "secrets.json"))
     from hutch import secrets as _secrets
-    _secrets.set_secret("phone_pii", "919876543210", ["localhost"])
+    _secrets.set_secret("phone_pii", "915550100100", ["localhost"])
     async with Pool(base_dir=str(tmp_path)) as p:
         s = await p.create("sd", headless=True)
         await s.goto(site + "secret_field.html")
@@ -369,7 +369,7 @@ def test_screenshot_blurs_a_secret_across_two_cli_processes(tmp_path, monkeypatc
     secrets_file = str(tmp_path / "secrets.json")
     monkeypatch.setenv("HUTCH_SECRETS", secrets_file)
     from hutch import secrets as _secrets
-    _secrets.set_secret("phone_pii", "919876543210", ["localhost"])
+    _secrets.set_secret("phone_pii", "915550100100", ["localhost"])
 
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=_FIX)
     handler.log_message = lambda *a: None
@@ -427,6 +427,23 @@ def test_host_in_allowlist_wildcard_vs_apex():
     assert not _host_in_allowlist("evil.com", ["example.com"])
     assert not _host_in_allowlist("notexample.com", ["*.example.com"])  # suffix must be a dotted boundary
     assert _host_in_allowlist("API.Example.com", ["*.example.com"])     # case-insensitive
+
+
+@pytest.mark.parametrize("entry,host,ok", [
+    ("app*.hubspot.com", "app.hubspot.com", True),
+    ("app*.hubspot.com", "app-eu1.hubspot.com", True),
+    ("app*.hubspot.com", "x.app.hubspot.com", False),   # a star does not cross a dot
+    ("app*.hubspot.com", "evilapp.hubspot.com", False),  # the label must start with "app"
+    ("*-api-*.acronis.com", "eu-api-2.acronis.com", True),
+    ("*.sip.*.twilio.com", "a.sip.us1.twilio.com", True),
+    ("*.sip.*.twilio.com", "sip.us1.twilio.com", False),  # leading *. needs >= 1 subdomain label
+    ("www.amazon.*", "www.amazon.evil", False),           # a star in the last two labels is refused
+    ("*.pattex.*", "shop.pattex.de", False),
+])
+def test_host_in_allowlist_label_globs(entry, host, ok):
+    # mirrors the scope gate's label-glob semantics (a star within one label, leading *. = subdomains)
+    from hutch.session import _host_in_allowlist
+    assert _host_in_allowlist(host, [entry]) is ok
 
 
 @pytest.mark.asyncio
