@@ -1,0 +1,82 @@
+"""Classical object proposals on a challenge canvas, numpy and Pillow only.
+
+Objects are what stands out from a median-filtered background estimate, measured at quarter scale so a pure
+Python component walk stays cheap. A canvas that holds a photo grid instead of sprites is split by its
+uniform gutters (:func:`grid`).
+"""
+
+from collections import deque
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+
+def runs(mask):
+    """Inclusive (start, end) spans of True in a 1-d mask."""
+    out, start = [], None
+    for i, v in enumerate([*mask, False]):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            out.append((start, i - 1))
+            start = None
+    return out
+
+
+def otsu(values, bins=64):
+    hist, edges = np.histogram(values, bins)
+    p = hist / max(hist.sum(), 1)
+    centers = (edges[:-1] + edges[1:]) / 2
+    best, cut = -1.0, edges[1]
+    for i in range(1, bins):
+        w0, w1 = p[:i].sum(), p[i:].sum()
+        if w0 and w1:
+            spread = w0 * w1 * ((p[:i] * centers[:i]).sum() / w0 - (p[i:] * centers[i:]).sum() / w1) ** 2
+            if spread > best:
+                best, cut = spread, edges[i]
+    return cut
+
+
+def components(mask):
+    """Bounding boxes ``(x0, y0, x1, y1, area)`` of 4-connected True regions."""
+    h, w = mask.shape
+    seen = np.zeros(mask.shape, bool)
+    out = []
+    for y, x in zip(*np.nonzero(mask)):
+        if seen[y, x]:
+            continue
+        seen[y, x] = True
+        queue, area = deque([(y, x)]), 0
+        x0, y0, x1, y1 = x, y, x, y
+        while queue:
+            cy, cx = queue.popleft()
+            area += 1
+            x0, y0, x1, y1 = min(x0, cx), min(y0, cy), max(x1, cx), max(y1, cy)
+            for ny, nx in ((cy + 1, cx), (cy - 1, cx), (cy, cx + 1), (cy, cx - 1)):
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    queue.append((ny, nx))
+        out.append((int(x0), int(y0), int(x1) + 1, int(y1) + 1, area))
+    return out
+
+
+def proposals(img, scale=4, floor=25, min_area=30):
+    """Boxes ``[x, y, w, h]`` of objects on a canvas image, largest first."""
+    small = img.convert("RGB").resize((max(img.width // scale, 1), max(img.height // scale, 1)), Image.BILINEAR)
+    background = small.filter(ImageFilter.MedianFilter(31))
+    diff = np.abs(np.asarray(small, float) - np.asarray(background, float)).max(2)
+    mask = Image.fromarray(((diff > max(otsu(diff), floor)) * 255).astype(np.uint8))
+    mask = mask.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MinFilter(3))
+    found = sorted((c for c in components(np.asarray(mask) > 0) if c[4] >= min_area), key=lambda c: -c[4])
+    return [[x0 * scale, y0 * scale, (x1 - x0) * scale, (y1 - y0) * scale] for x0, y0, x1, y1, _ in found]
+
+
+def grid(img, tol=10, gutter=0.9):
+    """Cells ``[x, y, w, h]`` (row-major) of a photo grid laid out on a flat canvas colour, else None."""
+    a = np.asarray(img.convert("RGB"), int)
+    flat = np.abs(a - a[8, 8]).max(2) < tol
+    cols = [c for c in runs(flat.mean(0) < gutter) if c[1] - c[0] > 20]
+    rows = [r for r in runs(flat.mean(1) < gutter) if r[1] - r[0] > 20]
+    if len(cols) < 2 or len(rows) < 2:
+        return None
+    return [[c[0], r[0], c[1] - c[0] + 1, r[1] - r[0] + 1] for r in rows for c in cols]

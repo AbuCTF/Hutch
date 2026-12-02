@@ -21,7 +21,7 @@ dependencies = [
 mcp = ["mcp>=1.0,<2"]
 dev = ["pytest>=7.0", "pytest-asyncio>=1.0"]
 patchright = ["patchright==1.64.4"]
-vision = ["numpy>=1.24", "pillow>=10", "onnxruntime>=1.17"]
+vision = ["numpy>=1.24", "pillow>=10", "onnxruntime>=1.17", "tokenizers>=0.15"]
 all = ["hutch[mcp,patchright]"]
 
 [project.urls]

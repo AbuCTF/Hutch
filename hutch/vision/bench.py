@@ -16,11 +16,13 @@ import statistics
 import time
 
 import hutch
-from hutch.vision import corpus
+from hutch.vision import corpus, skills
 
 HANDLERS = {
     "oracle": lambda page: {**page["answer"], "confidence": 1.0},
     "stub": lambda page: None,
+    "local": lambda page: skills.solve(page),
+    "local-raw": lambda page: skills.answer(page),
 }
 
 HISTORY = os.path.expanduser("~/.hutch/hcaptcha/bench.jsonl")

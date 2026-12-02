@@ -66,3 +66,91 @@ def test_bench_oracle_and_stub(tmp_path, capsys):
     bench.main(["--corpus", str(tmp_path), "--handlers", "oracle", "--history", str(history)])
     assert "| vial | 2 | 100% | 100% |" in capsys.readouterr().out
     assert json.loads(history.read_text())["sessions_local"] == 2
+
+
+def _canvas():
+    import numpy as np
+    from PIL import Image
+    rng = np.random.default_rng(0)
+    a = (rng.normal(200, 4, (320, 480, 3))).clip(0, 255).astype("uint8")
+    a[40:100, 50:120] = (200, 40, 40)
+    a[180:260, 300:360] = (30, 30, 160)
+    return Image.fromarray(a)
+
+
+def test_proposals_find_objects_on_a_noisy_background():
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import cv
+    boxes = cv.proposals(_canvas())
+    assert len(boxes) == 2
+    big, small = boxes
+    assert abs(big[0] - 300) <= 8 and abs(big[1] - 180) <= 8 and abs(big[2] - 60) <= 12
+    assert abs(small[0] - 50) <= 8 and abs(small[1] - 40) <= 8
+
+
+def test_grid_splits_a_photo_grid_on_flat_gutters():
+    import pytest
+    np = pytest.importorskip("numpy")
+    from PIL import Image
+    from hutch.vision import cv
+    a = np.full((330, 480, 3), 215, "uint8")
+    for r in range(3):
+        for c in range(3):
+            a[10 + r * 110:110 + r * 110, 70 + c * 110:170 + c * 110] = (40 * r + 20, 60 * c + 30, 90)
+    cells = cv.grid(Image.fromarray(a))
+    assert len(cells) == 9 and cells[0] == [70, 10, 100, 100] and cells[8] == [290, 230, 100, 100]
+    assert cv.grid(_canvas()) is None
+
+
+class _FakeEmbedder:
+    def images(self, crops):
+        import numpy as np
+        rows = [np.asarray(c, float).mean((0, 1)) for c in crops]
+        return np.array([[1.0, 0.0] if r[0] > r[2] else [0.0, 1.0] for r in rows])
+
+    def texts(self, texts):
+        import numpy as np
+        return np.array([[1.0, 0.0] if "red" in t else [0.0, 1.0] for t in texts])
+
+
+def test_labels_handler_picks_positive_tiles_and_gates(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    from PIL import Image
+    from hutch.vision import embed, skills
+    monkeypatch.setattr(embed, "embedder", lambda: _FakeEmbedder())
+    monkeypatch.setattr(embed, "ready", lambda root=None: True)
+    a = np.zeros((360, 360, 3), "uint8")
+    tiles = [[c * 120, r * 120, 120, 120] for r in range(3) for c in range(3)]
+    for i in (0, 4, 8):
+        x, y, _, _ = tiles[i]
+        a[y:y + 120, x:x + 120] = (220, 20, 20)
+    for i in (1, 2, 3, 5, 6, 7):
+        x, y, _, _ = tiles[i]
+        a[y:y + 120, x:x + 120] = (20, 20, 220)
+    family = {"name": "t", "handler": "labels", "threshold": 0.5, "positive": ["a red thing"], "negative": ["a blue thing"]}
+    monkeypatch.setattr(skills.vision, "route", lambda prompt: family)
+    page = {"prompt": "Select the red things", "tiles": tiles, "image": Image.fromarray(a)}
+    got = skills.solve(page)
+    assert got["cells"] == [1, 5, 9] and got["confidence"] > 0.9
+    family["k"] = 2
+    assert skills.solve(page) is None and skills.answer(page)["confidence"] == 0.0
+
+
+def test_pull_verifies_checksums(tmp_path, monkeypatch):
+    import hashlib
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import embed
+    src = tmp_path / "src"
+    (src / "onnx").mkdir(parents=True)
+    (src / "onnx" / "m.onnx").write_bytes(b"model")
+    good = hashlib.sha256(b"model").hexdigest()
+    monkeypatch.setitem(embed.MODEL, "url", src.as_uri() + "/")
+    monkeypatch.setitem(embed.MODEL, "files", {"onnx/m.onnx": good})
+    (path,) = embed.pull(str(tmp_path / "models"))
+    assert open(path, "rb").read() == b"model" and embed.ready(str(tmp_path / "models"))
+    monkeypatch.setitem(embed.MODEL, "files", {"onnx/m.onnx": "0" * 64})
+    with pytest.raises(RuntimeError):
+        embed.pull(str(tmp_path / "models"))
