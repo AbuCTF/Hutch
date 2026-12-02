@@ -2341,14 +2341,15 @@ class Session:
         return await frame.evaluate(expression, **_driver.main_world(frame))
 
     @_retry_on_disconnect
-    async def frame_click(self, selector, *, name=None, url=None):
+    async def frame_click(self, selector, *, name=None, url=None, nth=0):
         page = self._require_page()
         if not (name or url):
             raise RuntimeError("specify frame name or url")
         frame = _find_frame(page, name, url)
         if not frame:
             raise RuntimeError("frame not found")
-        await frame.click(_ref(selector))
+        # nth picks among several matches in the frame; frame.click is strict and would raise on >1
+        await frame.locator(_ref(selector)).nth(nth).click()
         return await self.page_state()
 
     @_retry_on_disconnect
@@ -2371,17 +2372,18 @@ class Session:
         return await self.page_state()
 
     @_retry_on_disconnect
-    async def frame_rect(self, selector, *, name=None, url=None):
+    async def frame_rect(self, selector, *, name=None, url=None, nth=0):
         """The element's rectangle ``{x, y, width, height}`` in page-viewport coordinates, resolved across
         frame boundaries including a cross-origin OOPIF, so a point inside it can be clicked with
         ``mouse_click``: a tile centre (x + width/2, y + height/2), or a chosen point (x + dx, y + dy) in a
         single-image challenge. With ``name``/``url`` the element is looked up in that child frame (``url`` is
-        a substring match), else on the active page. ``None`` when the element has no box (not rendered)."""
+        a substring match), else on the active page. ``nth`` picks among several matches (default the first).
+        ``None`` when the element has no box (not rendered)."""
         page = self._require_page()
         frame = _find_frame(page, name, url) if (name or url) else page
         if not frame:
             raise RuntimeError("frame not found")
-        return await frame.locator(_ref(selector)).first.bounding_box()
+        return await frame.locator(_ref(selector)).nth(nth).bounding_box()
 
     @_retry_on_disconnect
     async def is_native(self):
@@ -2777,6 +2779,30 @@ class Session:
     async def mouse_wheel(self, delta_x, delta_y):
         page = self._require_page()
         await page.mouse.wheel(delta_x, delta_y)
+
+    @_retry_on_disconnect
+    async def drag(self, x1, y1, x2, y2, *, steps=25, button="left"):
+        """Press at (x1,y1), move to (x2,y2) along an eased path, release -- the whole gesture in one call,
+        for a slider / jigsaw captcha. Split across ``hutch call`` processes a drag loses the mouse position
+        between calls and fires pointerdown at 0,0; one call keeps it. Coordinates are page-viewport pixels
+        (e.g. from ``frame_rect``). ``steps`` sets the interpolation granularity of the non-humanized path."""
+        page = self._require_page()
+        x1, y1, x2, y2 = float(x1), float(y1), float(x2), float(y2)
+        if self.humanize:
+            await _human.move(page, x1, y1)
+            await page.mouse.down(button=button)
+            await _human.move(page, x2, y2)
+            await page.mouse.up(button=button)
+        else:
+            await page.mouse.move(x1, y1)
+            await page.mouse.down(button=button)
+            steps = max(1, int(steps))
+            for i in range(1, steps + 1):
+                t = i / steps
+                e = t * t * (3 - 2 * t)  # smoothstep: the slow-fast-slow velocity a slider check expects
+                await page.mouse.move(x1 + (x2 - x1) * e, y1 + (y2 - y1) * e)
+            await page.mouse.up(button=button)
+        return await self.page_state()
 
     @_retry_on_disconnect
     async def keyboard_press(self, key):

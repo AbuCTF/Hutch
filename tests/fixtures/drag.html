@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>drag gesture fixture</title>
+<body style="margin:0">
+<div id="pad" style="position:absolute;left:0;top:0;width:400px;height:200px"></div>
+<script>
+  // record where the drag pressed, released, and how many moves it took -- a single-call drag presses at
+  // (x1,y1) (not 0,0), moves along an eased path, and releases exactly at (x2,y2).
+  window.__down = null; window.__up = null; window.__moves = 0;
+  const pad = document.getElementById('pad');
+  pad.addEventListener('pointerdown', e => { window.__down = {x: e.clientX, y: e.clientY}; });
+  pad.addEventListener('pointermove', () => { window.__moves++; });
+  pad.addEventListener('pointerup', e => { window.__up = {x: e.clientX, y: e.clientY}; });
+</script>
+</body>

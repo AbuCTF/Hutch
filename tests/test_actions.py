@@ -268,3 +268,28 @@ async def test_frame_fill_retypes_into_a_controlled_input(tmp_path, site):
         await s.frame_fill("#fi", "framed value", name="inner")
         assert await s.frame_evaluate(
             "document.getElementById('fi').value", name="inner") == "framed value"
+
+
+@pytest.mark.asyncio
+async def test_frame_click_and_rect_honor_nth(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("fn", headless=True)
+        await s.goto(site + "frame_multi.html")
+        await asyncio.sleep(0.2)
+        r0 = await s.frame_rect(".b", name="inner", nth=0)
+        r1 = await s.frame_rect(".b", name="inner", nth=1)
+        assert r1["x"] > r0["x"]  # the second match sits to the right of the first
+        await s.frame_click(".b", name="inner", nth=1)
+        assert await s.frame_evaluate("window.__clicked", name="inner") == 1
+
+
+@pytest.mark.asyncio
+async def test_drag_runs_the_whole_gesture_in_one_call(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("dg", headless=True)
+        await s.goto(site + "drag.html")
+        await asyncio.sleep(0.1)
+        await s.drag(30, 40, 200, 40, steps=20)
+        assert await s.evaluate("window.__down") == {"x": 30, "y": 40}  # pressed at the start, not 0,0
+        assert await s.evaluate("window.__up") == {"x": 200, "y": 40}   # released exactly at the target
+        assert await s.evaluate("window.__moves") >= 10                 # eased path, not a single jump

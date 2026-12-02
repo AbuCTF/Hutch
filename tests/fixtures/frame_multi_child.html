@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>frame child: multiple matches</title>
+<button class="b" style="position:absolute;left:10px;top:10px;width:40px;height:20px">A</button>
+<button class="b" style="position:absolute;left:120px;top:10px;width:40px;height:20px">B</button>
+<script>
+  window.__clicked = -1;
+  document.querySelectorAll('.b').forEach((b, i) =>
+    b.addEventListener('click', () => { window.__clicked = i; }));
+</script>
