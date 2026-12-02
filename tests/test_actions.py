@@ -530,3 +530,55 @@ async def test_doc_guard_mid_label_glob_allows_and_logs_blocks_to_disk(tmp_path)
         # cross-process: a fresh Session on the same profile reads the refusal log from disk
         s2 = Session.from_profile_dir(s.profile_dir)
         assert any(b["host"] == "login.hubspot-sso.example" for b in s2.scope_blocks())
+
+
+@pytest.mark.asyncio
+async def test_switch_page_and_close_page_accept_a_string_index(tmp_path, site):
+    # the CLI passes a positional index as a string; switch_page/close_page must coerce it, not TypeError
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("sp", headless=True)
+        await s.goto(site + "newtab_child.html")  # tab 0
+        await s.new_page()                         # tab 1 (about:blank)
+        await s.switch_page("1")
+        assert (await s.evaluate("location.href")) == "about:blank"
+        await s.switch_page("0")
+        assert (await s.evaluate("location.href")).endswith("newtab_child.html")
+        await s.close_page("1")  # string index must not TypeError
+
+
+@pytest.mark.asyncio
+async def test_actions_refuse_on_an_off_allowlist_page(tmp_path, site):
+    # with set_allow on, no action may land on a page whose host is off-list (the wrong-tab OTP guard)
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("ag", headless=True)
+        await s.goto(site + "secret_field.html")  # localhost, allowed (no allowlist yet)
+        await s.set_allow("example.com")           # now localhost is OFF-list
+        with pytest.raises(Exception, match="off the set_allow allowlist"):
+            await s.fill("#phone", "x")            # a locator/typing action refuses
+        with pytest.raises(Exception, match="off the set_allow allowlist"):
+            await s.mouse_click(10, 10)            # a coordinate action refuses too
+        with pytest.raises(Exception, match="off the set_allow allowlist"):
+            await s.keyboard_type("x")             # a key action refuses too
+
+
+@pytest.mark.asyncio
+async def test_goto_opens_a_fresh_tab_instead_of_driving_an_off_allowlist_tab(tmp_path):
+    import http.server
+    import threading
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=_FIX)
+    handler.log_message = lambda *a: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    try:
+        async with Pool(base_dir=str(tmp_path)) as p:
+            s = await p.create("gr", headless=True)
+            await s.goto(f"http://127.0.0.1:{port}/newtab_child.html")   # off-list-to-be tab (no allowlist yet)
+            await s.set_allow("localhost")                               # 127.0.0.1 now off-list
+            await s.goto(f"http://localhost:{port}/secret_field.html")   # allowed; must NOT drive the 127.0.0.1 tab
+            assert "localhost" in (await s.evaluate("location.hostname"))  # active page is a fresh localhost tab
+            urls = [pg.url for pg in s._pages if not pg.is_closed()]
+            assert any("127.0.0.1" in u and "newtab_child" in u for u in urls)  # off-list tab untouched
+            assert any("localhost" in u and "secret_field" in u for u in urls)  # fresh tab for the goto
+    finally:
+        srv.shutdown()

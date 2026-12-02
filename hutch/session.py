@@ -1526,11 +1526,22 @@ class Session:
         # attached to someone's visible browser: work in our own tab, never theirs
         shared = self._browser is not None and not self._owned and not self.headless and self._focus is None
         page = self._spare_tab() if shared else self._active_page()
+        # with set_allow on, never drive an off-list active tab (e.g. a restored warm google tab): open our
+        # own tab, so this navigation and any later fill/keystroke stay on scope
+        off_list = False
+        if page is not None and self._allow and not shared:
+            host = (urllib.parse.urlparse(page.url).hostname or "").lower()
+            off_list = bool(host) and not _host_in_allowlist(host, self._allow)
+            if off_list:
+                page = None
         if page and shared:
             with contextlib.suppress(*_driver.ERRORS):
                 await page.bring_to_front()
         if not page:
             page = await self.new_page()
+            if off_list:
+                self._focus = page  # drive our own tab, not the restored/front one
+                self._claim(page)
         self._last_activity = time.time()
         self._last_url = url
         for attempt in range(max(0, retries) + 1):
@@ -1563,6 +1574,7 @@ class Session:
         if not page:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
+        self._guard_action_host(page)
         self._follow_new_tab_until = time.time() + 2.0  # follow a tab this click opens (e.g. a verify link)
         ref = _ref(selector)
         loc = page.locator(ref).first
@@ -1657,6 +1669,7 @@ class Session:
         if not page:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
+        self._guard_action_host(page)
         ref = _ref(selector)
         val = self._secret(value, page)
 
@@ -1695,6 +1708,7 @@ class Session:
         if not page:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
+        self._guard_action_host(page)
         if self.humanize:
             await _human.click(page, page.locator(_ref(selector)).first)
             await _human.type_text(page, self._secret(text, page))
@@ -1719,6 +1733,7 @@ class Session:
         if not page:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
+        self._guard_action_host(page)
         await page.select_option(_ref(selector), value)
         return await self.page_state()
 
@@ -1853,6 +1868,7 @@ class Session:
         if not page:
             raise self._detached_error()
         self._last_activity = time.time()
+        self._guard_action_host(page)
         if user_agent:
             await self.cdp_send("Emulation.setUserAgentOverride", {"userAgent": user_agent})
         args = {"kind": kind, "token": token, "key": self._solver_key}
@@ -2277,6 +2293,7 @@ class Session:
     @_retry_on_disconnect
     async def check(self, selector):
         page = self._require_page()
+        self._guard_action_host(page)
         ref = _ref(selector)
         try:
             await page.check(ref, timeout=3000)
@@ -2427,6 +2444,7 @@ class Session:
     @_retry_on_disconnect
     async def frame_click(self, selector, *, name=None, url=None, nth=0):
         page = self._require_page()
+        self._guard_action_host(page)
         if not (name or url):
             raise RuntimeError("specify frame name or url")
         frame = _find_frame(page, name, url)
@@ -2439,6 +2457,7 @@ class Session:
     @_retry_on_disconnect
     async def frame_fill(self, selector, value, *, name=None, url=None):
         page = self._require_page()
+        self._guard_action_host(page)
         if not (name or url):
             raise RuntimeError("specify frame name or url")
         frame = _find_frame(page, name, url)
@@ -2565,6 +2584,7 @@ class Session:
     async def locator_click(self, *, text=None, role=None, name=None,
                             label=None, nth=None, exact=False):
         page = self._require_page()
+        self._guard_action_host(page)
         target = await self._resolve_one(page, text=text, role=role, name=name, label=label,
                                          nth=nth, exact=exact)
         if target is None:
@@ -2577,6 +2597,7 @@ class Session:
     async def locator_fill(self, value, *, label=None, placeholder=None,
                            role=None, name=None, nth=None, exact=False):
         page = self._require_page()
+        self._guard_action_host(page)
         target = await self._resolve_one(page, label=label, placeholder=placeholder,
                                          role=role, name=name, nth=nth, exact=exact)
         if target is None:
@@ -2640,6 +2661,7 @@ class Session:
     async def switch_page(self, index):
         if not self._context:
             raise RuntimeError(f"session '{self.name}' not launched")
+        index = int(index)  # the CLI passes a positional index as a string
         pages = [p for p in self._pages if not p.is_closed()]
         if index < 0 or index >= len(pages):
             raise RuntimeError(f"page index {index} out of range (0-{len(pages)-1})")
@@ -2684,8 +2706,8 @@ class Session:
             target = self._focus if not self._owned and not self.headless else self._active_page()
             if target is None or target.is_closed():
                 return None
-        elif 0 <= index < len(pages):
-            target = pages[index]
+        elif 0 <= int(index) < len(pages):  # the CLI passes a positional index as a string
+            target = pages[int(index)]
         else:
             raise RuntimeError(f"page index {index} out of range")
         if self._focus is target:
@@ -2848,6 +2870,7 @@ class Session:
     @_retry_on_disconnect
     async def mouse_click(self, x, y, *, button="left", click_count=1, delay=0):
         page = self._require_page()
+        self._guard_action_host(page)
         x, y = float(x), float(y)
         if self.humanize:
             await _human.move(page, x, y)
@@ -2861,6 +2884,7 @@ class Session:
     @_retry_on_disconnect
     async def mouse_dblclick(self, x, y, *, button="left", delay=0):
         page = self._require_page()
+        self._guard_action_host(page)
         x, y = float(x), float(y)
         await page.mouse.dblclick(x, y, button=button, delay=delay)
         return await self.page_state()
@@ -2877,11 +2901,13 @@ class Session:
     @_retry_on_disconnect
     async def mouse_down(self, *, button="left"):
         page = self._require_page()
+        self._guard_action_host(page)
         await page.mouse.down(button=button)
 
     @_retry_on_disconnect
     async def mouse_up(self, *, button="left"):
         page = self._require_page()
+        self._guard_action_host(page)
         await page.mouse.up(button=button)
 
     @_retry_on_disconnect
@@ -2896,6 +2922,7 @@ class Session:
         between calls and fires pointerdown at 0,0; one call keeps it. Coordinates are page-viewport pixels
         (e.g. from ``frame_rect``). ``steps`` sets the interpolation granularity of the non-humanized path."""
         page = self._require_page()
+        self._guard_action_host(page)
         x1, y1, x2, y2 = float(x1), float(y1), float(x2), float(y2)
         if self.humanize:
             await _human.move(page, x1, y1)
@@ -2916,12 +2943,14 @@ class Session:
     @_retry_on_disconnect
     async def keyboard_press(self, key):
         page = self._require_page()
+        self._guard_action_host(page)
         await page.keyboard.press(key)
         return await self.page_state()
 
     @_retry_on_disconnect
     async def keyboard_type(self, text, *, delay=0):
         page = self._require_page()
+        self._guard_action_host(page)
         await page.keyboard.type(self._secret(text, page), delay=delay)
         return await self.page_state()
 
@@ -3481,6 +3510,16 @@ class Session:
             with open(tmp, "w") as f:
                 json.dump(log, f)
             os.replace(tmp, self._blocks_file())
+
+    def _guard_action_host(self, page):
+        """With set_allow active, refuse an action on a page whose host is off the allowlist -- so a secret,
+        OTP, keystroke, click or coordinate meant for the target can never land on a restored off-scope tab
+        (e.g. the warm google account). Frame and coordinate actions check the main page host too."""
+        if not self._allow or page is None:
+            return
+        host = (urllib.parse.urlparse(page.url).hostname or "").lower()
+        if host and not _host_in_allowlist(host, self._allow):
+            raise RuntimeError(f"refusing to act on '{host}': off the set_allow allowlist")
 
     async def _install_doc_guard(self):
         if self._doc_guard_on is not self._context:
