@@ -352,8 +352,13 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             frame, outer = (await open_challenge(surf, pointer, trace=trace)) or (None, None)
         if frame is None:
             outcome = {"solved": bool(history), "reason": "no challenge on screen"}
-            if trace and not history:
-                outcome["checkbox"] = trace
+            if not history:
+                token = await _token(surf)
+                if token:
+                    outcome = {"solved": True, "reason": "passed passively"}
+                elif trace:
+                    outcome["checkbox"] = trace
+                    outcome["token"] = token
             break
         page = await read(surf, frame, outer)
         for _ in range(8):

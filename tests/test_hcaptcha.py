@@ -58,8 +58,10 @@ class Challenge(challenge.Surface):
             return {"result": {"value": [1280, 720]}}
         return {}
 
+    token = True
+
     async def evaluate(self, expression):
-        return [1280, 720]
+        return self.token if "h-captcha-response" in expression else [1280, 720]
 
     async def child_frames(self):
         return [FRAME] if self.open else []
@@ -154,7 +156,7 @@ async def test_a_trusted_local_answer_spends_no_fallback(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_no_challenge_frame_means_nothing_to_solve(tmp_path):
     surf = Challenge(_drag_view(), "x")
-    surf.open = False
+    surf.open, surf.token = False, False
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), None, root=str(tmp_path))
     assert not out["solved"] and out["pages"] == 0
 
@@ -285,7 +287,19 @@ async def test_a_checkbox_that_opens_nothing_is_clicked_twice_and_reported(tmp_p
             return [{"id": "cb", "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=checkbox", "key": 2}]
 
     surf = Closed(_drag_view(), "x")
+    surf.token = False
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), None, root=str(tmp_path))
     assert out["reason"] == "no challenge on screen" and not out["solved"]
     assert len(out["checkbox"]) == 2 and out["checkbox"][0]["outer"] == [100, 50, 500, 470]
     assert len([e for e in surf.events if e["type"] == "mousePressed"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_token_after_the_checkbox_without_a_challenge_is_a_passive_pass(tmp_path):
+    class Passive(Challenge):
+        async def child_frames(self):
+            return [{"id": "cb", "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=checkbox", "key": 2}]
+
+    surf = Passive(_drag_view(), "x")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), None, root=str(tmp_path))
+    assert out["solved"] and out["reason"] == "passed passively" and out["pages"] == 0
