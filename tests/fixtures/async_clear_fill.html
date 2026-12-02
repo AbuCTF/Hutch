@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>async-clearing controlled-input fixture</title>
+<input id="ai" type="text">
+<script>
+  // A controlled input that ACCEPTS a programmatic set (so the field is non-empty on the next line of
+  // fill()), then clears it on the following task unless real keystrokes arrived. This exercises the
+  // settle + re-check path: the immediate check sees the value, only the post-settle check sees it gone.
+  const el = document.getElementById('ai');
+  let typed = false;
+  el.addEventListener('keydown', () => { typed = true; });
+  el.addEventListener('input', () => {
+    if (!typed) setTimeout(() => { if (!typed) el.value = ''; }, 0);
+  });
+</script>

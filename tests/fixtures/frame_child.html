@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>frame child: controlled input</title>
+<input id="fi" type="text">
+<script>
+  // Same controlled-input behaviour as react_fill.html, but inside a child frame: a programmatic set is
+  // rejected (field empties) while real typed keystrokes are kept, so frame_fill() must retype.
+  const el = document.getElementById('fi');
+  el.addEventListener('keydown', () => { el.__typed = true; });
+  el.addEventListener('input', () => {
+    if (!el.__typed) { el.value = ''; }
+    el.__typed = false;
+  });
+</script>

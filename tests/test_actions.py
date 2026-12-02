@@ -225,3 +225,46 @@ async def test_click_redirects_a_hidden_radix_input_to_its_button(tmp_path, site
         await s.goto(site + "radix_checkbox.html")
         await s.click("#rx-input", wait_after=None)
         assert await s.evaluate("window.__rxChecked") is True
+
+
+# v0.42 fill robustness: fail loud on a target that cannot take text; survive an async-clearing controlled
+# input; the same retype robustness inside a frame.
+
+@pytest.mark.asyncio
+async def test_fill_fails_loud_on_a_hidden_input(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("fh", headless=True)
+        await s.goto(site + "hidden_input.html")
+        with pytest.raises(Exception, match="hidden"):
+            await s.fill("#secret", "x")  # display:none until the reveal button is clicked
+
+
+@pytest.mark.asyncio
+async def test_fill_fails_loud_on_a_missing_selector(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("fm", headless=True)
+        await s.goto(site + "hidden_input.html")
+        with pytest.raises(Exception, match="no element matches"):
+            await s.fill("#nope", "x")
+
+
+@pytest.mark.asyncio
+async def test_fill_retypes_after_an_async_clear(tmp_path, site):
+    # the field accepts the programmatic set, then clears it a tick later; the immediate check passes but
+    # the post-settle re-check catches the clear and retypes for real
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("ac", headless=True)
+        await s.goto(site + "async_clear_fill.html")
+        await s.fill("#ai", "late value")
+        assert await s.evaluate("document.getElementById('ai').value") == "late value"
+
+
+@pytest.mark.asyncio
+async def test_frame_fill_retypes_into_a_controlled_input(tmp_path, site):
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("ff", headless=True)
+        await s.goto(site + "frame_fill.html")
+        await asyncio.sleep(0.2)
+        await s.frame_fill("#fi", "framed value", name="inner")
+        assert await s.frame_evaluate(
+            "document.getElementById('fi').value", name="inner") == "framed value"

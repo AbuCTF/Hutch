@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>hidden-until-revealed input fixture</title>
+<!-- the email field exists but is display:none until "Sign up with email" is clicked; a fill on it would
+     silently no-op, so fill() must fail loud (and a selector that matches nothing must fail loud too). -->
+<button id="reveal">Sign up with email</button>
+<input id="secret" type="text" style="display:none">
+<script>
+  document.getElementById('reveal').addEventListener('click', () => {
+    document.getElementById('secret').style.display = '';
+  });
+</script>

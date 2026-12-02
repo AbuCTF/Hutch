@@ -342,6 +342,12 @@ _CLICKABLE_JS = ("e => { const s = getComputedStyle(e), r = e.getBoundingClientR
                  " return r.width >= 4 && r.height >= 4 && s.visibility !== 'hidden' && s.display !== 'none'"
                  " && parseFloat(s.opacity || '1') > 0.05 && s.pointerEvents !== 'none'; }")
 
+# Whether a fill can reach this field. A field revealed only after a click (display:none / zero box) or a
+# type=hidden field silently swallows a fill, so a hidden target must fail loud, not no-op. Unlike a click,
+# a working controlled input can be opacity:0, so opacity is deliberately not part of this gate.
+_FILLABLE_JS = ("e => { const s = getComputedStyle(e), r = e.getBoundingClientRect();"
+                " return r.width >= 4 && r.height >= 4 && s.visibility !== 'hidden' && s.display !== 'none'; }")
+
 
 def _is_disconnect(exc):
     """Return True if exc signals a dead page/context/browser."""
@@ -1516,23 +1522,55 @@ class Session:
         pt = await page.eval_on_selector(ref, _PROXY_POINT_JS)
         await page.mouse.click(pt["x"], pt["y"])
 
-    async def _took_value(self, page, ref, min_len=1):
+    async def _took_value(self, root, ref, min_len=1):
         """Whether a field holds at least ``min_len`` chars: a React controlled input can drop a programmatic
-        set (ends empty), and a locator op cut short mid-type leaves a partial value -- both fall short."""
+        set (ends empty), and a locator op cut short mid-type leaves a partial value -- both fall short.
+        ``root`` is a page or a frame (both resolve ``ref`` the same way)."""
         try:
-            return bool(await page.eval_on_selector(
+            return bool(await root.eval_on_selector(
                 ref, "(e, n) => (('value' in e ? e.value : e.textContent) || '').length >= n", min_len))
         except Exception:
             return True  # an odd target we cannot read: do not force a retype
 
-    async def _type_into(self, page, ref, value):
+    async def _type_into(self, root, ref, value, keyboard):
         """Focus a field over evaluate (not a locator op that can stall) and type the real keystrokes a
-        controlled input accepts; select-all first so an existing value is replaced, not appended."""
+        controlled input accepts; select-all first so an existing value is replaced, not appended. ``root``
+        is the page or frame that owns the field, ``keyboard`` the page keyboard (frames share it)."""
         try:
-            await page.eval_on_selector(ref, "e => { e.focus(); if (e.select) e.select(); }")
+            await root.eval_on_selector(ref, "e => { e.focus(); if (e.select) e.select(); }")
         except Exception:
             pass
-        await page.keyboard.type(value)
+        await keyboard.type(value)
+
+    async def _fillable_gate(self, root, ref, selector):
+        """Fail loud instead of silently no-op'ing on a fill target that cannot take text: a selector that
+        matches nothing, or a field that is not rendered -- revealed only after a click, or ``type=hidden``.
+        A visible but React-controlled field that merely drops a programmatic set passes the gate and is
+        handled by the retype path."""
+        try:
+            el = await root.query_selector(ref)
+        except Exception:
+            return  # odd selector engine: let the fill path try and report
+        if el is None:
+            raise RuntimeError(f"no element matches '{selector}'")
+        try:
+            ok = bool(await el.evaluate(_FILLABLE_JS))
+        except Exception:
+            return  # cannot evaluate an odd target: do not block a legitimate fill
+        if not ok:
+            raise RuntimeError(f"'{selector}' is hidden; reveal it first")
+
+    async def _ensure_filled(self, root, ref, val, keyboard):
+        """After a fill, make sure the value actually stuck. A React controlled input can drop a programmatic
+        set outright, or accept it and clear it a tick later; re-check after a short settle and, if the field
+        falls short, retype the real keystrokes over CDP (which a controlled input keeps)."""
+        if not val:
+            return
+        if await self._took_value(root, ref, len(val)):
+            await asyncio.sleep(0.15)  # a controlled input can clear a programmatic set a tick later
+            if await self._took_value(root, ref, len(val)):
+                return
+        await self._type_into(root, ref, val, keyboard)
 
     @_retry_on_disconnect
     async def fill(self, selector, value, *, press_enter=False):
@@ -1556,14 +1594,14 @@ class Session:
             else:
                 await page.fill(ref, val, timeout=4000)
 
+        await self._fillable_gate(page, ref, selector)
         try:
             await asyncio.wait_for(_primary(), 8)  # bounded: some pages stall a locator op for 30s
         except Exception:
             pass
-        # if the value did not land -- a React controlled input dropped it, or the op was cut short -- type it
-        # over CDP (evaluate focus + keyboard), which succeeds even where locator actionability stalls
-        if val and not await self._took_value(page, ref, len(val)):
-            await self._type_into(page, ref, val)
+        # make sure the value stuck -- a React controlled input can drop it or clear it a tick later; the
+        # retype (evaluate focus + keyboard) succeeds even where locator actionability stalls
+        await self._ensure_filled(page, ref, val, page.keyboard)
         if press_enter:
             try:
                 await page.eval_on_selector(ref, "e => e.focus()")  # target the field without a locator op
@@ -2321,7 +2359,15 @@ class Session:
         frame = _find_frame(page, name, url)
         if not frame:
             raise RuntimeError("frame not found")
-        await frame.fill(_ref(selector), self._secret(value, frame))
+        ref = _ref(selector)
+        val = self._secret(value, frame)
+        await self._fillable_gate(frame, ref, selector)
+        try:
+            await asyncio.wait_for(frame.fill(ref, val, timeout=4000), 8)
+        except Exception:
+            pass
+        # same robustness as fill(): a controlled input in the frame can drop or async-clear the set
+        await self._ensure_filled(frame, ref, val, page.keyboard)
         return await self.page_state()
 
     @_retry_on_disconnect
