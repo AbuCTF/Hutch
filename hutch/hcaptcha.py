@@ -159,7 +159,17 @@ async def read(surf, frame, outer):
     page["image"] = view.resize((round(outer["width"]), round(outer["height"])))
     page["canvas"] = page["canvas"] or [0, 0, *page["image"].size]
     page["type"] = _kind(page)
+    if "example" in page["prompt"].lower():
+        from hutch.vision import cv
+        page["example"] = cv.example(page["image"])
     return page
+
+
+def _blank(page):
+    """Whether the page's canvas has not drawn yet: one flat colour."""
+    import numpy as np
+    x, y, w, h = _work_box(page)
+    return float(np.asarray(page["image"].crop((x, y, x + w, y + h)).convert("L"), float).std()) < 4
 
 
 def _kind(page):
@@ -198,13 +208,39 @@ def _inside(answer, size):
     return answer if any(answer.get(k) for k in ("points", "drags", "cells")) else None
 
 
+def _work_box(page):
+    """The part of the view that holds the puzzle: the tile grid or the canvas, without banner and footer."""
+    if page["tiles"]:
+        xs = [t[0] for t in page["tiles"]] + [t[0] + t[2] for t in page["tiles"]]
+        ys = [t[1] for t in page["tiles"]] + [t[1] + t[3] for t in page["tiles"]]
+        return [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
+    return page["canvas"]
+
+
+def _shift(answer, dx, dy):
+    out = dict(answer)
+    if out.get("points"):
+        out["points"] = [[p[0] + dx, p[1] + dy] for p in out["points"] if len(p) == 2]
+    if out.get("drags"):
+        out["drags"] = [[d[0] + dx, d[1] + dy, d[2] + dx, d[3] + dy] for d in out["drags"] if len(d) == 4]
+    return out
+
+
 async def _fallback(solver, page, family, url):
+    """Ask the solver with only the puzzle pixels: the prompt travels as text, so the banner and footer are not
+    sent. ``image`` is the work area (answers come back in its pixels and are shifted to the view), ``example``
+    the reference picture upscaled, when the page has one."""
     mode = {"binary": "grid", "area": "coordinates", "drag": "drag"}[page["type"]]
-    task = {"kind": "image", "mode": mode, "url": url, "image": _png(page["image"]), "prompt": page["prompt"],
-            "family": family, "instructions": page["prompt"] or "Follow the instructions shown in the image.",
+    x, y, w, h = _work_box(page)
+    task = {"kind": "image", "mode": mode, "url": url, "image": _png(page["image"].crop((x, y, x + w, y + h))),
+            "prompt": page["prompt"], "family": family, "cropped": True,
+            "instructions": page["prompt"] or "Follow the instructions shown in the image.",
             "rows": 3 if mode == "grid" else None, "cols": 3 if mode == "grid" else None}
+    if page["example"]:
+        ex, ey, ew, eh = page["example"]
+        task["example"] = _png(page["image"].crop((ex, ey, ex + ew, ey + eh)).resize((ew * 2, eh * 2)))
     answer = await solver(task) or {}
-    return None if answer.get("error") else _inside(answer, page["image"].size)
+    return None if answer.get("error") else _inside(_shift(answer, x, y), page["image"].size)
 
 
 async def _act(surf, pointer, outer, page, answer):
@@ -275,6 +311,14 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             outcome = {"solved": bool(history), "reason": "no challenge on screen"}
             break
         page = await read(surf, frame, outer)
+        for _ in range(8):
+            if not _blank(page):
+                break
+            await asyncio.sleep(0.7)
+            page = await read(surf, frame, outer)
+        else:
+            outcome = {"solved": False, "reason": "challenge never drew"}
+            break
         fam = vision.route(page["prompt"])
         family = fam["name"] if fam else None
         answer = _local(page) if fam else None

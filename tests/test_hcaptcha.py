@@ -26,7 +26,7 @@ def _drag_view():
 
 
 def _grid_view():
-    return Image.fromarray(np.full((470, 500, 3), 200, "uint8"))
+    return Image.fromarray(np.random.default_rng(1).integers(0, 255, (470, 500, 3), dtype="uint8"))
 
 
 class Challenge(challenge.Surface):
@@ -185,3 +185,44 @@ async def test_a_closed_challenge_without_a_token_is_not_a_pass(tmp_path):
                                _solver({"drags": [[70, 175, 250, 300]]}, []), root=str(tmp_path))
     assert not out["solved"] and "token" in out["reason"]
     assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["outcome"] == "unknown"
+
+
+def _wheels_view():
+    a = np.full((470, 500, 3), 255, "uint8")
+    a[10:100, 10:490] = (0, 128, 138)
+    a[18:92, 400:482] = (200, 60, 60)
+    a[110:460, 10:490] = np.random.default_rng(3).integers(0, 255, (350, 480, 3), dtype="uint8")
+    return Image.fromarray(a)
+
+
+@pytest.mark.asyncio
+async def test_fallback_gets_only_the_canvas_and_the_example_and_answers_shift_back(tmp_path):
+    class Wheels(Challenge):
+        async def frame_send(self, frame):
+            send = await super().frame_send(frame)
+
+            async def wrapped(method, params=None):
+                if method == "DOM.querySelector" and (params or {}).get("selector") == "canvas":
+                    return {"nodeId": 9}
+                if method == "DOM.getBoxModel" and params["nodeId"] == 9:
+                    return {"model": {"content": [10, 110, 490, 110, 490, 460, 10, 460]}}
+                return await send(method, params)
+            return wrapped
+
+    surf, seen = Wheels(_wheels_view(), "Select the vehicle with the same number of wheels as the example"), []
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
+                               _solver({"points": [[30, 40]]}, seen), root=str(tmp_path))
+    task = seen[0]
+    assert task["cropped"] and Image.open(io.BytesIO(base64.b64decode(task["image"]))).size == (480, 350)
+    assert Image.open(io.BytesIO(base64.b64decode(task["example"]))).size == (164, 148)
+    meta = json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())
+    assert meta["answer"] == {"points": [[40, 150]]} and meta["example"] == [400, 18, 82, 74]
+
+
+@pytest.mark.asyncio
+async def test_a_canvas_that_never_draws_is_not_sent_to_the_solver(tmp_path):
+    seen = []
+    surf = Challenge(Image.fromarray(np.full((470, 500, 3), 200, "uint8")), "Click the flower the bee never lands on")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"points": [[5, 5]]}, seen),
+                               root=str(tmp_path))
+    assert not out["solved"] and out["reason"] == "challenge never drew" and not seen

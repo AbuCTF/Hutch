@@ -102,3 +102,36 @@ def badges(img, tol=4, scale=2):
         if 48 <= w <= 100 and 14 <= h <= 34 and area * scale * scale > 0.7 * w * h:
             out.append([x0 * scale, y0 * scale, w, h])
     return sorted(out)
+
+
+def header(img):
+    """The prompt banner of a challenge view: ``([x, y, w, h], colour)``, or ``(None, None)``. It is the first
+    band of rows dominated by one flat colour; the frame border further down is not part of it."""
+    a = np.asarray(img.convert("RGB"), int)
+    top = a[:140:2, ::2].reshape(-1, 3) // 8
+    keys, counts = np.unique(top[:, 0] * 1024 + top[:, 1] * 32 + top[:, 2], return_counts=True)
+    key = int(keys[counts.argmax()])
+    colour = np.array([key // 1024, key // 32 % 32, key % 32]) * 8 + 4
+    hit = np.abs(a - colour).max(2) < 16
+    bands = [r for r in runs(hit.mean(1) > 0.3) if r[1] - r[0] > 30]
+    if not bands:
+        return None, None
+    y0, y1 = bands[0]
+    cols = np.nonzero(hit[y0:y1 + 1].mean(0) > 0.3)[0]
+    return [int(cols.min()), y0, int(cols.max() - cols.min() + 1), y1 - y0 + 1], colour
+
+
+def example(img):
+    """Box ``[x, y, w, h]`` of the reference picture on the banner's right, or None when there is none."""
+    box, colour = header(img)
+    if not box:
+        return None
+    x, y, w, h = box
+    left = x + int(w * 0.6)
+    a = np.asarray(img.convert("RGB"), int)[y + 2:y + h - 2, left:x + w - 2]
+    hit = np.abs(a - colour).max(2) > 30
+    cols, rows = np.nonzero(hit.mean(0) > 0.25)[0], np.nonzero(hit.mean(1) > 0.25)[0]
+    if len(cols) < 20 or len(rows) < 20:
+        return None
+    return [int(left + cols.min()), int(y + 2 + rows.min()), int(cols.max() - cols.min() + 1),
+            int(rows.max() - rows.min() + 1)]
