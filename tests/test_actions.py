@@ -628,3 +628,20 @@ async def test_click_dispatches_exactly_once(tmp_path, site):
         s.humanize = True
         await s.click("#submit")
         assert await s.evaluate("window.__count") == 2  # one more, not two
+
+
+@pytest.mark.asyncio
+async def test_text_output_redacts_a_reformatted_phone(tmp_path, site, monkeypatch):
+    # evaluate/inner_text must redact a phone the page renders reformatted (the exact-value redact misses it),
+    # but must NOT mask a 6-digit OTP the worker needs
+    monkeypatch.setenv("HUTCH_SECRETS", str(tmp_path / "secrets.json"))
+    from hutch import secrets as _secrets
+    _secrets.set_secret("phone_pii", "919876543210", ["localhost"])
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("tr", headless=True)
+        await s.goto(site + "phone_text.html")
+        shown = await s.evaluate("document.getElementById('shown').textContent")
+        assert "98765" not in shown and "43210" not in shown and "[masked]" in shown  # reformatted phone gone
+        otp = await s.evaluate("document.getElementById('otp').textContent")
+        assert "543210" in otp  # a 6-digit OTP stays visible to the worker
+        assert "98765" not in (await s.inner_text("#shown"))  # inner_text redacts it too

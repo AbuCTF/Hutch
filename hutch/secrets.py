@@ -302,7 +302,45 @@ def redact(value, masked=(), learn=None):
         learn.update(found)
     pairs = {v: "[masked]" for v in (*masked, *found)}
     pairs.update({entry["value"]: "{{" + name + "}}" for name, entry in _load().items() if entry.get("value")})
-    return _deep(value, pairs) if pairs else value
+    result = _deep(value, pairs) if pairs else value
+    # a numeric secret (a phone) is often rendered reformatted (+91 98765-43210) and misses a literal match;
+    # redact any digit run whose digits match one, the same matching as the screenshot blur
+    numbers = {_digits(v) for v in (*masked, *found,
+               *(e["value"] for e in _load().values() if e.get("value")))
+               if _phoney(v) and len(_digits(v)) >= 7}
+    return _deep_numbers(result, numbers) if numbers else result
+
+
+_NON_DIGIT = re.compile(r"\D")
+_PHONE_RUN = re.compile(r"\d[\d\s()+.\-]{4,16}\d")
+
+
+def _digits(s):
+    return _NON_DIGIT.sub("", s or "")
+
+
+def _phoney(s):
+    return bool(s) and re.fullmatch(r"[\d\s()+.\-]+", s) is not None
+
+
+def _deep_numbers(value, numbers):
+    if isinstance(value, str):
+        def repl(m):
+            rd = _digits(m.group(0))
+            # require >= 7 digits even in the endswith branch, so a 6-digit OTP that happens to be a phone's
+            # last digits stays VISIBLE to the worker
+            if len(rd) >= 7 and any(rd == sd or sd.endswith(rd) or rd.endswith(sd) for sd in numbers):
+                return "[masked]"
+            return m.group(0)
+        return _PHONE_RUN.sub(repl, value)
+    if isinstance(value, dict):
+        return {k: _deep_numbers(v, numbers) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_deep_numbers(v, numbers) for v in value]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.replace(value, **{f.name: _deep_numbers(getattr(value, f.name), numbers)
+                                             for f in dataclasses.fields(value) if f.init})
+    return value
 
 
 def _deep(value, pairs):
