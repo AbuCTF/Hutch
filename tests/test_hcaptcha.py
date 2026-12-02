@@ -361,3 +361,20 @@ async def test_a_drag_page_waits_for_its_pieces_but_still_answers_when_none_show
     await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"drags": [[50, 50, 200, 200]]}, seen),
                          root=str(tmp_path))
     assert seen and len(reads) >= 6
+
+
+@pytest.mark.asyncio
+async def test_a_token_that_arrives_a_moment_after_the_frame_closes_still_counts(tmp_path):
+    class Late(Challenge):
+        calls = 0
+
+        async def evaluate(self, expression):
+            if "h-captcha-response" in expression:
+                Late.calls += 1
+                return Late.calls > 2
+            return [1280, 720]
+
+    surf = Late(_drag_view(), "Please drag the screw to the empty joint")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
+                               _solver({"drags": [[70, 175, 250, 300]]}, []), root=str(tmp_path))
+    assert out["solved"]

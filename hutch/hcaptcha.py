@@ -377,6 +377,16 @@ async def _token(surf):
         return None
 
 
+async def _token_after_close(surf, wait=4.0):
+    """The host page's token state after the challenge frame closed; the field fills a moment after the close."""
+    end = time.monotonic() + wait
+    token = await _token(surf)
+    while token is False and time.monotonic() < end:
+        await asyncio.sleep(0.5)
+        token = await _token(surf)
+    return token
+
+
 def _record(root, session, history, outcome):
     for step, (page, answer, source, family) in enumerate(history, 1):
         meta = {"id": f"live-{session}-{step:02d}", "session": session, "step": step, "prompt": page["prompt"],
@@ -470,7 +480,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
         step["settle"] = round(time.monotonic() - mark, 1)
         timing.append(step)
         if state == "gone":
-            token = await _token(surf)
+            token = await _token_after_close(surf)
             outcome = ({"solved": True} if token is not False else
                         {"solved": False, "reason": "challenge closed without a token"})
             break
