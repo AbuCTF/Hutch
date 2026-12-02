@@ -452,13 +452,23 @@ async def cmd_call(pool, args):
             kw[key] = _arg(value)
         else:
             positional.append(_pos_arg(token))
-    s = _load(args, args.name)
-    if not s.endpoint and not browser.status(s.profile_dir):
-        _launch(s, headless=True)
-    s = await pool.get(args.name, launch=True)
-    if args.tab is not None:
-        await s.use_tab(await _tab_target(s, args.tab))
-    result = await commands.call(s, args.cmd, kw, positional)
+    from . import daemon
+    handled, result = False, None
+    if daemon.enabled():
+        verdict, value = await daemon.call(args.base_dir, args.name, args.cmd, kw, positional, tab=args.tab)
+        if verdict == "ok":
+            result, handled = value, True
+        elif verdict == "error":
+            raise RuntimeError(str(value))  # a real command error -- surface it like the direct path
+        # "fallback" -> the daemon was unreachable (already logged); run this call in-process
+    if not handled:
+        s = _load(args, args.name)
+        if not s.endpoint and not browser.status(s.profile_dir):
+            _launch(s, headless=True)
+        s = await pool.get(args.name, launch=True)
+        if args.tab is not None:
+            await s.use_tab(await _tab_target(s, args.tab))
+        result = await commands.call(s, args.cmd, kw, positional)
     if isinstance(result, dict) and "dom" in result:
         print(f"{result.get('url', '')}  {result.get('title', '')}")
         if result.get("changes") is not None:
@@ -762,6 +772,11 @@ async def cmd_mcp(_pool, _args):
     mcp_main()
 
 
+async def cmd_daemon(_pool, args):
+    from . import daemon
+    await daemon.serve(base_dir=args.base_dir)
+
+
 async def cmd_mcp_install(_pool, args):
     from . import clients
     if args.list:
@@ -788,7 +803,7 @@ async def cmd_mcp_install(_pool, args):
 
 
 async def _run(args):
-    if args.command in ("mcp", "caido") or args.command not in _POOL_COMMANDS:
+    if args.command in ("mcp", "caido", "daemon") or args.command not in _POOL_COMMANDS:
         await args.func(None, args)
         return
     try:
@@ -978,6 +993,9 @@ def main():
     c.add_argument("cmd", nargs="?", help="command, or help")
     c.add_argument("args", nargs=argparse.REMAINDER, help="values, key=value strings, key:=json")
     c.set_defaults(func=cmd_call)
+
+    c = _sub("daemon", help="run the opt-in session daemon (HUTCH_DAEMON=1 routes hutch call through it)")
+    c.set_defaults(func=cmd_daemon)
 
     c = _sub("clone")
     c.add_argument("src", help="existing session")
