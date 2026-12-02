@@ -83,13 +83,17 @@ def grid(img, tol=10, gutter=0.9):
 
 
 BADGE = (38, 45, 56)
+BADGES = (BADGE, (42, 49, 59))  # recorded captures, live frames
 
 
 def badges(img, tol=4, scale=2):
     """Boxes ``[x, y, w, h]`` of the "+ Move" pills hCaptcha stamps on every draggable piece, left to right.
     The pill colour is fixed UI, so a colour mask closed over its white label finds it exactly."""
     a = np.asarray(img.convert("RGB"), int)
-    mask = Image.fromarray((np.abs(a - BADGE).max(2) < tol).astype(np.uint8) * 255)
+    hit = np.zeros(a.shape[:2], bool)
+    for colour in BADGES:
+        hit |= np.abs(a - colour).max(2) < tol
+    mask = Image.fromarray(hit.astype(np.uint8) * 255)
     mask = mask.resize((mask.width // scale, mask.height // scale), Image.BILINEAR).point(lambda v: 255 * (v > 60))
     mask = mask.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))
     out = []

@@ -157,3 +157,31 @@ async def test_no_challenge_frame_means_nothing_to_solve(tmp_path):
     surf.open = False
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), None, root=str(tmp_path))
     assert not out["solved"] and out["pages"] == 0
+
+
+@pytest.mark.asyncio
+async def test_same_process_frames_keep_their_url_fragment():
+    class Local(Challenge):
+        async def child_frames(self):
+            return []
+
+        async def send(self, method, params=None):
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "top", "url": "https://x/"}, "childFrames": [
+                    {"frame": {"id": "c1", "url": "https://newassets.hcaptcha.com/captcha/v1/a/static/hcaptcha.html",
+                               "urlFragment": "#frame=challenge&id=1"}}]}}
+            return await super().send(method, params)
+
+    found = await hcaptcha.frames(Local(_grid_view(), "x"))
+    assert found == [{"id": "c1", "local": True, "url": "https://newassets.hcaptcha.com/captcha/v1/a/static/hcaptcha.html#frame=challenge&id=1"}]
+    assert hcaptcha.FRAME.search(found[0]["url"])
+
+
+@pytest.mark.asyncio
+async def test_a_closed_challenge_without_a_token_is_not_a_pass(tmp_path):
+    surf = Challenge(_drag_view(), "Please drag the screw to the empty joint")
+    surf.evaluate = lambda expression: asyncio.sleep(0, False)
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
+                               _solver({"drags": [[70, 175, 250, 300]]}, []), root=str(tmp_path))
+    assert not out["solved"] and "token" in out["reason"]
+    assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["outcome"] == "unknown"

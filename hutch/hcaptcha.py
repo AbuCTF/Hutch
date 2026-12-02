@@ -17,19 +17,75 @@ import time
 import uuid
 
 from hutch import challenge as _challenge
+from hutch import human as _human
 from hutch.vision import corpus
 
 FRAME = re.compile(r"hcaptcha\.com/captcha/v\d+/.*frame=challenge")
+CHECKBOX_FRAME = re.compile(r"hcaptcha\.com/captcha/v\d+/.*frame=checkbox")
+CHECKBOX = "#checkbox"
 PROMPT, TILE, CANVAS, SUBMIT, CRUMB = ".prompt-text", "div.task", "canvas", ".button-submit", ".Crumb"
 _TAGS = re.compile(r"<[^>]+>")
 
 
-async def _query(send, selector, *, many=False):
-    root = (await send("DOM.getDocument", {"depth": 0}))["root"]["nodeId"]
-    if many:
-        return (await send("DOM.querySelectorAll", {"nodeId": root, "selector": selector})).get("nodeIds") or []
-    node = (await send("DOM.querySelector", {"nodeId": root, "selector": selector})).get("nodeId")
-    return [node] if node else []
+class _Dom:
+    """DOM reads inside one frame, with boxes in frame pixels. A frame with its own session is read through
+    that session; a same-process frame (same-site embed) through the page's DOM, rooted at its content document."""
+
+    def __init__(self, send, origin=None, owner=None):
+        self.send, self.origin, self.owner, self._root = send, origin, owner, None
+
+    async def root(self):
+        if self._root is None:
+            await self.send("DOM.enable")
+            if self.owner is None:
+                self._root = (await self.send("DOM.getDocument", {"depth": 0}))["root"]["nodeId"]
+            else:
+                await self.send("DOM.getDocument", {"depth": 0})
+                node = (await self.send("DOM.describeNode", {"backendNodeId": self.owner, "depth": 1, "pierce": True}))["node"]
+                doc = node["contentDocument"]["backendNodeId"]
+                self._root = (await self.send("DOM.pushNodesByBackendIdsToFrontend", {"backendNodeIds": [doc]}))["nodeIds"][0]
+        return self._root
+
+    async def query(self, selector, *, many=False):
+        root = await self.root()
+        if many:
+            return (await self.send("DOM.querySelectorAll", {"nodeId": root, "selector": selector})).get("nodeIds") or []
+        node = (await self.send("DOM.querySelector", {"nodeId": root, "selector": selector})).get("nodeId")
+        return [node] if node else []
+
+    async def html(self, node):
+        return (await self.send("DOM.getOuterHTML", {"nodeId": node})).get("outerHTML", "")
+
+    async def box(self, node):
+        box = await _challenge._quad_box(self.send, nodeId=node)
+        if self.origin:
+            box = {**box, "x": box["x"] - self.origin[0], "y": box["y"] - self.origin[1]}
+        return box
+
+
+async def frames(surf):
+    """Every child frame: those with their own session first, then same-process ones with their URL fragment."""
+    out = list(await surf.child_frames())
+    seen = {f["id"] for f in out}
+    try:
+        tree = (await surf.send("Page.getFrameTree"))["frameTree"]
+    except Exception:
+        return out
+    stack = list(tree.get("childFrames", []))
+    while stack:
+        node = stack.pop()
+        frame = node["frame"]
+        if frame["id"] not in seen:
+            out.append({"id": frame["id"], "url": frame.get("url", "") + frame.get("urlFragment", ""), "local": True})
+        stack += node.get("childFrames", [])
+    return out
+
+
+async def dom_for(surf, frame, outer):
+    if frame.get("local"):
+        owner = await surf.send("DOM.getFrameOwner", {"frameId": frame["id"]})
+        return _Dom(surf.send, (outer["x"], outer["y"]), owner["backendNodeId"])
+    return _Dom(await surf.frame_send(frame))
 
 
 def _rect(box):
@@ -38,7 +94,7 @@ def _rect(box):
 
 async def find(surf):
     """The on-screen challenge frame and its owner box in page coordinates, or ``(None, None)``."""
-    for frame in await surf.child_frames():
+    for frame in await frames(surf):
         if not FRAME.search(frame.get("url", "")):
             continue
         try:
@@ -51,24 +107,51 @@ async def find(surf):
     return None, None
 
 
+async def open_challenge(surf, pointer, wait=10.0):
+    """Click the visible hCaptcha checkbox like a person and wait for its challenge frame; None if none opens."""
+    for frame in await frames(surf):
+        if not CHECKBOX_FRAME.search(frame.get("url", "")):
+            continue
+        try:
+            owner = await surf.send("DOM.getFrameOwner", {"frameId": frame["id"]})
+            outer = await _challenge._quad_box(surf.send, backendNodeId=owner["backendNodeId"])
+            dom = await dom_for(surf, frame, outer)
+            node = await dom.query(CHECKBOX)
+            inner = await dom.box(node[0]) if node else {"x": 14, "y": outer["height"] / 2 - 14, "width": 28, "height": 28}
+        except Exception:
+            continue
+        if outer["width"] < 50 or outer["y"] < 0:
+            continue
+        x, y = _human.target_point({"x": outer["x"] + inner["x"], "y": outer["y"] + inner["y"],
+                                    "width": inner["width"], "height": inner["height"]}, rng=pointer.rng)
+        await surf.send("Page.bringToFront")
+        await pointer.click(x, y, min(inner["width"], inner["height"]))
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            await asyncio.sleep(0.5)
+            found = await find(surf)
+            if found[0] is not None:
+                return found
+        return None
+    return None
+
+
 async def read(surf, frame, outer):
     """One challenge page: prompt, crumb count, tile and canvas boxes, submit button, and the view image."""
     from PIL import Image
 
-    send = await surf.frame_send(frame)
-    await send("DOM.enable")
+    dom = await dom_for(surf, frame, outer)
     page = {"prompt": "", "tiles": None, "canvas": None, "example": None, "submit": None, "crumbs": 0}
-    if node := await _query(send, PROMPT):
-        html = (await send("DOM.getOuterHTML", {"nodeId": node[0]})).get("outerHTML", "")
-        page["prompt"] = " ".join(_TAGS.sub(" ", html).split())
-    tiles = await _query(send, TILE, many=True)
+    if node := await dom.query(PROMPT):
+        page["prompt"] = " ".join(_TAGS.sub(" ", await dom.html(node[0])).split())
+    tiles = await dom.query(TILE, many=True)
     if len(tiles) == 9:
-        page["tiles"] = [_rect(await _challenge._quad_box(send, nodeId=n)) for n in tiles]
-    if node := await _query(send, CANVAS):
-        page["canvas"] = _rect(await _challenge._quad_box(send, nodeId=node[0]))
-    if node := await _query(send, SUBMIT):
-        page["submit"] = _rect(await _challenge._quad_box(send, nodeId=node[0]))
-    page["crumbs"] = len(await _query(send, CRUMB, many=True))
+        page["tiles"] = [_rect(await dom.box(n)) for n in tiles]
+    if node := await dom.query(CANVAS):
+        page["canvas"] = _rect(await dom.box(node[0]))
+    if node := await dom.query(SUBMIT):
+        page["submit"] = _rect(await dom.box(node[0]))
+    page["crumbs"] = len(await dom.query(CRUMB, many=True))
     shot = await surf.send("Page.captureScreenshot", {
         "format": "png", "captureBeyondViewport": False,
         "clip": {"x": outer["x"], "y": outer["y"], "width": outer["width"], "height": outer["height"], "scale": 1}})
@@ -159,6 +242,15 @@ async def _settled(surf, before, wait=6.0):
     return "same"
 
 
+async def _token(surf):
+    """Whether the host page's ``h-captcha-response`` field holds a token; None when it cannot be read."""
+    try:
+        return bool(await surf.evaluate("Array.from(document.querySelectorAll('[name=h-captcha-response]'))"
+                                        ".some(e => e.value && e.value.length > 20)"))
+    except Exception:
+        return None
+
+
 def _record(root, session, history, outcome):
     for step, (page, answer, source, family) in enumerate(history, 1):
         meta = {"id": f"live-{session}-{step:02d}", "session": session, "step": step, "prompt": page["prompt"],
@@ -168,7 +260,7 @@ def _record(root, session, history, outcome):
         corpus.write(meta, base64.b64decode(_png(page["image"])), root)
 
 
-async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=2, root=corpus.ROOT, record=True):
+async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, root=corpus.ROOT, record=True):
     """Clear the open hCaptcha challenge. Returns ``{"solved", "pages", "local", "fallbacks", ...}``."""
     from hutch import vision
 
@@ -177,6 +269,8 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=2, roo
     outcome = {"solved": False, "reason": "page budget exhausted"}
     for _ in range(pages):
         frame, outer = await find(surf)
+        if frame is None and not history:
+            frame, outer = (await open_challenge(surf, pointer)) or (None, None)
         if frame is None:
             outcome = {"solved": bool(history), "reason": "no challenge on screen"}
             break
@@ -202,7 +296,9 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=2, roo
         await _act(surf, pointer, outer, page, answer)
         state = await _settled(surf, page)
         if state == "gone":
-            outcome = {"solved": True}
+            token = await _token(surf)
+            outcome = ({"solved": True} if token is not False else
+                        {"solved": False, "reason": "challenge closed without a token"})
             break
     if record and history:
         _record(root, session, history, "pass" if outcome["solved"] else "unknown")

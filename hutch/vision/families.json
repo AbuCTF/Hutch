@@ -6,7 +6,7 @@
   {"name": "scale", "type": "drag", "handler": "fallback",
    "prompts": ["Drag the animal to the side of the scale that needs it"]},
   {"name": "shape-cell", "type": "drag", "handler": "fallback",
-   "prompts": ["Place the correct shape in the empty cell"]},
+   "prompts": ["Place the correct shape in the empty cell", "Place the correct animal icon that fits the grid pattern"]},
   {"name": "example-animals", "type": "area", "handler": "fallback",
    "prompts": ["Identify all the animals that you can see in the example image"]},
   {"name": "hands-only", "type": "area", "handler": "labels", "threshold": 0.3,

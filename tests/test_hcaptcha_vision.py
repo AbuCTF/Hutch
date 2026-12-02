@@ -163,7 +163,7 @@ def test_badges_find_move_pills_even_beside_a_dark_rail():
     from hutch.vision import cv
     a = np.full((470, 500, 3), 120, "uint8")
     a[140:460, 380:490] = (50, 50, 56)
-    for x, y in ((40, 210), (410, 350)):
-        a[y:y + 20, x:x + 60] = cv.BADGE
+    for (x, y), colour in zip(((40, 210), (410, 350)), cv.BADGES):
+        a[y:y + 20, x:x + 60] = colour
         a[y + 6:y + 14, x + 20:x + 48] = 245
     assert cv.badges(Image.fromarray(a)) == [[40, 210, 60, 20], [410, 350, 60, 20]]
