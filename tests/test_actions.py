@@ -636,12 +636,64 @@ async def test_text_output_redacts_a_reformatted_phone(tmp_path, site, monkeypat
     # but must NOT mask a 6-digit OTP the worker needs
     monkeypatch.setenv("HUTCH_SECRETS", str(tmp_path / "secrets.json"))
     from hutch import secrets as _secrets
-    _secrets.set_secret("phone_pii", "919876543210", ["localhost"])
+    _secrets.set_secret("phone_pii", "915550100100", ["localhost"])
     async with Pool(base_dir=str(tmp_path)) as p:
         s = await p.create("tr", headless=True)
         await s.goto(site + "phone_text.html")
         shown = await s.evaluate("document.getElementById('shown').textContent")
-        assert "98765" not in shown and "43210" not in shown and "[masked]" in shown  # reformatted phone gone
+        assert "55501" not in shown and "00100" not in shown and "[masked]" in shown  # reformatted phone gone
         otp = await s.evaluate("document.getElementById('otp').textContent")
         assert "543210" in otp  # a 6-digit OTP stays visible to the worker
-        assert "98765" not in (await s.inner_text("#shown"))  # inner_text redacts it too
+        assert "55501" not in (await s.inner_text("#shown"))  # inner_text redacts it too
+
+
+@pytest.mark.asyncio
+async def test_wait_for_response_returns_a_bounded_body(tmp_path, site):
+    # wall-capture: wait_for_response can also return a bounded, redacted body (the submit's verdict)
+    async with Pool(base_dir=str(tmp_path)) as p:
+        s = await p.create("wr", headless=True)
+        await s.goto(site + "fetcher.html")
+        resp, _ = await asyncio.gather(
+            s.wait_for_response("**/api_echo.json*", body=1024),
+            s.evaluate("void fetch('api_echo.json?1')"),
+        )
+        assert resp["status"] == 200
+        assert "hello-body-123" in resp["body"] and resp["body_truncated"] is False
+        resp2, _ = await asyncio.gather(
+            s.wait_for_response("**/api_echo.json*", body=5),
+            s.evaluate("void fetch('api_echo.json?2')"),
+        )
+        assert len(resp2["body"]) == 5 and resp2["body_truncated"] is True  # bounded
+
+
+@pytest.mark.asyncio
+async def test_goto_reuses_a_non_web_tab_instead_of_spawning_duplicates(tmp_path):
+    # the 0.42.10 regression: a non-web active page (chrome-error/newtab, host "chromewebdata"/"newtab")
+    # was treated as off-list, so goto opened a new tab every time; it must navigate the agent's own tab
+    import http.server
+    import threading
+    from hutch.session import _is_web
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=_FIX)
+    handler.log_message = lambda *a: None
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    try:
+        async with Pool(base_dir=str(tmp_path)) as p:
+            s = await p.create("dup", headless=True)
+            await s.set_allow("localhost")                      # factory always sets an allowlist
+            try:
+                await s.goto(f"http://127.0.0.1:{port}/newtab_child.html")  # off-list -> blocked -> chrome-error page
+            except Exception:
+                pass
+            for _ in range(50):  # let the blocked nav settle onto chrome-error (a warm newtab is already settled)
+                live = [pg for pg in s._pages if not pg.is_closed()]
+                if live and live[0].url.startswith("chrome-error"):
+                    break
+                await asyncio.sleep(0.1)
+            for _ in range(3):
+                await s.goto(f"http://localhost:{port}/newtab_child.html")  # allowed; must REUSE the tab
+            tabs = [pg for pg in s._pages if not pg.is_closed() and _is_web(pg)]
+            assert len(tabs) == 1  # one working tab, not a duplicate per goto
+    finally:
+        srv.shutdown()

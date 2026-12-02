@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import fnmatch
 import functools
 import json
 import logging
@@ -1534,7 +1535,9 @@ class Session:
         # with set_allow on, never drive an off-list active tab (e.g. a restored warm google tab): open our
         # own tab, so this navigation and any later fill/keystroke stay on scope
         off_list = False
-        if page is not None and self._allow and not shared:
+        # only a real WEB page can be off-list; about:blank, chrome://newtab, a data: page or a chrome-error
+        # page is the agent's own blank/working tab -- navigate it, never open a duplicate
+        if page is not None and self._allow and not shared and _is_web(page):
             host = (urllib.parse.urlparse(page.url).hostname or "").lower()
             off_list = bool(host) and not _host_in_allowlist(host, self._allow)
             if off_list:
@@ -2623,19 +2626,31 @@ class Session:
         return await self.page_state()
 
     @_retry_on_disconnect
-    async def wait_for_response(self, url_glob, *, timeout=30000):
+    async def wait_for_response(self, url_glob, *, timeout=30000, body=0):
+        """Wait for a response matching ``url_glob``. With ``body`` set, also return up to that many bytes
+        of the (redacted) response body -- for diagnosing a wall, where the submit's response says whether
+        it was a captcha, a score gate or a validation error. ``body=True`` uses an 8 KB bound."""
         page = self._require_page()
-        resp = await page.wait_for_response(url_glob, timeout=timeout)
-        return {
-            "url": resp.url,
-            "status": resp.status,
-            "headers": dict(resp.headers),
-        }
+        resp = await page.wait_for_event(
+            "response", predicate=lambda r: fnmatch.fnmatch(r.url, url_glob), timeout=timeout
+        )
+        out = {"url": resp.url, "status": resp.status, "headers": dict(resp.headers)}
+        limit = 8192 if body is True else int(body or 0)
+        if limit > 0:
+            try:
+                raw = await resp.body()
+                out["body"] = self.redact(raw[:limit].decode("utf-8", "replace"))
+                out["body_truncated"] = len(raw) > limit
+            except Exception as exc:
+                out["body_error"] = str(exc)[:200]
+        return out
 
     @_retry_on_disconnect
     async def wait_for_request(self, url_glob, *, timeout=30000):
         page = self._require_page()
-        req = await page.wait_for_request(url_glob, timeout=timeout)
+        req = await page.wait_for_event(
+            "request", predicate=lambda r: fnmatch.fnmatch(r.url, url_glob), timeout=timeout
+        )
         return {
             "url": req.url,
             "method": req.method,
