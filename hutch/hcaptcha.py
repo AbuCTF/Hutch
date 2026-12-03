@@ -239,7 +239,7 @@ def _blank(page):
 
     if page["tiles"]:
         return any(flat(*t) for t in page["tiles"])
-    return flat(*_work_box(page))
+    return flat(*_below_banner(page["image"]))
 
 
 _DRAG = re.compile(r"^\W*(please\s+)?(drag|move|place)\b", re.I)

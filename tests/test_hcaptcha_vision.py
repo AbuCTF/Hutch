@@ -125,6 +125,22 @@ def test_bench_skips_blank_pages_and_filters(tmp_path, capsys):
     assert "| towers | 1 | 1 |" in out and "vial" not in out
 
 
+def test_blank_reads_play_area_under_banner_not_full_canvas(monkeypatch):
+    import numpy as np
+    from PIL import Image
+
+    from hutch import hcaptcha
+    rng = np.random.default_rng(0)
+    a = np.full((300, 400, 3), 255, "uint8")
+    a[:90] = rng.integers(0, 255, (90, 400, 3), dtype="uint8")
+    page = {"tiles": None, "image": Image.fromarray(a), "canvas": [0, 0, 400, 300]}
+    assert hcaptcha._work_box(page) == [0, 0, 400, 300]
+    monkeypatch.setattr(hcaptcha, "_below_banner", lambda im, footer=85: [0, 120, im.width, 150])
+    assert hcaptcha._blank(page) is True
+    a[120:270] = rng.integers(0, 255, (150, 400, 3), dtype="uint8")
+    assert hcaptcha._blank({"tiles": None, "image": Image.fromarray(a)}) is False
+
+
 def test_llm_arm_sends_only_own_sitekey_pages(tmp_path, monkeypatch):
     _page(tmp_path, 1, "a", "towers", {"points": [[100, 200]]})
     _page(tmp_path, 2, "b", "towers", {"points": [[100, 200]]}, origin="gmxch")
