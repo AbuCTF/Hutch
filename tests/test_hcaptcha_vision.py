@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from hutch import vision
 from hutch.vision import bench, corpus
 
@@ -43,8 +45,8 @@ def test_correct_points_cells_drags():
 def _picture(seed, flat=False):
     import io
 
-    import numpy as np
-    from PIL import Image
+    np = pytest.importorskip("numpy")
+    Image = pytest.importorskip("PIL.Image")
     a = np.full((570, 520, 3), 255, np.uint8)
     if not flat:
         a[140:470, 10:510] = np.random.default_rng(seed).integers(0, 255, (330, 500, 3), np.uint8)
@@ -135,10 +137,10 @@ def test_llm_arm_sends_only_own_sitekey_pages(tmp_path, monkeypatch):
 
 
 def test_frames_load_from_the_page_directory(tmp_path):
+    path = _page(tmp_path, 1, "a", "bee-flower", {"points": [[1, 2]]})
     from PIL import Image
 
     from hutch.vision import skills
-    path = _page(tmp_path, 1, "a", "bee-flower", {"points": [[1, 2]]})
     import os
     os.makedirs(f"{path}/frames")
     for n in range(3):
