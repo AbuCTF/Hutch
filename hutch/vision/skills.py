@@ -37,7 +37,7 @@ def cells(page, img):
 
 
 def _log_odds(e, crops, labels, positives):
-    logits = 100 * e.images(crops) @ e.texts(labels).T
+    logits = 100 * (e.images(crops) @ e.texts(labels).T).astype(np.float64)
     p = np.exp(logits - logits.max(1, keepdims=True))
     yes = np.clip(p[:, :positives].sum(1) / p.sum(1), 1e-12, 1 - 1e-12)
     return np.log(yes / (1 - yes))
@@ -83,7 +83,39 @@ def untouched(page, family, margin=14):
     return {"points": [[x + bx + bw / 2, y + by + bh * 0.35]], "confidence": 0.9}
 
 
-HANDLERS = {"labels": labels, "untouched": untouched}
+def _thumb(img, box, inset=8, size=12):
+    x, y, w, h = box
+    return np.asarray(img.crop((x + inset, y + inset, x + w - inset, y + h - inset)).resize((size, size), Image.BOX),
+                      float)
+
+
+def pattern(page, family, flat=20):
+    """'Place the icon that fits the grid pattern': the empty cell is the one flat cell of the 4x4 lattice, and the
+    piece to drop there is the one closest to its row or column mates. Confidence is the margin over the runner-up."""
+    img = view(page)
+    x, y, w, h = page["canvas"]
+    canvas = img.crop((x, y, x + w, y + h))
+    pills = cv.badges(canvas)
+    banner = cv.header(canvas)[0]
+    grid = pills and cv.lattice(canvas.crop((0, 0, pills[0][0] - 20, h)), banner[1] + banner[3] if banner else 0)
+    if not grid:
+        return None
+    thumbs = [_thumb(canvas, box) for box in grid]
+    empty = [i for i, t in enumerate(thumbs) if t.std(axis=(0, 1)).mean() < flat]
+    if len(empty) != 1:
+        return None
+    r, c = divmod(empty[0], 4)
+    mates = [[j for j in range(r * 4, r * 4 + 4) if j != empty[0]], [j for j in range(c, 16, 4) if j != empty[0]]]
+    pieces = [[px + pw // 2 - 36, py + ph - 8, 72, 72] for px, py, pw, ph in pills]
+    costs = sorted((min(np.median([np.abs(_thumb(canvas, box) - thumbs[j]).mean() for j in m]) for m in mates), i)
+                   for i, box in enumerate(pieces))
+    gx, gy, gw, gh = grid[empty[0]]
+    px, py, pw, ph = pieces[costs[0][1]]
+    return {"drags": [[x + px + pw / 2, y + py + ph / 2, x + gx + gw / 2, y + gy + gh / 2]],
+            "confidence": round(1 - costs[0][0] / costs[1][0], 2) if len(costs) > 1 else 0.0}
+
+
+HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern}
 
 
 def answer(page):
@@ -91,7 +123,7 @@ def answer(page):
     family = vision.route(page["prompt"])
     handler = family and HANDLERS.get(family["handler"])
     models = list(family.get("cuts") or {})
-    return handler(page, family) if handler and (handler is untouched or embed.ready(models=models)) else None
+    return handler(page, family) if handler and (not models or embed.ready(models=models)) else None
 
 
 def solve(page):

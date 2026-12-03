@@ -333,3 +333,52 @@ def test_llm_arm_skips_unlabelled_pages(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(bench, "_solver", lambda task: sent.append(task) or {"points": [[90, 190]]})
     bench.main(["--corpus", str(tmp_path), "--handlers", "llm", "--labels", "any", "--history", ""])
     assert len(sent) == 1 and "| towers | 1 | 1 | 100% | 1/1 |" in capsys.readouterr().out
+
+
+def _pattern_canvas(empty=(2, 1)):
+    import numpy as np
+    from PIL import Image
+    from hutch.vision import cv
+    rng = np.random.default_rng(1)
+    a = rng.normal(60, 3, (470, 500, 3)).clip(0, 255).astype("uint8")
+    a[:108] = (0, 128, 128)
+    colours = [(200, 60, 60), (60, 200, 60), (60, 60, 200), (200, 200, 60)]
+    for k in range(5):
+        a[150:440, 40 + 72 * k:42 + 72 * k] = 190
+        a[150 + 72 * k:152 + 72 * k, 40:330] = 190
+    for r in range(4):
+        for c in range(4):
+            if (r, c) != empty:
+                x, y = 40 + 72 * c, 150 + 72 * r
+                a[y + 10:y + 62, x + 10:x + 62] = colours[r]
+                a[y + 28:y + 44, x + 28:x + 44] = 250
+    for (py, colour) in ((124, colours[1]), (216, colours[2])):
+        a[py + 20:py + 80, 402:458] = colour
+        a[py + 38:py + 54, 422:438] = 250
+        a[py:py + 20, 400:460] = cv.BADGE
+        a[py + 6:py + 14, 420:448] = 245
+    return Image.fromarray(a)
+
+
+def test_lattice_finds_the_grid_lines_on_any_background():
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import cv
+    cells = cv.lattice(_pattern_canvas().crop((0, 0, 380, 470)), top=108)
+    assert len(cells) == 16 and abs(cells[0][0] - 41) <= 2 and abs(cells[0][1] - 151) <= 2
+    assert all(abs(w - 72) <= 2 and abs(h - 72) <= 2 for _, _, w, h in cells)
+    assert cv.lattice(_canvas()) is None
+
+
+def test_pattern_drops_the_piece_that_matches_its_row_on_the_empty_cell():
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    page = {"image": _pattern_canvas(), "canvas": [0, 0, 500, 470],
+            "prompt": "Place the correct animal icon that fits the grid pattern"}
+    got = skills.pattern(page, vision.route(page["prompt"]))
+    (x0, y0, x1, y1), = got["drags"]
+    assert abs(x0 - 430) <= 2 and abs(y0 - 264) <= 2 and abs(x1 - 149) <= 3 and abs(y1 - 331) <= 3
+    assert got["confidence"] > 0.3
+    page["image"] = _pattern_canvas(empty=None)
+    assert skills.pattern(page, vision.route(page["prompt"])) is None

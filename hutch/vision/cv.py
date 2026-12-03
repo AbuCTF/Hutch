@@ -82,6 +82,39 @@ def grid(img, tol=10, gutter=0.9):
     return [[c[0], r[0], c[1] - c[0] + 1, r[1] - r[0] + 1] for r in rows for c in cols]
 
 
+def _ridges(lum, axis, step=4, rise=12):
+    a = np.moveaxis(lum, axis, 0)
+    out = np.zeros(a.shape, bool)
+    out[step:-step] = (a[step:-step] > a[:-2 * step] + rise) & (a[step:-step] > a[2 * step:] + rise)
+    return np.moveaxis(out, 0, axis)
+
+
+def _spaced(profile, n, floor=0.15, pitch=(55, 90), tol=3):
+    """``n`` evenly spaced thin peaks of a line profile (one may be hidden), or None."""
+    peaks = [(a + b) / 2 for a, b in runs(profile > floor) if b - a <= 5]
+    best = None
+    for i, s in enumerate(peaks):
+        for t in peaks[i + 1:]:
+            for k in range(1, n):
+                d = (t - s) / k
+                hits = sum(any(abs(s + j * d - p) <= tol for p in peaks) for j in range(n))
+                if pitch[0] <= d <= pitch[1] and hits >= n - 1 and (best is None or hits > best[0]):
+                    best = (hits, s, d)
+    return [best[1] + j * best[2] for j in range(n)] if best else None
+
+
+def lattice(img, top=0, n=4):
+    """Cells ``[x, y, w, h]`` (row-major) of an ``n`` x ``n`` grid drawn in thin light lines below ``top``, or None.
+    A line is a ridge: brighter than the pixels a few steps to either side, whatever the background."""
+    lum = np.asarray(img.convert("L"), int)
+    xs = _spaced(_ridges(lum[top:], 1).mean(0), n + 1)
+    ys = _spaced(_ridges(lum[top:], 0).mean(1), n + 1)
+    if not xs or not ys:
+        return None
+    return [[round(xs[c]), round(top + ys[r]), round(xs[c + 1] - xs[c]), round(ys[r + 1] - ys[r])]
+            for r in range(n) for c in range(n)]
+
+
 BADGE = (38, 45, 56)
 BADGES = (BADGE, (42, 49, 59))  # recorded captures, live frames
 
