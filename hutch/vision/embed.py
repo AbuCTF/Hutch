@@ -30,7 +30,7 @@ MODELS = {
         },
     },
     "openclip-b32-laion2b": {
-        "url": None,
+        "url": "https://github.com/AbuCTF/Hutch/releases/download/models-v1/",
         "vision": "vision_model_quantized.onnx",
         "text": "text_model.onnx",
         "pad": 77,
