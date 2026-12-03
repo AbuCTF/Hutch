@@ -9,7 +9,7 @@ import glob
 import os
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from hutch import vision
 from hutch.vision import cv, embed
@@ -115,7 +115,46 @@ def pattern(page, family, flat=20):
             "confidence": round(1 - costs[0][0] / costs[1][0], 2) if len(costs) > 1 else 0.0}
 
 
-HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern}
+def _style(img, box):
+    """Hue (weighted by saturation), saturation, brightness and solidity of the strokes in ``box``: what tells one
+    spiral's line from another's."""
+    x, y, w, h = box
+    crop = img.crop((x, y, x + w, y + h))
+    mask = cv.strokes(crop)
+    if mask.sum() < 30:
+        return None
+    hsv = np.asarray(crop.convert("HSV"), float)[mask]
+    hue = np.histogram(hsv[:, 0], 12, (0, 256), weights=hsv[:, 1])[0]
+    grown = np.asarray(Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(5))) > 0
+    return np.concatenate([2 * hue / max(hue.sum(), 1), [hsv[:, 1].mean() / 128,
+                           np.asarray(crop.convert("RGB"), float)[mask].mean() / 128, 2 * mask.mean() / grown.mean()]])
+
+
+def spiral(page, family):
+    """'Drag the missing spiral piece to its gap': the piece goes to the spiral drawn in the same line style. The
+    drop is the spiral's centre; confidence is the margin over the runner-up."""
+    img = view(page)
+    x, y, w, h = page["canvas"]
+    canvas = img.crop((x, y, x + w, y + h))
+    pills = cv.badges(canvas)
+    banner = cv.header(canvas)[0]
+    if len(pills or []) != 1 or not banner:
+        return None
+    top = banner[1] + banner[3] + 12
+    found = [[bx + 8, by + top, bw, bh] for bx, by, bw, bh in cv.shapes(canvas.crop((8, top, pills[0][0] - 20, h - 8)))]
+    px, py, pw, ph = pills[0]
+    piece = [px - 6, py + ph + 2, pw + 12, 70]
+    want = _style(canvas, piece)
+    styles = [_style(canvas, box) for box in found]
+    costs = sorted((np.abs(s - want).sum(), i) for i, s in enumerate(styles) if s is not None)
+    if want is None or len(costs) < 2:
+        return None
+    bx, by, bw, bh = found[costs[0][1]]
+    return {"drags": [[x + piece[0] + piece[2] / 2, y + piece[1] + piece[3] / 2, x + bx + bw / 2, y + by + bh / 2]],
+            "confidence": round(1 - costs[0][0] / costs[1][0], 2)}
+
+
+HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern, "spiral": spiral}
 
 
 def answer(page):

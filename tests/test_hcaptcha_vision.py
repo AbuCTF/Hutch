@@ -382,3 +382,42 @@ def test_pattern_drops_the_piece_that_matches_its_row_on_the_empty_cell():
     assert got["confidence"] > 0.3
     page["image"] = _pattern_canvas(empty=None)
     assert skills.pattern(page, vision.route(page["prompt"])) is None
+
+
+def _spiral_canvas():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from hutch.vision import cv
+    rng = np.random.default_rng(2)
+    img = Image.fromarray(rng.normal(30, 3, (470, 500, 3)).clip(0, 255).astype("uint8"))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, 500, 107], fill=(0, 128, 128))
+    d.rectangle([380, 108, 500, 470], fill=(45, 45, 50))
+    for (cx, cy), colour in zip(((100, 190), (260, 230), (130, 360)), ((240, 150, 200), (140, 230, 240), (240, 230, 120))):
+        for r in (12, 24, 36, 46):
+            d.arc([cx - r, cy - r, cx + r, cy + r], 0, 300, fill=colour, width=5)
+    d.rectangle([394, 242, 466, 312], fill=(150, 150, 155))
+    d.arc([405, 252, 455, 302], 200, 40, fill=(140, 230, 240), width=6)
+    d.rectangle([400, 220, 460, 240], fill=cv.BADGE)
+    d.rectangle([420, 226, 448, 234], fill=(245, 245, 245))
+    return img
+
+
+def test_shapes_find_each_stroke_drawing():
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import cv
+    found = cv.shapes(_spiral_canvas().crop((8, 120, 360, 462)))
+    assert len(found) == 3 and all(80 <= w <= 110 and 80 <= h <= 110 for _, _, w, h in found)
+
+
+def test_spiral_drops_the_piece_on_the_spiral_drawn_in_its_style():
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    page = {"image": _spiral_canvas(), "canvas": [0, 0, 500, 470],
+            "prompt": "Please drag the missing spiral piece to its matching gap"}
+    got = skills.spiral(page, vision.route(page["prompt"]))
+    (x0, y0, x1, y1), = got["drags"]
+    assert abs(x0 - 430) <= 4 and abs(x1 - 260) <= 8 and abs(y1 - 230) <= 8
+    assert got["confidence"] > 0.3

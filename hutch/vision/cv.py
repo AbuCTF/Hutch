@@ -115,6 +115,27 @@ def lattice(img, top=0, n=4):
             for r in range(n) for c in range(n)]
 
 
+def strokes(img, rise=40, floor=110):
+    """Mask of thin bright strokes: pixels well above their blurred neighbourhood, so a pastel line on a dark
+    or a mid-grey background both count."""
+    lum = np.asarray(img.convert("L"), int)
+    local = np.asarray(Image.fromarray(lum.astype(np.uint8)).filter(ImageFilter.BoxBlur(12)), int)
+    return (lum > local + rise) & (lum > floor)
+
+
+def shapes(img, scale=2, size=(40, 160), min_area=300):
+    """Boxes ``[x, y, w, h]`` of stroke drawings (a spiral, a loop) once their strokes are closed into blobs."""
+    small = img.resize((img.width // scale, img.height // scale), Image.BILINEAR)
+    mask = Image.fromarray((strokes(small) * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(9))
+    mask = mask.filter(ImageFilter.MinFilter(5))
+    out = []
+    for x0, y0, x1, y1, area in components(np.asarray(mask) > 0):
+        w, h = (x1 - x0) * scale, (y1 - y0) * scale
+        if size[0] <= w <= size[1] and size[0] <= h <= size[1] and area >= min_area:
+            out.append([x0 * scale, y0 * scale, w, h])
+    return out
+
+
 BADGE = (38, 45, 56)
 BADGES = (BADGE, (42, 49, 59))  # recorded captures, live frames
 
