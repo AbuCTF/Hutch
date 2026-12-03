@@ -136,6 +136,40 @@ def shapes(img, scale=2, size=(40, 160), min_area=300):
     return out
 
 
+def _box_mean(v, r):
+    s = np.pad(v, ((r + 1, r), (r + 1, r)), mode="edge").cumsum(0).cumsum(1)
+    k = 2 * r + 1
+    return (s[k:, k:] - s[:-k, k:] - s[k:, :-k] + s[:-k, :-k]) / (k * k)
+
+
+def spread(img, r=32):
+    """Local colour spread per pixel over a ``2r+1`` square: photos pasted on a blurred backdrop stand out."""
+    a = np.asarray(img.convert("RGB"), float)
+    return np.sqrt(np.clip(sum(_box_mean(a[..., k] ** 2, r) - _box_mean(a[..., k], r) ** 2 for k in range(3)), 0, None))
+
+
+def peaks(m, n=10, gap=55, edge=30):
+    """Centres ``[x, y]`` of the ``n`` highest points of a map, each ``gap`` clear of the others and of the edges."""
+    m = m.copy()
+    m[:edge], m[-edge:], m[:, :edge], m[:, -edge:] = 0, 0, 0, 0
+    out = []
+    while len(out) < n and m.max() > 0:
+        y, x = np.unravel_index(m.argmax(), m.shape)
+        out.append([int(x), int(y)])
+        m[max(0, y - gap):y + gap, max(0, x - gap):x + gap] = 0
+    return out
+
+
+def pull(m, x, y, r=40):
+    """``(x, y)`` moved to the centre of mass of ``m`` squared within ``r``: from a photo's edge into its middle."""
+    x0, y0 = int(max(0, x - r)), int(max(0, y - r))
+    w = m[y0:int(y + r), x0:int(x + r)] ** 2
+    if not w.any():
+        return float(x), float(y)
+    ys, xs = np.mgrid[y0:y0 + w.shape[0], x0:x0 + w.shape[1]]
+    return float((xs * w).sum() / w.sum()), float((ys * w).sum() / w.sum())
+
+
 BADGE = (38, 45, 56)
 BADGES = (BADGE, (42, 49, 59))  # recorded captures, live frames
 

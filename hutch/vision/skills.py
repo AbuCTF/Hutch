@@ -154,7 +154,44 @@ def spiral(page, family):
             "confidence": round(1 - costs[0][0] / costs[1][0], 2)}
 
 
-HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern, "spiral": spiral}
+def _reads(model, crops, bank):
+    return _log_odds(embed.embedder(model), crops, bank["positive"] + bank["negative"], len(bank["positive"]))
+
+
+def spot(page, family, size=110, apart=80):
+    """'Select the vehicle with as many wheels as the example': photos pasted on a blurred backdrop, one of them the
+    family's target. The example must read as the ``reference`` to every tower; the first tower ranks windows on the
+    most contrasted spots and the others confirm its best. The click is the score-weighted middle of the best photo's
+    windows, pulled into the photo. Confidence is 1 when every tower's read of it passes that tower's cut."""
+    img = view(page)
+    x, y, w, h = page["canvas"]
+    canvas = img.crop((x, y, x + w, y + h))
+    banner, ex = cv.header(canvas)[0], cv.example(canvas)
+    if not banner or not ex:
+        return None
+    example = canvas.crop((ex[0], ex[1], ex[0] + ex[2], ex[1] + ex[3]))
+    if not all(_reads(m, [example], family["reference"])[0] > 0 for m in family["cuts"]):
+        return None
+    top = banner[1] + banner[3] + 26
+    ox, oy = x + 12, y + top
+    spread = cv.spread(canvas.crop((12, top, w - 12, h - 12)))
+    spots = np.array(cv.peaks(spread), float).reshape(-1, 2)
+    if not len(spots):
+        return None
+    half = size // 2
+    crops = [img.crop((int(ox + sx) - half, int(oy + sy) - half, int(ox + sx) + half, int(oy + sy) + half))
+             for sx, sy in spots]
+    (first, cut), *others = family["cuts"].items()
+    ranked = _reads(first, crops, family)
+    best = int(ranked.argmax())
+    near = np.abs(spots - spots[best]).max(1) <= apart
+    weight = np.exp(ranked[near] - ranked[best])
+    cx, cy = cv.pull(spread, *(spots[near] * weight[:, None]).sum(0) / weight.sum())
+    sure = ranked[best] > cut and all(_reads(m, [crops[best]], family)[0] > c for m, c in others)
+    return {"points": [[round(ox + cx), round(oy + cy)]], "confidence": 1.0 if sure else 0.0}
+
+
+HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern, "spiral": spiral, "spot": spot}
 
 
 def answer(page):

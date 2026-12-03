@@ -126,7 +126,7 @@ def test_bench_skips_blank_pages_and_filters(tmp_path, capsys):
 
 
 def test_blank_reads_play_area_under_banner_not_full_canvas(monkeypatch):
-    import numpy as np
+    np = pytest.importorskip("numpy")
     from PIL import Image
 
     from hutch import hcaptcha
@@ -437,3 +437,65 @@ def test_spiral_drops_the_piece_on_the_spiral_drawn_in_its_style():
     (x0, y0, x1, y1), = got["drags"]
     assert abs(x0 - 430) <= 4 and abs(x1 - 260) <= 8 and abs(y1 - 230) <= 8
     assert got["confidence"] > 0.3
+
+
+def _photo_canvas(example=(220, 30, 30)):
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (500, 470), (180, 180, 190))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, 499, 105], fill=(0, 130, 140))
+
+    def photo(x, y, colour, size=90):
+        for i in range(0, size, 10):
+            for j in range(0, size, 10):
+                d.rectangle([x + i, y + j, x + i + 9, y + j + 9], fill=colour if (i + j) // 10 % 2 else (255, 255, 255))
+
+    photo(400, 12, example, 80)
+    for (x, y), colour in zip([(40, 150), (220, 150), (380, 320), (60, 330)],
+                              [(30, 30, 220), (30, 30, 220), (220, 30, 30), (30, 30, 220)]):
+        photo(x, y, colour)
+    return img
+
+
+def _spot_family(monkeypatch, towers):
+    from hutch.vision import embed, skills
+    monkeypatch.setattr(embed, "embedder", lambda model="clip-b32": towers[model])
+    monkeypatch.setattr(embed, "ready", lambda root=None, models=None: True)
+    bank = {"positive": ["a red thing"], "negative": ["a blue thing"]}
+    family = {"name": "t", "type": "area", "handler": "spot", "threshold": 0.5, **bank, "reference": bank,
+              "cuts": {m: 0.0 for m in towers}}
+    monkeypatch.setattr(skills.vision, "route", lambda prompt: family)
+    return family
+
+
+def test_spread_peaks_are_the_pasted_photos_and_pull_moves_into_one():
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import cv
+    spread = cv.spread(_photo_canvas().crop((0, 120, 500, 470)))
+    found = cv.peaks(spread, n=4)
+    for x, y in [(470, 200), (475, 290), (380, 250)]:
+        px, py = cv.pull(spread, x, y)
+        assert 390 <= px <= 460 and 210 <= py <= 280
+    centres = [(85, 195), (265, 195), (425, 365), (105, 375)]
+    assert all(any(abs(x - cx) < 15 and abs(y + 120 - cy) < 15 for x, y in found) for cx, cy in centres)
+
+
+def test_spot_clicks_the_photo_that_reads_as_the_target(monkeypatch):
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    _spot_family(monkeypatch, {"a": _FakeEmbedder(), "b": _FakeEmbedder()})
+    got = skills.solve({"prompt": "p", "canvas": [0, 0, 500, 470], "image": _photo_canvas()})
+    (x, y), = got["points"]
+    assert 380 <= x <= 470 and 320 <= y <= 410 and got["confidence"] == 1.0
+
+
+def test_spot_abstains_on_another_example_or_a_doubting_tower(monkeypatch):
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    _spot_family(monkeypatch, {"a": _FakeEmbedder(), "b": _FakeEmbedder()})
+    assert skills.answer({"prompt": "p", "canvas": [0, 0, 500, 470], "image": _photo_canvas((30, 30, 220))}) is None
+    _spot_family(monkeypatch, {"a": _FakeEmbedder(), "b": _ColourBlind()})
+    assert skills.answer({"prompt": "p", "canvas": [0, 0, 500, 470], "image": _photo_canvas()}) is None
