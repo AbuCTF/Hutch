@@ -511,7 +511,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             if not answer:
                 outcome = {"solved": False, "reason": "solver gave no usable answer"}
                 history.append((page, {}, "llm", family))
-                rec["source"] = "llm"
+                rec["answer"], rec["source"] = {}, "llm"
                 break
         local += source == "local"
         rec["answer"], rec["source"] = {k: v for k, v in answer.items() if k != "confidence"}, source

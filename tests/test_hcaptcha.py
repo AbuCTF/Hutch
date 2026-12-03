@@ -78,6 +78,8 @@ class Challenge(challenge.Surface):
             if method == "DOM.querySelectorAll":
                 return {"nodeIds": list(range(100, 100 + len(self.tiles))) if sel == "div.task" else []}
             if method == "DOM.getOuterHTML":
+                if params.get("nodeId") == 3:
+                    return {"outerHTML": "<div class='button-submit'>Verify</div>"}
                 return {"outerHTML": f"<div class='prompt-text'><span>{self.prompt}</span></div>"}
             if method == "DOM.getBoxModel":
                 x, y, w, h = self.submit if params["nodeId"] == 3 else self.tiles[params["nodeId"] - 100]
