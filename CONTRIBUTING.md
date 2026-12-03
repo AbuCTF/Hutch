@@ -14,6 +14,20 @@ uv venv && uv pip install -e ".[all,dev]"     # or ./setup.sh, which uses pip
 Tests launch a real browser (Google Chrome by default) against local servers, so they need Chrome,
 and the virtual display tests need Xvfb. Nothing in the suite contacts the internet.
 
+The hCaptcha solver and vision tests need the `vision` extra (numpy, Pillow, onnxruntime); without it
+they skip, several at module level (a whole file reported as one skip). Install every runtime extra and
+run with `-rs` so skips are visible:
+
+```bash
+uv pip install -e ".[all,dev,vision]"
+.venv/bin/python -m pytest -q -rs
+```
+
+Deploy gate: run the whole non-live suite in a venv that has every extra the shipped code imports, with
+`-rs`, and treat any skip whose reason names `numpy`, `PIL` or `onnx` as a failure -- a green run with
+silent import-skips is not green (3eba1c4 shipped its solver/vision tests un-exercised this way). Confirm
+the live install venv (`~/.local/share/uv/tools/hutch`) carries the same extras the runtime solver needs.
+
 ## Guidelines
 
 - Keep changes small and focused, with a test for behavior you add or fix.
