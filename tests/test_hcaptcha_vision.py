@@ -79,7 +79,7 @@ def test_bench_oracle_and_stub(tmp_path, capsys):
     stub = bench.run(pages, bench.HANDLERS["stub"])
     assert stub["families"]["towers"]["coverage"] == 0 and stub["sessions_local"] == 0
     history = tmp_path / "h.jsonl"
-    bench.main(["--corpus", str(tmp_path), "--handlers", "oracle", "--history", str(history)])
+    bench.main(["--corpus", str(tmp_path), "--handlers", "oracle", "--labels", "any", "--history", str(history)])
     assert "| vial | 2 | 2 | 100% | 2/2 | 100% |" in capsys.readouterr().out
     row = json.loads(history.read_text())
     assert row["sessions_local"] == 2 and len(row["load5"]) == 2
@@ -109,13 +109,16 @@ def test_splits_keep_sessions_and_repeated_pictures_together(tmp_path):
     assert where["p20"] == where["p0"] and where["p21"] == where["p5"]
     assert set(where.values()) == {"calib", "held"}
     assert corpus.dhash(next(p for p in pages if p["id"] == "p22")) is None
+    tiled = {**next(p for p in pages if p["id"] == "p0"), "tiles": [[20, 150, 100, 100], [0, 0, 5, 5]]}
+    assert corpus.puzzle(tiled) is None and corpus.puzzle({**tiled, "tiles": [[20, 150, 100, 100]]}) is not None
 
 
 def test_bench_skips_blank_pages_and_filters(tmp_path, capsys):
     _page(tmp_path, 1, "a", "towers", {"points": [[1, 2]]})
     _page(tmp_path, 2, "b", "towers", {"points": [[1, 2]]}, flat=True)
     _page(tmp_path, 3, "c", "vial", {"drags": [[1, 2, 3, 4]]})
-    bench.main(["--corpus", str(tmp_path), "--handlers", "oracle", "--families", "towers", "--history", ""])
+    bench.main(["--corpus", str(tmp_path), "--handlers", "oracle", "--families", "towers", "--labels", "any",
+                "--history", ""])
     out = capsys.readouterr().out
     assert "| towers | 1 | 1 |" in out and "vial" not in out
 
@@ -286,3 +289,12 @@ def test_untouched_flower_is_the_one_the_bee_never_visits():
     frames = [_meadow(b) for b in [(70, 70), (310, 90), (210, 230), (74, 72)]]
     assert skills.untouched({**page, "frames": frames}, {}) is None
     assert skills.untouched({**page, "frames": None}, {}) is None
+
+
+def test_llm_arm_skips_unlabelled_pages(tmp_path, monkeypatch, capsys):
+    _page(tmp_path, 1, "a", "towers", {"points": [[100, 200]]})
+    _page(tmp_path, 2, "b", "towers", {"points": [[100, 200]]}, outcome="unknown")
+    sent = []
+    monkeypatch.setattr(bench, "_solver", lambda task: sent.append(task) or {"points": [[90, 190]]})
+    bench.main(["--corpus", str(tmp_path), "--handlers", "llm", "--labels", "any", "--history", ""])
+    assert len(sent) == 1 and "| towers | 1 | 1 | 100% | 1/1 |" in capsys.readouterr().out

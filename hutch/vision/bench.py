@@ -1,15 +1,15 @@
 """Per-family page accuracy of hCaptcha handlers over a corpus.
 
-    python -m hutch.vision.bench --corpus DIR --handlers oracle,local,llm --split held --labels gold
+    python -m hutch.vision.bench --corpus DIR --handlers oracle,local,llm --split held
 
 A handler takes a page's meta and returns an answer with a ``confidence``, or None to hand the page to the
-fallback. Pages are scored against :func:`corpus.truth` (a reviewed ``gold``, or with ``--labels any`` also the
-answer of a session that passed); unlabelled pages count toward coverage only, and blank pages (captured before
-the challenge drew) are skipped. Per family it reports coverage, precision with its Wilson 95% lower bound, the
+fallback. Pages are scored against :func:`corpus.truth`: a reviewed ``gold``, or with ``--labels any`` also the
+answer of a session that passed, which hCaptcha sometimes accepts with a wrong page. Unlabelled pages count
+toward coverage only; blank pages (captured before the challenge drew) are skipped. Per family it reports coverage, precision with its Wilson 95% lower bound, the
 LLM calls made per page and latency. Each run appends a JSON line, tagged with the load average, to the history.
 
 The ``llm`` arms send the page to the configured solver command (``HUTCH_SOLVER`` or the ``solver`` config key)
-exactly as a live fallback would. Only pages recorded on our own lab sitekey (``origin`` live) are ever sent.
+exactly as a live fallback would. Only labelled pages recorded on our own lab sitekey (``origin`` live) are sent.
 """
 
 import argparse
@@ -162,16 +162,18 @@ def main(argv=None):
     ap.add_argument("--corpus", default=corpus.ROOT)
     ap.add_argument("--handlers", default="oracle,stub")
     ap.add_argument("--split", default="all", choices=("all", "calib", "held"))
-    ap.add_argument("--labels", default="any", choices=("any", "gold"),
-                    help="gold: score only reviewed labels; any: also the answers of sessions that passed")
+    ap.add_argument("--labels", default="gold", choices=("any", "gold"),
+                    help="gold: score only reviewed labels; any: also the answers of sessions that passed (about one "
+                         "in six of those is wrong)")
     ap.add_argument("--families", default="", help="comma-separated families to keep")
     ap.add_argument("--history", default=HISTORY, help="append a JSON line per handler here ('' to skip)")
     args = ap.parse_args(argv)
     pages = select(corpus.pages(args.corpus), args.split, set(filter(None, args.families.split(","))))
     for name in args.handlers.split(","):
-        arm = [p for p in pages if "llm" not in name or p.get("origin") == "live"]
+        weak = args.labels == "any"
+        arm = [p for p in pages if "llm" not in name or (p.get("origin") == "live" and corpus.truth(p, weak))]
         before = os.getloadavg()[1]
-        result = run(arm, HANDLERS[name], args.labels == "any")
+        result = run(arm, HANDLERS[name], weak)
         load = (before, os.getloadavg()[1])
         print(table(name, result, load), end="\n\n")
         if args.history:
