@@ -12,6 +12,7 @@ written to the corpus with the challenge's outcome so the bench keeps learning f
 import asyncio
 import base64
 import io
+import logging
 import os
 import re
 import time
@@ -21,6 +22,9 @@ from hutch import challenge as _challenge
 from hutch import hcaptcha_fsm as _fsm
 from hutch import human as _human
 from hutch.vision import corpus
+
+_log = logging.getLogger(__name__)
+_warned_no_vision = False
 
 FRAME = re.compile(r"hcaptcha\.com/captcha/v\d+/.*frame=challenge")
 CHECKBOX_FRAME = re.compile(r"hcaptcha\.com/captcha/v\d+/.*frame=checkbox")
@@ -441,6 +445,11 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
         import numpy  # noqa: F401
         import PIL  # noqa: F401
     except ImportError:
+        global _warned_no_vision
+        if not _warned_no_vision:
+            _log.warning("hcaptcha: local vision solver unavailable -- install the 'vision' extra "
+                         "(numpy, pillow, onnxruntime); challenges fall back to the cloud solver")
+            _warned_no_vision = True
         return {"solved": False, "reason": "vision extra not installed", "via": "hcaptcha", "pages": 0,
                 "local": 0, "fallbacks": 0, "fallbacks_by_family": {}}
     from hutch import vision

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hutch"
-version = "0.43.40"
+version = "0.43.41"
 description = "real Google Chrome, driven: persistent profiles launched as a normal process, MCP, CLI and Python API"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -22,7 +22,7 @@ mcp = ["mcp>=1.0,<2"]
 dev = ["pytest>=7.0", "pytest-asyncio>=1.0"]
 patchright = ["patchright==1.64.4"]
 vision = ["numpy>=1.24", "pillow>=10", "onnxruntime>=1.17", "tokenizers>=0.15"]
-all = ["hutch[mcp,patchright]"]
+all = ["hutch[mcp,patchright,vision]"]
 
 [project.urls]
 Homepage = "https://hutch.abu.rocks"
