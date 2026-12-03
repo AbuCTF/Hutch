@@ -40,16 +40,32 @@ def test_correct_points_cells_drags():
     assert not corpus.correct(None, drag)
 
 
-def _page(root, i, session, family, answer):
-    corpus.write({"id": f"p{i}", "session": session, "step": i, "prompt": "x", "family": family,
-                  "type": "area", "answer": answer, "outcome": "pass"}, PNG, str(root))
+def _picture(seed, flat=False):
+    import io
+
+    import numpy as np
+    from PIL import Image
+    a = np.full((570, 520, 3), 255, np.uint8)
+    if not flat:
+        a[140:470, 10:510] = np.random.default_rng(seed).integers(0, 255, (330, 500, 3), np.uint8)
+    out = io.BytesIO()
+    Image.fromarray(a).save(out, "PNG")
+    return out.getvalue()
+
+
+def _page(root, i, session, family, answer, *, seed=None, outcome="pass", origin="live", flat=False):
+    prompt = next(f["prompts"][0] for f in vision.families() if f["name"] == family)
+    return corpus.write({"id": f"p{i}", "session": session, "step": i, "prompt": prompt, "family": family,
+                         "type": "area", "canvas": [10, 10, 500, 460], "example": None, "tiles": None,
+                         "answer": answer, "outcome": outcome, "origin": origin},
+                        _picture(i if seed is None else seed, flat), str(root))
 
 
 def test_corpus_round_trip(tmp_path):
     _page(tmp_path, 1, "s", "towers", {"points": [[1, 2]]})
     (page,) = corpus.pages(str(tmp_path))
     assert page["answer"] == {"points": [[1, 2]]} and page["dir"].endswith("p1") and page["hutch"]
-    assert (tmp_path / "p1" / "view.png").read_bytes() == PNG
+    assert (tmp_path / "p1" / "view.png").read_bytes()[:8] == PNG[:8]
 
 
 def test_bench_oracle_and_stub(tmp_path, capsys):
@@ -64,8 +80,68 @@ def test_bench_oracle_and_stub(tmp_path, capsys):
     assert stub["families"]["towers"]["coverage"] == 0 and stub["sessions_local"] == 0
     history = tmp_path / "h.jsonl"
     bench.main(["--corpus", str(tmp_path), "--handlers", "oracle", "--history", str(history)])
-    assert "| vial | 2 | 100% | 100% |" in capsys.readouterr().out
-    assert json.loads(history.read_text())["sessions_local"] == 2
+    assert "| vial | 2 | 2 | 100% | 2/2 | 100% |" in capsys.readouterr().out
+    row = json.loads(history.read_text())
+    assert row["sessions_local"] == 2 and len(row["load5"]) == 2
+
+
+def test_truth_prefers_gold_then_a_passed_answer():
+    assert corpus.truth({"gold": {"cells": [1]}, "answer": {"cells": [2]}, "outcome": "unknown"}) == {"cells": [1]}
+    assert corpus.truth({"answer": {"cells": [2]}, "outcome": "pass"}) == {"cells": [2]}
+    assert corpus.truth({"answer": {"cells": [2]}, "outcome": "pass"}, weak=False) is None
+    assert corpus.truth({"answer": {"cells": [2]}, "outcome": "unknown"}) is None
+    assert corpus.truth({"answer": {}, "outcome": "pass"}) is None
+    assert not corpus.correct({"points": [[1, 1]]}, {})
+
+
+def test_wilson_lower_bound():
+    assert round(bench.wilson(40, 40), 3) == 0.912 and bench.wilson(0, 0) is None
+
+
+def test_splits_keep_sessions_and_repeated_pictures_together(tmp_path):
+    for i in range(12):
+        _page(tmp_path, i, f"s{i}", "towers", {"points": [[1, 2]]})
+    _page(tmp_path, 20, "s0", "towers", {"points": [[1, 2]]})
+    _page(tmp_path, 21, "r", "towers", {"points": [[1, 2]]}, seed=5)
+    _page(tmp_path, 22, "z", "towers", {"points": [[1, 2]]}, flat=True)
+    pages = list(corpus.pages(str(tmp_path)))
+    where = corpus.splits(pages)
+    assert where["p20"] == where["p0"] and where["p21"] == where["p5"]
+    assert set(where.values()) == {"calib", "held"}
+    assert corpus.dhash(next(p for p in pages if p["id"] == "p22")) is None
+
+
+def test_bench_skips_blank_pages_and_filters(tmp_path, capsys):
+    _page(tmp_path, 1, "a", "towers", {"points": [[1, 2]]})
+    _page(tmp_path, 2, "b", "towers", {"points": [[1, 2]]}, flat=True)
+    _page(tmp_path, 3, "c", "vial", {"drags": [[1, 2, 3, 4]]})
+    bench.main(["--corpus", str(tmp_path), "--handlers", "oracle", "--families", "towers", "--history", ""])
+    out = capsys.readouterr().out
+    assert "| towers | 1 | 1 |" in out and "vial" not in out
+
+
+def test_llm_arm_sends_only_own_sitekey_pages(tmp_path, monkeypatch):
+    _page(tmp_path, 1, "a", "towers", {"points": [[100, 200]]})
+    _page(tmp_path, 2, "b", "towers", {"points": [[100, 200]]}, origin="gmxch")
+    sent = []
+    monkeypatch.setattr(bench, "_solver", lambda task: sent.append(task) or {"points": [[90, 190]]})
+    result = bench.run(list(corpus.pages(str(tmp_path))), bench.HANDLERS["llm"])
+    row = result["families"]["towers"]
+    assert len(sent) == 1 and sent[0]["mode"] == "coordinates" and sent[0]["cropped"]
+    assert (row["pages"], row["answered"], row["right"], row["llm"]) == (2, 1, 1, 1)
+
+
+def test_frames_load_from_the_page_directory(tmp_path):
+    from PIL import Image
+
+    from hutch.vision import skills
+    path = _page(tmp_path, 1, "a", "bee-flower", {"points": [[1, 2]]})
+    import os
+    os.makedirs(f"{path}/frames")
+    for n in range(3):
+        Image.new("RGB", (520, 570)).save(f"{path}/frames/{n:02d}.png")
+    page = next(corpus.pages(str(tmp_path)))
+    assert len(skills.frames(page)) == 3 and skills.frames({"frames": ["x"]}) == ["x"]
 
 
 def _canvas():

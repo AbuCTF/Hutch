@@ -5,6 +5,8 @@ read from ``dir``. :func:`solve` applies the family's ``threshold`` so a low-con
 fallback instead of being guessed.
 """
 
+import glob
+
 import numpy as np
 from PIL import Image
 
@@ -14,6 +16,14 @@ from hutch.vision import cv, embed
 
 def view(page):
     return page.get("image") or Image.open(f"{page['dir']}/view.png").convert("RGB")
+
+
+def frames(page):
+    """The animation burst: live, the captured frames; offline, the page's ``frames/`` directory."""
+    if page.get("frames") or not page.get("dir"):
+        return page.get("frames")
+    paths = sorted(glob.glob(f"{page['dir']}/frames/*.png"))
+    return [Image.open(p).convert("RGB") for p in paths] or None
 
 
 def cells(page, img):
@@ -49,11 +59,11 @@ def labels(page, family):
 def untouched(page, family, margin=14):
     """Animated 'the flower the bee never lands on': flowers are the static coloured blobs of the median frame,
     the bee is what moves. Answers only when exactly one of at least three flowers was never visited."""
-    frames = page.get("frames")
-    if not frames:
+    burst = frames(page)
+    if not burst:
         return None
     x, y, w, h = page["canvas"]
-    crops = [f.crop((x, y, x + w, y + h)) for f in frames]
+    crops = [f.crop((x, y, x + w, y + h)) for f in burst]
     flowers = cv.blobs(Image.fromarray(np.median(np.stack([np.asarray(c) for c in crops]), axis=0).astype("uint8")))
     spots = [s for frame in cv.motion(crops) for s in frame]
     seen = [b for b in flowers if any(b[0] - margin <= sx <= b[0] + b[2] + margin
