@@ -6,6 +6,7 @@ fallback instead of being guessed.
 """
 
 import glob
+import os
 
 import numpy as np
 from PIL import Image
@@ -35,21 +36,28 @@ def cells(page, img):
     return [[cx + x, cy + y, cw, ch] for cx, cy, cw, ch in found] if found else None
 
 
+def _log_odds(e, crops, labels, positives):
+    logits = 100 * e.images(crops) @ e.texts(labels).T
+    p = np.exp(logits - logits.max(1, keepdims=True))
+    yes = np.clip(p[:, :positives].sum(1) / p.sum(1), 1e-12, 1 - 1e-12)
+    return np.log(yes / (1 - yes))
+
+
 def labels(page, family):
-    """Zero-shot: a tile is chosen when its probability mass on the family's positive labels passes 1/2.
-    Confidence is the smallest distance from 1/2 over all tiles, doubled, and 0 when the count is off."""
+    """Zero-shot over independently trained towers: a tile is chosen by a tower when the log-odds of its probability
+    mass on the family's positive labels pass that tower's cut (``cuts`` in families.json, fitted on reviewed pages).
+    Confidence is 1 when every tower chooses the same tiles and the count fits, else 0."""
     img = view(page)
     boxes = cells(page, img)
     if not boxes:
         return None
+    crops = [img.crop((x, y, x + w, y + h)) for x, y, w, h in boxes]
     pos, neg = family["positive"], family["negative"]
-    e = embed.embedder()
-    logits = 100 * e.images([img.crop((x, y, x + w, y + h)) for x, y, w, h in boxes]) @ e.texts(pos + neg).T
-    probs = np.exp(logits - logits.max(1, keepdims=True))
-    p = (probs[:, :len(pos)].sum(1) / probs.sum(1))
-    chosen = [i for i, v in enumerate(p) if v > 0.5]
+    picks = [[i for i, v in enumerate(_log_odds(embed.embedder(model), crops, pos + neg, len(pos))) if v > cut]
+             for model, cut in family["cuts"].items()]
+    chosen = picks[0]
     k = vision.count(page["prompt"], family)
-    confidence = float(np.min(np.abs(p - 0.5)) * 2) if chosen and (k is None or len(chosen) == k) else 0.0
+    confidence = 1.0 if chosen and all(p == chosen for p in picks) and (k is None or len(chosen) == k) else 0.0
     if page.get("tiles"):
         return {"cells": [i + 1 for i in chosen], "confidence": confidence}
     return {"points": [[boxes[i][0] + boxes[i][2] / 2, boxes[i][1] + boxes[i][3] / 2] for i in chosen],
@@ -82,11 +90,15 @@ def answer(page):
     """The handler's raw answer, ignoring the threshold (for calibration)."""
     family = vision.route(page["prompt"])
     handler = family and HANDLERS.get(family["handler"])
-    return handler(page, family) if handler and (handler is untouched or embed.ready()) else None
+    models = list(family.get("cuts") or {})
+    return handler(page, family) if handler and (handler is untouched or embed.ready(models=models)) else None
 
 
 def solve(page):
-    """A local answer the family trusts, or None for the fallback."""
+    """A local answer the family trusts, or None for the fallback. A ``trial`` family answers only when
+    ``HUTCH_VISION_TRIAL`` is set, so a handler can be measured on our own sitekey before it reaches the field."""
     family = vision.route(page["prompt"])
+    if family and family.get("trial") and not os.environ.get("HUTCH_VISION_TRIAL"):
+        return None
     got = answer(page)
     return got if got and got["confidence"] >= family.get("threshold", 1.0) else None

@@ -195,28 +195,60 @@ class _FakeEmbedder:
         return np.array([[1.0, 0.0] if "red" in t else [0.0, 1.0] for t in texts])
 
 
-def test_labels_handler_picks_positive_tiles_and_gates(monkeypatch):
-    import pytest
-    np = pytest.importorskip("numpy")
+def _red_tiles():
+    import numpy as np
     from PIL import Image
-    from hutch.vision import embed, skills
-    monkeypatch.setattr(embed, "embedder", lambda: _FakeEmbedder())
-    monkeypatch.setattr(embed, "ready", lambda root=None: True)
     a = np.zeros((360, 360, 3), "uint8")
     tiles = [[c * 120, r * 120, 120, 120] for r in range(3) for c in range(3)]
-    for i in (0, 4, 8):
+    for i in range(9):
         x, y, _, _ = tiles[i]
-        a[y:y + 120, x:x + 120] = (220, 20, 20)
-    for i in (1, 2, 3, 5, 6, 7):
-        x, y, _, _ = tiles[i]
-        a[y:y + 120, x:x + 120] = (20, 20, 220)
-    family = {"name": "t", "handler": "labels", "threshold": 0.5, "positive": ["a red thing"], "negative": ["a blue thing"]}
+        a[y:y + 120, x:x + 120] = (220, 20, 20) if i in (0, 4, 8) else (20, 20, 220)
+    return {"prompt": "Select the red things", "tiles": tiles, "image": Image.fromarray(a)}
+
+
+class _ColourBlind(_FakeEmbedder):
+    def images(self, crops):
+        import numpy as np
+        return np.array([[0.0, 1.0]] * len(crops))
+
+
+def _labels_family(monkeypatch, towers):
+    from hutch.vision import embed, skills
+    monkeypatch.setattr(embed, "embedder", lambda model="clip-b32": towers[model])
+    monkeypatch.setattr(embed, "ready", lambda root=None, models=None: True)
+    family = {"name": "t", "handler": "labels", "threshold": 0.5, "positive": ["a red thing"],
+              "negative": ["a blue thing"], "cuts": {m: 0.0 for m in towers}}
     monkeypatch.setattr(skills.vision, "route", lambda prompt: family)
-    page = {"prompt": "Select the red things", "tiles": tiles, "image": Image.fromarray(a)}
+    return family
+
+
+def test_labels_handler_picks_positive_tiles_and_gates(monkeypatch):
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    family = _labels_family(monkeypatch, {"a": _FakeEmbedder(), "b": _FakeEmbedder()})
+    page = _red_tiles()
     got = skills.solve(page)
-    assert got["cells"] == [1, 5, 9] and got["confidence"] > 0.9
+    assert got["cells"] == [1, 5, 9] and got["confidence"] == 1.0
     family["k"] = 2
     assert skills.solve(page) is None and skills.answer(page)["confidence"] == 0.0
+
+
+def test_labels_handler_abstains_when_towers_disagree(monkeypatch):
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    _labels_family(monkeypatch, {"a": _FakeEmbedder(), "b": _ColourBlind()})
+    assert skills.solve(_red_tiles()) is None and skills.answer(_red_tiles())["confidence"] == 0.0
+
+
+def test_trial_family_answers_only_in_trial_mode(monkeypatch):
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    family = _labels_family(monkeypatch, {"a": _FakeEmbedder(), "b": _FakeEmbedder()})
+    family["trial"] = True
+    monkeypatch.delenv("HUTCH_VISION_TRIAL", raising=False)
+    assert skills.solve(_red_tiles()) is None
+    monkeypatch.setenv("HUTCH_VISION_TRIAL", "1")
+    assert skills.solve(_red_tiles())["cells"] == [1, 5, 9]
 
 
 def test_pull_verifies_checksums(tmp_path, monkeypatch):
@@ -228,11 +260,12 @@ def test_pull_verifies_checksums(tmp_path, monkeypatch):
     (src / "onnx").mkdir(parents=True)
     (src / "onnx" / "m.onnx").write_bytes(b"model")
     good = hashlib.sha256(b"model").hexdigest()
-    monkeypatch.setitem(embed.MODEL, "url", src.as_uri() + "/")
-    monkeypatch.setitem(embed.MODEL, "files", {"onnx/m.onnx": good})
+    spec = {"url": src.as_uri() + "/", "files": {"onnx/m.onnx": good}}
+    monkeypatch.setattr(embed, "MODELS", {"m": spec, "unhosted": {"url": None, "files": {"x.onnx": good}}})
     (path,) = embed.pull(str(tmp_path / "models"))
-    assert open(path, "rb").read() == b"model" and embed.ready(str(tmp_path / "models"))
-    monkeypatch.setitem(embed.MODEL, "files", {"onnx/m.onnx": "0" * 64})
+    assert open(path, "rb").read() == b"model" and embed.ready(str(tmp_path / "models"), models=["m"])
+    assert not embed.ready(str(tmp_path / "models"))
+    spec["files"] = {"onnx/m.onnx": "0" * 64}
     with pytest.raises(RuntimeError):
         embed.pull(str(tmp_path / "models"))
 
