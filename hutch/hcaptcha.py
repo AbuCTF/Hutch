@@ -18,6 +18,7 @@ import time
 import uuid
 
 from hutch import challenge as _challenge
+from hutch import hcaptcha_fsm as _fsm
 from hutch import human as _human
 from hutch.vision import corpus
 
@@ -191,7 +192,7 @@ async def burst(surf, outer, count=8, gap=0.5):
 async def read(surf, frame, outer):
     """One challenge page: prompt, crumb count, tile and canvas boxes, submit button, and the view image."""
     dom = await dom_for(surf, frame, outer)
-    page = {"prompt": "", "tiles": None, "canvas": None, "example": None, "submit": None, "crumbs": 0}
+    page = {"prompt": "", "tiles": None, "canvas": None, "example": None, "submit": None, "crumbs": 0, "label": _fsm.OTHER}
     if node := await dom.query(PROMPT):
         page["prompt"] = " ".join(_TAGS.sub(" ", await dom.html(node[0])).split())
     tiles = await dom.query(TILE, many=True)
@@ -201,6 +202,7 @@ async def read(surf, frame, outer):
         page["canvas"] = _rect(await dom.box(node[0]))
     if node := await dom.query(SUBMIT):
         page["submit"] = _rect(await dom.box(node[0]))
+        page["label"] = await _button_label(dom, node[0])
     page["crumbs"] = len(await dom.query(CRUMB, many=True))
     page["image"] = await _shot(surf, outer)
     page["canvas"] = page["canvas"] or _below_banner(page["image"])
@@ -333,22 +335,55 @@ async def _fallback(solver, page, fam, url):
     return None if answer.get("error") else _inside(_shift(answer, x, y), page["image"].size)
 
 
-async def _act(surf, pointer, outer, page, answer):
+def _pairs(attrs):
+    return dict(zip(attrs[::2], attrs[1::2]))
+
+
+async def _button_label(dom, node):
+    """The submit button's label (text, title, aria-label) reduced to SKIP | NEXT | VERIFY | OTHER."""
+    text = _TAGS.sub(" ", await dom.html(node))
+    attrs = _pairs((await dom.send("DOM.getAttributes", {"nodeId": node})).get("attributes", []))
+    return _fsm.label_of(text, attrs.get("title"), attrs.get("aria-label"))
+
+
+async def _label(surf, frame, outer):
+    """Re-read the submit button's label live, after an answer is placed; OTHER when it cannot be read."""
+    try:
+        dom = await dom_for(surf, frame, outer)
+        node = await dom.query(SUBMIT)
+        return await _button_label(dom, node[0]) if node else _fsm.OTHER
+    except Exception:
+        return _fsm.OTHER
+
+
+async def _act(surf, pointer, outer, frame, page, answer, pacer, settle=0.8):
+    """Place the answer at human pace (the Pacer absorbs move time into a >=1.25 s gap, since hCaptcha drops
+    clicks under ~1 s apart), then press Submit ONLY when the FSM reports ANSWERED -- the button label flipped
+    off Skip. A button still reading Skip means the clicks were dropped; we do not press it, because pressing a
+    Skip button discards the panel. Returns True iff Submit was pressed (or there is no button to gate on)."""
     ox, oy = outer["x"], outer["y"]
     await surf.send("Page.bringToFront")
     for n in answer.get("cells") or []:
         x, y, w, h = page["tiles"][n - 1]
+        await pacer.hold("tile")
         await pointer.click(ox + x + w / 2, oy + y + h / 2, min(w, h))
-        await asyncio.sleep(0.3)
     for x, y in answer.get("points") or []:
+        await pacer.hold("point")
         await pointer.click(ox + x, oy + y)
-        await asyncio.sleep(0.4)
     for x1, y1, x2, y2 in answer.get("drags") or []:
+        await pacer.hold("drag")
         await pointer.drag(ox + x1, oy + y1, ox + x2, oy + y2)
-        await asyncio.sleep(0.5)
-    if page["submit"]:
-        x, y, w, h = page["submit"]
-        await pointer.click(ox + x + w / 2, oy + y + h / 2, min(w, h))
+    if not page["submit"]:
+        return True
+    await asyncio.sleep(settle)
+    obs = _fsm.Obs(challenge_frame=True, drawn=True, label=await _label(surf, frame, outer),
+                   crumbs_n=page["crumbs"], crumb_k=page["crumbs"])
+    if _fsm.next_action(_fsm.classify(obs)) != _fsm.SUBMIT:
+        return False
+    x, y, w, h = page["submit"]
+    await pacer.hold("btn")
+    await pointer.click(ox + x + w / 2, oy + y + h / 2, min(w, h))
+    return True
 
 
 async def _settled(surf, before, wait=6.0):
@@ -387,8 +422,9 @@ async def _token_after_close(surf, wait=4.0):
     return token
 
 
-def _record(root, session, history, outcome):
-    for step, (page, answer, source, family) in enumerate(history, 1):
+def _record(root, session, served, outcome):
+    for step, rec in enumerate(served, 1):
+        page, answer, source, family = rec["page"], rec["answer"], rec["source"], rec["family"]
         meta = {"id": f"live-{session}-{step:02d}", "session": session, "step": step, "prompt": page["prompt"],
                 "family": family, "type": page["type"], "canvas": page["canvas"], "example": page["example"],
                 "tiles": page["tiles"], "answer": answer, "source": source, "outcome": outcome,
@@ -406,10 +442,12 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
         import PIL  # noqa: F401
     except ImportError:
         return {"solved": False, "reason": "vision extra not installed", "via": "hcaptcha", "pages": 0,
-                "local": 0, "fallbacks": 0}
+                "local": 0, "fallbacks": 0, "fallbacks_by_family": {}}
     from hutch import vision
 
     history, used, local, trace, timing = [], 0, 0, [], []
+    served, by_family = [], {}
+    pacer = _fsm.Pacer(rng=getattr(pointer, "rng", None))
     session = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
     outcome = {"solved": False, "reason": "page budget exhausted"}
     for _ in range(pages):
@@ -448,8 +486,11 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
         else:
             outcome = {"solved": False, "reason": "challenge never drew"}
             break
+        rec = {"page": page, "answer": None, "source": None, "family": None}
+        served.append(rec)
         fam = vision.route(page["prompt"])
         family = fam["name"] if fam else None
+        rec["family"] = family
         if fam and fam.get("animated"):
             page["frames"] = await burst(surf, outer)
         answer = _local(page) if fam else None
@@ -462,19 +503,27 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             source = "llm"
             if not solver or used >= fallbacks:
                 outcome = {"solved": False, "reason": "no local answer and no fallback left"}
+                rec["source"] = "none"
                 break
             used += 1
+            by_family[family] = by_family.get(family, 0) + 1
             answer = await _fallback(solver, page, fam, page_url)
             if not answer:
                 outcome = {"solved": False, "reason": "solver gave no usable answer"}
                 history.append((page, {}, "llm", family))
+                rec["source"] = "llm"
                 break
         local += source == "local"
-        history.append((page, {k: v for k, v in answer.items() if k != "confidence"}, source, family))
+        rec["answer"], rec["source"] = {k: v for k, v in answer.items() if k != "confidence"}, source
+        history.append((page, rec["answer"], source, family))
         step["answer"] = round(time.monotonic() - mark, 1)
         mark = time.monotonic()
-        await _act(surf, pointer, outer, page, answer)
+        pressed = await _act(surf, pointer, outer, frame, page, answer, pacer)
         step["act"] = round(time.monotonic() - mark, 1)
+        if not pressed:
+            outcome = {"solved": False, "reason": "answer did not register; button stayed Skip"}
+            timing.append(step)
+            break
         mark = time.monotonic()
         state = await _settled(surf, page)
         step["settle"] = round(time.monotonic() - mark, 1)
@@ -484,6 +533,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             outcome = ({"solved": True} if token is not False else
                         {"solved": False, "reason": "challenge closed without a token"})
             break
-    if record and history:
-        _record(root, session, history, "pass" if outcome["solved"] else "unknown")
-    return {**outcome, "via": "hcaptcha", "pages": len(history), "local": local, "fallbacks": used, "timing": timing}
+    if record and served:
+        _record(root, session, served, "pass" if outcome["solved"] else "unknown")
+    return {**outcome, "via": "hcaptcha", "pages": len(history), "local": local, "fallbacks": used,
+            "fallbacks_by_family": by_family, "timing": timing}
