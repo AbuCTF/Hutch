@@ -28,6 +28,20 @@ Deploy gate: run the whole non-live suite in a venv that has every extra the shi
 silent import-skips is not green (3eba1c4 shipped its solver/vision tests un-exercised this way). Confirm
 the live install venv (`~/.local/share/uv/tools/hutch`) carries the same extras the runtime solver needs.
 
+Use a dedicated gate venv that mirrors the live install (never the live tool venv). Build it once from the
+worktree and reuse it every deploy:
+
+```bash
+uv venv --python 3.12 ~/.cache/hutch-gate-venv
+uv pip install --python ~/.cache/hutch-gate-venv/bin/python -e ".[all,vision,dev]"
+~/.cache/hutch-gate-venv/bin/python -m pytest tests/ -rs -q      # expect 0 failed, 0 missing-module skips
+```
+
+Green means 0 failed and 0 errors, and every skip is either a documented behavior skip or an
+`HUTCH_LOCAL_LIVE=1` opt-in live test -- never a skip from a missing module. After the deploy, run the
+offline smoke with the live tool python: `HUTCH_VISION_TRIAL=1 ~/.local/share/uv/tools/hutch/bin/python
+scripts/smoke_vision_offline.py`.
+
 ## Guidelines
 
 - Keep changes small and focused, with a test for behavior you add or fix.
