@@ -28,6 +28,7 @@ from . import snapshot as _snapshot
 from . import solver as _solver
 from .context import Context, Snapshot
 from .events import EventLog
+from .response_hook import ResponseHook
 
 # both drivers' error classes, so isinstance() and except clauses work under either
 PlaywrightError = _driver.ERRORS
@@ -513,7 +514,8 @@ class Session:
     def __init__(self, name, profile_dir, *,
                  proxy=None, headless=False, ignore_https_errors=False, tags=None,
                  capture=True, browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
-                 block_private=False, driver="patchright", humanize=False, nav_timeout=None, restore=False):
+                 block_private=False, driver="patchright", humanize=False, nav_timeout=None, restore=False,
+                 observe_responses=None):
         self.name = name
         # how long goto() waits for a page to load before it gives up (milliseconds); sticks to the profile
         self.nav_timeout = int(nav_timeout or DEFAULT_NAV_TIMEOUT)
@@ -549,6 +551,8 @@ class Session:
         self._allow = list(self.tags.get("allow", []))  # document-scope allowlist, restored from meta
         self.capture = capture
         self.context = Context() if capture else None
+        self.observe_responses = observe_responses
+        self._response_hook = None
         self.state = SessionState.ACTIVE
         self.pause_reason = None
         self.auto_pause = True
@@ -625,6 +629,7 @@ class Session:
             "driver": self.driver,
             "humanize": self.humanize,
             "nav_timeout": self.nav_timeout,
+            "observe_responses": self.observe_responses,
         }
         with open(os.path.join(self.profile_dir, _META_FILE), "w") as f:
             json.dump(meta, f, indent=2)
@@ -658,6 +663,7 @@ class Session:
             humanize=meta.get("humanize", False),
             nav_timeout=meta.get("nav_timeout"),
             restore=meta.get("restore", False),
+            observe_responses=meta.get("observe_responses"),
         )
         s._created_at = meta.get("created_at", time.time())
         s.state = SessionState.HIBERNATED
@@ -698,6 +704,7 @@ class Session:
         self._last_activity = time.time()
         self.state = SessionState.ACTIVE
         await self._install_routes()
+        self._start_response_hook()
         self._pages = self._context.pages[:]
         if len(self._pages) > _MANY_TABS:
             _log.warning("session '%s': %d tabs open; attaching sets up every one, so it slows as tabs pile up "
@@ -834,6 +841,12 @@ class Session:
             return
         _log.info("session '%s': browser gone, hibernating", self.name)
         self._stop_watchdog()
+        hook = self._response_hook
+        self._response_hook = None
+        if self.context:
+            self.context.set_response_observer(None)
+        if hook:
+            asyncio.ensure_future(hook.stop())
         self._context = None
         self._browser = None
         self._focus = None
@@ -850,6 +863,26 @@ class Session:
                 cb(self.name)
             except Exception:
                 pass
+
+    def _start_response_hook(self):
+        if self._response_hook or not self.observe_responses or not self.context:
+            return
+        hook = ResponseHook(
+            self.observe_responses,
+            _config.get("response_hook_url"),
+            _config.get("response_hook_token_file"),
+        )
+        if hook.start():
+            self._response_hook = hook
+            self.context.set_response_observer(hook)
+
+    async def _stop_response_hook(self):
+        hook = self._response_hook
+        self._response_hook = None
+        if self.context:
+            self.context.set_response_observer(None)
+        if hook:
+            await hook.stop()
 
     async def _watch_log(self, page):
         """Chrome's browser log (Log domain): seen without touching the page's JavaScript, so it leaves no trace."""
@@ -3817,6 +3850,7 @@ class Session:
         self._release_all()
         try:
             self._stop_watchdog()
+            await self._stop_response_hook()
             if self._cdp_session:
                 try:
                     await self._cdp_session.detach()
@@ -3863,12 +3897,14 @@ class Session:
     async def close(self):
         """Close the browser if this session owns it; just disconnect from one it attached to."""
         if not self._context:
+            await self._stop_response_hook()
             return
         await self._teardown(keep_browser=not self._owned)
 
     async def detach(self):
         """Disconnect but leave the browser running (e.g. a human's headed window)."""
         if not self._context:
+            await self._stop_response_hook()
             return
         await self._teardown(keep_browser=True)
 

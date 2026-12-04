@@ -88,6 +88,9 @@ def _load(args, name, *, create=False):
             s.nav_timeout, changed = args.nav_timeout, True
         if getattr(args, "humanize", None) is not None and args.humanize != s.humanize:
             s.humanize, changed = args.humanize, True
+        if getattr(args, "observe_responses", None) is not None \
+                and args.observe_responses != s.observe_responses:
+            s.observe_responses, changed = args.observe_responses, True
         if changed:
             s._save_meta()
         return s
@@ -109,6 +112,7 @@ def _load(args, name, *, create=False):
         driver=getattr(args, "driver", None) or "patchright",
         humanize=bool(getattr(args, "humanize", False)),
         nav_timeout=getattr(args, "nav_timeout", None),
+        observe_responses=getattr(args, "observe_responses", None),
     )
     print(f"created: {name}")
     return s
@@ -925,6 +929,8 @@ def main():
         c.add_argument("--humanize", action=argparse.BooleanOptionalAction, default=None,
                        help="move, click, type and scroll with a person's timing; --no-humanize turns it off "
                             "(sticks to the profile)")
+        c.add_argument("--observe-responses", metavar="PROGRAM_ID",
+                       help="send observed text responses to the configured hook for this program")
         if tags:
             c.add_argument("--tag", action="append", metavar="K=V", help="attach metadata tag")
 

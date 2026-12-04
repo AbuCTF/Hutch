@@ -2,11 +2,17 @@
 
 Env vars only reach a process that inherited them; a session driven over the CLI or a long-lived server
 may not have them. Config lives in a file (``~/.hutch/config.json``, or ``HUTCH_CONFIG``) so every process
-reads the same value. Today it holds the solver command (``solver``) -- see ``session._command_solver``.
+reads the same value. It holds values such as the solver command (``solver``) and response-hook endpoint.
 """
 
 import json
 import os
+
+
+_DEFAULTS = {
+    "response_hook_url": None,
+    "response_hook_token_file": "~/.secrets/hutch_response_hook.token",
+}
 
 
 def path():
@@ -23,6 +29,8 @@ def _load():
 
 
 def get(key, default=None):
+    if default is None and key in _DEFAULTS:
+        default = _DEFAULTS[key]
     value = _load().get(key, default)
     return value if value is not None else default
 

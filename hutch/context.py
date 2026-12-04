@@ -236,6 +236,7 @@ class Context:
         self._body_bytes = 0
         self._answered = {}
         self._finished_early = {}
+        self._response_observer = None
 
     def _next_seq(self):
         self._seq += 1
@@ -302,22 +303,23 @@ class Context:
         entry.size = int(response.headers.get("content-length", 0))
         await self._enrich(entry, response)
 
-        # Capture response body for text-based content types within size limit
         content_type = response.headers.get("content-type", "")
         cap = _SCRIPT_MAX if entry.resource_type == "script" else self._max_body_size
         if _should_capture_body(content_type):
             declared = int(response.headers.get("content-length", 0))
-            # Skip only if content-length explicitly exceeds the cap
-            if declared <= 0 or declared <= cap:
+            observer = self._response_observer
+            observe = observer is not None and observer.accepts(entry)
+            if declared <= 0 or declared <= cap or observe:
                 try:
                     raw = await response.body()
-                    if raw is not None and len(raw) <= cap:
-                        entry.response_body = raw.decode(
-                            "utf-8", errors="replace")
-                        entry.size = len(raw)
+                    if raw is not None:
+                        text = raw.decode("utf-8", errors="replace")
+                        if len(raw) <= cap:
+                            entry.response_body = text
+                            entry.size = len(raw)
+                        if observe:
+                            observer.observe(entry, text)
                 except Exception:
-                    # body() can fail for redirects, WebSocket upgrades,
-                    # streaming responses, or if the page navigated away
                     pass
 
         self._add_network(entry)
@@ -481,6 +483,9 @@ class Context:
     def subscribe(self, callback):
         self._subscribers.append(callback)
         return lambda: self._subscribers.remove(callback)
+
+    def set_response_observer(self, observer):
+        self._response_observer = observer
 
     def query_network(self, **filters):
         return self.network.query(**filters)
