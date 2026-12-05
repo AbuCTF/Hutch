@@ -170,6 +170,7 @@ def create_mcp_server():
             "driver": s.driver,
             "humanize": s.humanize,
             "effects": s.effects,
+            "auto_clear": s.auto_clear,
         }
 
     def _state(result) -> str:
@@ -293,6 +294,15 @@ def create_mcp_server():
                             "default": "standard",
                             "description": "Action effect detail; full also compares local/session storage "
                                            "keys (create only)",
+                        },
+                        "auto_clear": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "After every action, clear a CAPTCHA or bot check that appeared "
+                                           "(passive wait, checkbox, local vision, the configured solver) and "
+                                           "report it in effects.challenge; one Hutch cannot clear pauses the "
+                                           "session for a person (status blocked) and later actions fail "
+                                           "until it is resumed (create only)",
                         },
                         "tags": {
                             "type": "object",
@@ -858,16 +868,21 @@ def create_mcp_server():
             Tool(
                 name="hutch_handoff",
                 description=(
-                    "Hand the browser to a person and wait, for a CAPTCHA or bot check, an email "
-                    "or SMS code, a payment, or anything else a person should do. Hutch never "
-                    "answers a challenge itself. action=await (default) pauses the session, saves "
-                    "a screenshot and blocks until the person is done or 'timeout' passes. The "
+                    "Hand the browser to a person and wait, for a CAPTCHA or bot check Hutch could "
+                    "not clear, an email or SMS code, a payment, or anything else a person should do. "
+                    "Hutch answers the challenges it can itself (clear_challenge: passive wait, "
+                    "checkbox, local vision, the configured solver; after every action on an "
+                    "auto_clear session); this is for the rest, such as a session an auto_clear "
+                    "action paused (effects.challenge status blocked). action=await (default) "
+                    "pauses the session, saves a screenshot and blocks until the person is done or "
+                    "'timeout' passes. The "
                     "person is done when they run `hutch resume NAME`, or when 'until' notices: "
                     "until=\"challenge\" (no challenge page or unanswered widget left on the tab), "
                     "until_gone / until_visible (a selector), until_url (a substring). Tell the "
                     "person what to do before calling; a headless session is shown with "
-                    "`hutch headed NAME`. action=status shows whether a session is waiting; "
-                    "action=resume carries on."
+                    "`hutch headed NAME`. The session is active again on return, even after a "
+                    "timeout, unless stay_paused=true. action=status shows whether a session is "
+                    "waiting; action=resume carries on."
                 ),
                 inputSchema={
                     "type": "object",
@@ -883,6 +898,8 @@ def create_mcp_server():
                         "until_url": {"type": "string", "description": "Done once the URL contains this"},
                         "timeout": {"type": "number", "default": 300, "maximum": 900,
                                     "description": "Seconds to wait"},
+                        "stay_paused": {"type": "boolean", "default": False,
+                                        "description": "Keep the session paused if the time runs out"},
                     },
                     "required": ["session"],
                 },
@@ -947,6 +964,7 @@ def create_mcp_server():
                     humanize=arguments.get("humanize", False),
                     nav_timeout=arguments.get("nav_timeout"),
                     effects=arguments.get("effects", "standard"),
+                    auto_clear=arguments.get("auto_clear", False),
                 )
                 return [TextContent(type="text", text=_json(_session_info(s)))]
 
@@ -1508,7 +1526,8 @@ def create_mcp_server():
                     until = {key: arguments[f"until_{key}"]}
             timeout = min(max(float(arguments.get("timeout", 300)), 0.0), 900.0)
             result = await session.await_human(
-                arguments.get("reason") or "challenge", until=until, timeout=timeout)
+                arguments.get("reason") or "challenge", until=until, timeout=timeout,
+                stay_paused=bool(arguments.get("stay_paused", False)))
             content = [TextContent(type="text", text=_json(result))]
             try:
                 png = await session.screenshot()

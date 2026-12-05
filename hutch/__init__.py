@@ -31,4 +31,4 @@ from .context import (  # noqa: F401
 )
 from .differ import ResponseDiff, diff_responses  # noqa: F401
 from .pool import Pool  # noqa: F401
-from .session import ProxyConfig, Session, SessionState  # noqa: F401
+from .session import ChallengeBlocked, ProxyConfig, Session, SessionState  # noqa: F401

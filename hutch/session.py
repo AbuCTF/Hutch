@@ -107,6 +107,10 @@ _ANNOTATE_JS = """items => {
 }"""
 
 
+class ChallengeBlocked(RuntimeError):
+    """An action on a session that a challenge paused, before a person has cleared it."""
+
+
 class SessionState(Enum):
     ACTIVE = "active"
     PAUSED = "paused"
@@ -352,6 +356,14 @@ def _effect_changes(added, removed, changed):
     for name, items in (("added", added), ("removed", removed), ("changed", changed)):
         result[name], result[f"{name}_truncated"] = _effect_list(sorted(items))
     return result
+
+
+def _cleared_via(result):
+    if result.get("via") == "hcaptcha":
+        return "solver" if result.get("fallbacks") else "local" if result.get("pages") else "passive"
+    if result.get("via") in ("solver", "image"):
+        return "solver"
+    return "local" if result.get("clicks") else "passive"
 
 
 def _cookie_changes(before, after):
@@ -603,7 +615,7 @@ class Session:
                  proxy=None, headless=False, ignore_https_errors=False, tags=None,
                  capture=True, browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
                  block_private=False, driver="patchright", humanize=False, nav_timeout=None, restore=False,
-                 observe_responses=None, effects="standard"):
+                 observe_responses=None, effects="standard", auto_clear=False):
         self.name = name
         # how long goto() waits for a page to load before it gives up (milliseconds); sticks to the profile
         self.nav_timeout = int(nav_timeout or DEFAULT_NAV_TIMEOUT)
@@ -643,10 +655,13 @@ class Session:
         if effects not in ("standard", "full"):
             raise ValueError("effects must be 'standard' or 'full'")
         self.effects = effects
+        # after every action, clear a challenge that appeared, or pause the session for a person; sticks to the profile
+        self.auto_clear = auto_clear
+        self._intercepting = False
+        self._blocked = None  # the challenge that paused the session, until it is resumed
         self._response_hook = None
         self.state = SessionState.ACTIVE
         self.pause_reason = None
-        self.auto_pause = True
         self.handoff_request = None  # what await_human is waiting on, while it waits
 
         self._context = None
@@ -722,6 +737,7 @@ class Session:
             "nav_timeout": self.nav_timeout,
             "observe_responses": self.observe_responses,
             "effects": self.effects,
+            "auto_clear": self.auto_clear,
         }
         with open(os.path.join(self.profile_dir, _META_FILE), "w") as f:
             json.dump(meta, f, indent=2)
@@ -757,6 +773,7 @@ class Session:
             restore=meta.get("restore", False),
             observe_responses=meta.get("observe_responses"),
             effects=meta.get("effects", "standard"),
+            auto_clear=meta.get("auto_clear", False),
         )
         s._created_at = meta.get("created_at", time.time())
         s.state = SessionState.HIBERNATED
@@ -1701,6 +1718,8 @@ class Session:
         return d
 
     async def _effect_start(self, kind, page, target=None):
+        if self._blocked:
+            self._require_active()
         cookies = await self._effect_cookies()
         storage = await self.storage() if self.effects == "full" else None
         tabs = await self._effect_tabs()
@@ -1732,8 +1751,11 @@ class Session:
         settle_page = before["page"] if not before["page"].is_closed() else self._active_page()
         settle = await self._effect_settle(settle_page, wait_after, timeout)
         await asyncio.sleep(0)
+        challenge = await self._intercept_challenge() if self.auto_clear else None
+        if challenge and challenge["status"] != "blocked":
+            settle = await self._effect_settle(self._active_page() or settle_page, wait_after, timeout)
         state = await self.page_state()
-        effects = await self._effect_report(before, state, settle)
+        effects = await self._effect_report(before, state, settle, challenge)
         result = {**state, "effects": effects}
         if timeout_note and not settle["network_idle"]:
             limit = timeout or self.nav_timeout
@@ -1778,7 +1800,48 @@ class Session:
             "reason": ", ".join(reasons) if reasons else None,
         }
 
-    async def _effect_report(self, before, state, settle):
+    async def _intercept_challenge(self):
+        """Clear a challenge the last action brought up, so the caller only sees the outcome.
+
+        What clear_challenge cannot clear, or a program that forbids bypass, pauses the session for a
+        person and comes back as status "blocked"; actions then raise ChallengeBlocked until it resumes.
+        """
+        page = self._active_page()
+        if self._intercepting or not page:
+            return None
+        self._intercepting = True
+        try:
+            surf = _challenge.surface(page)
+            try:
+                kind = await _challenge.blocking(surf)
+            except (*_driver.ERRORS, RuntimeError):
+                kind = None
+            finally:
+                await surf.close()
+            if not kind:
+                return None
+            self.events.emit("challenge", status="detected", kind=kind)
+            forbids = str(self.tags.get("forbids_bypass", "")).lower() in ("1", "true", "yes")
+            if forbids and kind != "interstitial":
+                result = {"status": "hitl", "kind": kind, "seconds": 0.0}
+            else:
+                try:
+                    result = await self.clear_challenge()
+                except (*_driver.ERRORS, RuntimeError):
+                    result = {"status": "error", "kind": kind, "seconds": None}
+        finally:
+            self._intercepting = False
+        outcome = {"status": result["status"], "kind": result.get("kind") or kind,
+                   "seconds": result.get("seconds"), "via": _cleared_via(result)}
+        if result["status"] in ("clear", "passed", "solved"):
+            return outcome
+        outcome.update(status="blocked", cause=result["status"], via=None)
+        self.events.emit("challenge", status="blocked", kind=outcome["kind"], cause=outcome["cause"])
+        self.pause("challenge")
+        self._blocked = outcome
+        return outcome
+
+    async def _effect_report(self, before, state, settle, challenge=None):
         after_url = state.get("url", "")
         url_changed = before["url"] != after_url
         after_dom = state.get("dom")
@@ -1861,7 +1924,7 @@ class Session:
             },
             "cookies": cookies,
             "storage": storage,
-            "challenge": None,
+            "challenge": challenge,
         }
         return self.redact(report)
 
@@ -3587,6 +3650,7 @@ class Session:
             return
         self.state = SessionState.ACTIVE
         self.pause_reason = None
+        self._blocked = None
         self._resume_event.set()
         self._last_activity = time.time()
 
@@ -3773,7 +3837,7 @@ class Session:
 
 
     async def await_human(self, reason="challenge", *, until=None, timeout=600, poll=2.0,
-                          screenshot=True, artifacts=None):
+                          screenshot=True, artifacts=None, stay_paused=False):
         """Hand the browser to a person and wait until they are done.
 
         The session pauses, so agent actions raise until it carries on. Hutch saves a screenshot,
@@ -3786,8 +3850,9 @@ class Session:
         - ``until`` holds;
         - ``timeout`` seconds pass.
 
-        Either way the session is active again on return, and ``outcome`` says which of
-        resumed, cleared, timeout or closed it was. ``until`` is a callable(session) returning a
+        Either way the session is active again on return, unless ``stay_paused`` is set and the time ran
+        out: then it stays paused, and a session a challenge paused keeps refusing actions. ``outcome``
+        says which of resumed, cleared, timeout or closed it was. ``until`` is a callable(session) returning a
         bool (or an awaitable of one), or "challenge" (no challenge page and no unanswered
         widget left on the tab), or {"gone": selector}, {"visible": selector} or
         {"url": substring}.
@@ -3869,7 +3934,8 @@ class Session:
                 _handoff.clear_request(self.profile_dir)
             self.handoff_request = None
             if self.is_alive:
-                self.resume()
+                if not (stay_paused and outcome == "timeout"):
+                    self.resume()
             elif self.state == SessionState.PAUSED:
                 self.state = SessionState.HIBERNATED
                 self.pause_reason = None
@@ -3882,6 +3948,11 @@ class Session:
                 "url": url}
 
     def _require_active(self):
+        if self.state == SessionState.PAUSED and self._blocked:
+            raise ChallengeBlocked(
+                f"session '{self.name}' is paused: a {self._blocked['kind']} challenge Hutch did not clear "
+                f"({self._blocked['cause']}). A person solves it in the browser, then the session is resumed "
+                "(resume(), await_human, or hutch_handoff)")
         if self.state == SessionState.PAUSED:
             raise RuntimeError(
                 f"session '{self.name}' is paused ({self.pause_reason}) "

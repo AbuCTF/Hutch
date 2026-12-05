@@ -93,6 +93,8 @@ def _load(args, name, *, create=False):
             s.observe_responses, changed = args.observe_responses, True
         if getattr(args, "effects", None) and args.effects != s.effects:
             s.effects, changed = args.effects, True
+        if getattr(args, "auto_clear", None) is not None and args.auto_clear != s.auto_clear:
+            s.auto_clear, changed = args.auto_clear, True
         if changed:
             s._save_meta()
         return s
@@ -116,6 +118,7 @@ def _load(args, name, *, create=False):
         nav_timeout=getattr(args, "nav_timeout", None),
         observe_responses=getattr(args, "observe_responses", None),
         effects=getattr(args, "effects", None) or "standard",
+        auto_clear=bool(getattr(args, "auto_clear", False)),
     )
     print(f"created: {name}")
     return s
@@ -936,6 +939,9 @@ def main():
                        help="send observed text responses to the configured hook for this program")
         c.add_argument("--effects", choices=("standard", "full"),
                        help="action effects detail; full also compares storage (sticks to the profile)")
+        c.add_argument("--auto-clear", action=argparse.BooleanOptionalAction, default=None,
+                       help="after each action, clear a challenge that appears, or pause the session for a "
+                            "person; --no-auto-clear turns it off (sticks to the profile)")
         if tags:
             c.add_argument("--tag", action="append", metavar="K=V", help="attach metadata tag")
 

@@ -128,6 +128,22 @@ async def detect(surf):
     return found
 
 
+async def blocking(surf):
+    """The kind of challenge holding the page right now, or None: an interstitial, an unanswered Turnstile or
+    reCAPTCHA widget, an open image grid, or another vendor's interactive challenge on screen."""
+    if _INTERSTITIAL_TITLE.search((await surf.info()).get("title", "")):
+        return "interstitial"
+    shown = await widgets(surf)
+    if shown:
+        answered = await tokens(surf)
+        for widget in shown:
+            if answered.get(widget["kind"], 0) <= 20:
+                return widget["kind"]
+    if (await _grid_box(surf))[1] is not None:
+        return "recaptcha"
+    return next((v["vendor"] for v in await detect(surf) if v["interactive"] and v["visible"]), None)
+
+
 async def _hcaptcha_params(surf):
     """What a solver needs for an hCaptcha, read over DevTools (no page scripting): the page url, the
     sitekey, enterprise ``rqdata`` and whether the widget is invisible. Any field the page does not expose
@@ -840,6 +856,9 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
                 blocking = [v for v in found if v["interactive"] and v["visible"]]
                 if blocking:
                     vendor = blocking[0]["vendor"]
+                    if forbids_bypass:
+                        emit("challenge", status="hitl", kind=vendor)
+                        return done("hitl", kind=vendor, reason="forbids_bypass")
                     if vendor == "arkose" and solver:
                         outcome = await solve_arkose(surf, solver, meta.get("url", ""))
                         emit("challenge", status="solver", **outcome)

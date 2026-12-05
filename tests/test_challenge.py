@@ -362,3 +362,35 @@ async def test_unsupported_hcaptcha_carries_solver_params(monkeypatch):
     assert out["status"] == "unsupported" and out["kind"] == "hcaptcha"
     assert out["hcaptcha"]["sitekey"] == "10000000-ffff-ffff-ffff-000000000001"
     assert out["hcaptcha"]["invisible"] is True
+
+
+@pytest.mark.asyncio
+async def test_forbids_bypass_leaves_other_vendors_untouched(monkeypatch):
+    from hutch import hcaptcha
+
+    Script(monkeypatch)
+
+    async def no_solve(*args, **kwargs):
+        raise AssertionError("hcaptcha touched on a site that forbids bypass")
+
+    monkeypatch.setattr(hcaptcha, "solve", no_solve)
+    out = await challenge.clear(_Vendors(), timeout=5, settle=0.1, forbids_bypass=True)
+    assert out["status"] == "hitl" and out["kind"] == "hcaptcha" and out["reason"] == "forbids_bypass"
+
+
+@pytest.mark.asyncio
+async def test_blocking_names_what_holds_the_page(monkeypatch):
+    s = Script(monkeypatch, shown=[widget()], tokens={"turnstile": 700})
+    quiet = _Vendors(frames=())
+    quiet.nodes = {}
+    assert await challenge.blocking(quiet) is None
+    s.tok = {"turnstile": 0}
+    assert await challenge.blocking(quiet) == "turnstile"
+    s.shown = []
+    assert await challenge.blocking(_Vendors()) == "hcaptcha"
+
+    class Moment(challenge.Surface):
+        async def info(self):
+            return {"title": "Just a moment...", "url": "https://example.com/"}
+
+    assert await challenge.blocking(Moment()) == "interstitial"
