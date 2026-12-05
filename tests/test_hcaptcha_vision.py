@@ -577,6 +577,21 @@ def test_shapes_keep_a_faint_thin_spiral():
     assert len(cv.shapes(img)) == 1
 
 
+def test_glyphs_find_hatched_letters_and_part_two_that_touch():
+    np = pytest.importorskip("numpy")
+    from PIL import Image
+    from hutch.vision import cv
+    y, x = np.mgrid[0:300, 0:420]
+    a = np.where(y % 6 < 3, 90.0, 170.0)
+    for cx in (100, 174, 340):
+        letter = (abs(x - cx) < 36) & (abs(y - 150) < 40)
+        a[letter] = np.where((x + y)[letter] % 8 < 4, 125, 145)
+    img = Image.fromarray(np.stack([a] * 3, -1).astype("uint8"))
+    centres = sorted(round(bx + bw / 2) for bx, by, bw, bh in cv.glyphs(img))
+    assert len(centres) == 3 and all(abs(c - t) <= 8 for c, t in zip(centres, (100, 174, 340)))
+    assert len(cv.glyphs(img, split=1.0)) == 1
+
+
 def test_anchors_letter_the_piece_and_number_each_spiral():
     pytest.importorskip("numpy")
     from hutch.vision import skills

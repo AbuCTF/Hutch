@@ -137,6 +137,26 @@ def shapes(img, scale=2, size=(40, 160), min_area=300):
     return out
 
 
+def glyphs(img, r=8, cut=0.65, split=1.3, size=(28, 130), min_area=800):
+    """Boxes ``[x, y, w, h]`` of hatched letters on a backdrop of horizontal stripes. Diagonal hatching has as much
+    horizontal gradient as vertical and the backdrop almost none, so the ratio finds faint letters as well as bold
+    ones. A blob too big for one letter is cut again higher, up to twice, to part letters that touch."""
+    a = np.asarray(img.convert("RGB"), float)
+    gx = _box_mean(np.abs(np.diff(a, axis=1))[:-1].sum(2), r)
+    gy = _box_mean(np.abs(np.diff(a, axis=0))[:, :-1].sum(2), r)
+    ratio = (gx / (gy + 1))[::2, ::2]
+    out, todo = [], [(0, 0, 0, ratio)]
+    while todo:
+        depth, ox, oy, part = todo.pop()
+        for x0, y0, x1, y1, area in components(part > cut * split ** depth):
+            w, h = 2 * (x1 - x0), 2 * (y1 - y0)
+            if max(w, h) > size[1] and depth < 2:
+                todo.append((depth + 1, ox + x0, oy + y0, part[y0:y1, x0:x1]))
+            elif size[0] <= max(w, h) <= size[1] and min(w, h) >= 20 and 4 * area >= min_area:
+                out.append([2 * (ox + x0), 2 * (oy + y0), w, h])
+    return out
+
+
 def _box_mean(v, r):
     s = np.pad(v, ((r + 1, r), (r + 1, r)), mode="edge").cumsum(0).cumsum(1)
     k = 2 * r + 1
