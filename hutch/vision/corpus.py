@@ -105,23 +105,21 @@ def _work_box(page):
 
 def puzzle(page):
     """The puzzle area below the banner as a grey array, from ``view.png`` or else the first frame that drew; None
-    when every picture of the page is flat or has a flat tile (it was captured before the challenge drew, so it
-    cannot be labelled)."""
+    when no picture of the page drew by the solver's own test (it cannot be labelled)."""
     import glob
 
     import numpy as np
     from PIL import Image
 
+    from hutch.hcaptcha import _blank
     from hutch.vision import cv
     x0, y0, x1, y1 = _work_box(page)
     for path in [os.path.join(page["dir"], "view.png")] + sorted(glob.glob(os.path.join(page["dir"], "frames", "*.png"))):
         img = Image.open(path).convert("RGB")
         box, _ = cv.header(img)
         top = max(y0, box[1] + box[3] + 8) if box else y0
-        grey = img.convert("L")
-        a = np.asarray(grey.crop((x0, top, x1, max(y1, top))), np.int16)
-        tiles = [np.asarray(grey.crop((x, y, x + w, y + h)), float).std() for x, y, w, h in page.get("tiles") or []]
-        if a.size and a.std() >= 4 and min(tiles, default=4) >= 4:
+        a = np.asarray(img.convert("L").crop((x0, top, x1, max(y1, top))), np.int16)
+        if a.size and not _blank({"image": img, "tiles": page.get("tiles")}):
             return a
     return None
 

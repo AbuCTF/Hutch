@@ -115,6 +115,26 @@ def test_splits_keep_sessions_and_repeated_pictures_together(tmp_path):
     assert corpus.puzzle(tiled) is None and corpus.puzzle({**tiled, "tiles": [[20, 150, 100, 100]]}) is not None
 
 
+def test_puzzle_passes_over_a_view_that_had_not_drawn_to_a_frame_that_did(tmp_path):
+    np = pytest.importorskip("numpy")
+    import io
+
+    from PIL import Image
+    _page(tmp_path, 1, "s", "towers", {"points": [[1, 2]]})
+    y, x = np.mgrid[0:570, 0:520]
+    a = np.full((570, 520, 3), 255, np.uint8)
+    a[10:118, 10:510] = (0, 130, 140)
+    a[abs(np.hypot(x - 260, y - 300) - 25) < 3] = 128
+    out = io.BytesIO()
+    Image.fromarray(a).save(out, "PNG")
+    (tmp_path / "p1" / "view.png").write_bytes(out.getvalue())
+    (page,) = corpus.pages(str(tmp_path))
+    assert corpus.puzzle(page) is None
+    (tmp_path / "p1" / "frames").mkdir()
+    (tmp_path / "p1" / "frames" / "00.png").write_bytes(_picture(1))
+    assert corpus.puzzle(page) is not None
+
+
 def test_bench_skips_blank_pages_and_filters(tmp_path, capsys):
     _page(tmp_path, 1, "a", "towers", {"points": [[1, 2]]})
     _page(tmp_path, 2, "b", "towers", {"points": [[1, 2]]}, flat=True)
