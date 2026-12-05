@@ -197,6 +197,34 @@ def spot(page, family, size=110, apart=80):
     return {"points": [[round(ox + cx), round(oy + cy)]], "confidence": 1.0 if sure else 0.0}
 
 
+def kinds(page, family):
+    """'Select animals that move like the example': each tower sorts the example and every tile into the family's
+    ``kinds`` (fly, swim, walk) by their labels' probability mass, and the tiles of the example's kind are chosen.
+    Confidence is 1 when every tower is at least its cut sure of the example's kind and all choose the same tiles."""
+    img = view(page)
+    boxes, ex = cells(page, img), page.get("example")
+    if not boxes or not ex:
+        return None
+    crops = [img.crop((x, y, x + w, y + h)) for x, y, w, h in boxes + [ex]]
+    groups = list(family["kinds"].values())
+    owner = np.repeat(np.arange(len(groups)), [len(g) for g in groups])
+    picks, sure = [], True
+    for model, cut in family["cuts"].items():
+        e = embed.embedder(model)
+        logits = 100 * (e.images(crops) @ e.texts([t for g in groups for t in g]).T).astype(np.float64)
+        p = np.exp(logits - logits.max(1, keepdims=True))
+        mass = np.stack([p[:, owner == k].sum(1) for k in range(len(groups))], 1) / p.sum(1, keepdims=True)
+        kind = mass.argmax(1)
+        sure = sure and mass[-1, kind[-1]] >= cut
+        picks.append([i for i in range(len(boxes)) if kind[i] == kind[-1]])
+    chosen = picks[0]
+    confidence = 1.0 if sure and chosen and all(q == chosen for q in picks) else 0.0
+    if page.get("tiles"):
+        return {"cells": [i + 1 for i in chosen], "confidence": confidence}
+    return {"points": [[boxes[i][0] + boxes[i][2] / 2, boxes[i][1] + boxes[i][3] / 2] for i in chosen],
+            "confidence": confidence}
+
+
 OPEN = {"openclip-b32-laion2b": 2.0, "clip-b32": 0.5}
 _LEAD = re.compile(r"^(please\s+)?(identify\s+and\s+)?(click|tap|select|choose|pick|find)\s+(on\s+)?(the\s+|an?\s+)?", re.I)
 
@@ -227,7 +255,8 @@ def open_prompt(page):
     return {"points": [[x + w / 2, y + h / 2]], "confidence": 1.0}
 
 
-HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern, "spiral": spiral, "spot": spot}
+HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern, "spiral": spiral, "spot": spot,
+            "kinds": kinds}
 
 
 def answer(page):

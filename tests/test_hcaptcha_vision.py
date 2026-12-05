@@ -548,3 +548,19 @@ def test_open_prompt_clicks_the_tile_both_towers_read_as_the_prompt(monkeypatch)
     monkeypatch.delenv("HUTCH_VISION_TRIAL")
     towers["clip-b32"] = _FakeEmbedder()
     assert skills.solve(page) is None
+
+
+def test_kinds_picks_tiles_of_the_examples_kind_and_gates(monkeypatch):
+    pytest.importorskip("numpy")
+    from hutch.vision import embed, skills
+    towers = {"a": _FakeEmbedder(), "b": _FakeEmbedder()}
+    monkeypatch.setattr(embed, "embedder", lambda model="clip-b32": towers[model])
+    monkeypatch.setattr(embed, "ready", lambda root=None, models=None: True)
+    family = {"name": "t", "handler": "kinds", "threshold": 0.5, "cuts": {"a": 0.6, "b": 0.6},
+              "kinds": {"red": ["a red thing"], "blue": ["a blue thing", "a blue shape"]}}
+    monkeypatch.setattr(skills.vision, "route", lambda prompt: family)
+    page = {**_red_tiles(), "example": [0, 0, 120, 120]}
+    assert skills.solve(page) == {"cells": [1, 5, 9], "confidence": 1.0}
+    assert skills.solve({**page, "example": [120, 0, 120, 120]})["cells"] == [2, 3, 4, 6, 7, 8]
+    towers["b"] = _ColourBlind()
+    assert skills.solve(page) is None
