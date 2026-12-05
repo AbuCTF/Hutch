@@ -240,13 +240,14 @@ def motion(frames, scale=4, floor=40, min_area=6):
 
 
 def trail(frames, radius=22):
-    """The median frame with a ring on every spot something moved to, for a model to read where the bee went."""
+    """The median frame with a ring on every spot something moved to, for a model to read where the bee went. Every
+    mover counts, not only each frame's largest: the bee on a flower can be smaller than the backdrop's ripple."""
     from PIL import ImageDraw
     base = Image.fromarray(np.median(np.stack([np.asarray(f.convert("RGB")) for f in frames]), axis=0).astype("uint8"))
     draw = ImageDraw.Draw(base)
     seen = []
     for spots in motion(frames):
-        for x, y in spots[:1]:
+        for x, y in spots:
             if all(abs(x - sx) + abs(y - sy) > radius for sx, sy in seen):
                 seen.append((x, y))
                 draw.ellipse([x - radius, y - radius, x + radius, y + radius], outline=(255, 0, 0), width=3)

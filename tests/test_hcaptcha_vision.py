@@ -499,3 +499,22 @@ def test_spot_abstains_on_another_example_or_a_doubting_tower(monkeypatch):
     assert skills.answer({"prompt": "p", "canvas": [0, 0, 500, 470], "image": _photo_canvas((30, 30, 220))}) is None
     _spot_family(monkeypatch, {"a": _FakeEmbedder(), "b": _ColourBlind()})
     assert skills.answer({"prompt": "p", "canvas": [0, 0, 500, 470], "image": _photo_canvas()}) is None
+
+
+def test_trail_rings_the_bee_even_when_a_bigger_mover_shares_its_frame():
+    np = pytest.importorskip("numpy")
+    from PIL import Image
+    from hutch.vision import cv
+
+    def scene(bee, ripple):
+        a = np.full((330, 480, 3), 120, "uint8")
+        a[200:250, 300:350] = (240, 40, 40)
+        if ripple:
+            a[20:120, 20:160] = (200, 230, 230)
+        if bee:
+            a[bee[1]:bee[1] + 14, bee[0]:bee[0] + 18] = (250, 200, 0)
+        return Image.fromarray(a)
+
+    frames = [scene(None, False)] * 5 + [scene((310, 210), True), scene(None, True), scene(None, False)]
+    _, seen = cv.trail(frames)
+    assert any(abs(x - 319) < 30 and abs(y - 217) < 30 for x, y in seen)
