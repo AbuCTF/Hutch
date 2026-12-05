@@ -7,6 +7,7 @@ fallback instead of being guessed.
 
 import glob
 import os
+import re
 
 import numpy as np
 from PIL import Image, ImageFilter
@@ -28,12 +29,17 @@ def frames(page):
 
 
 def cells(page, img):
-    """The page's tiles in view pixels: the DOM tiles of a binary page, else a photo grid on its canvas."""
+    """The page's tiles in view pixels: the DOM tiles of a binary page, else a photo grid on its canvas (or below its banner)."""
     if page.get("tiles"):
         return page["tiles"]
     x, y, w, h = page["canvas"]
-    found = cv.grid(img.crop((x, y, x + w, y + h)))
-    return [[cx + x, cy + y, cw, ch] for cx, cy, cw, ch in found] if found else None
+    canvas = img.crop((x, y, x + w, y + h))
+    found, ox, oy = cv.grid(canvas), 0, 0
+    banner = None if found else cv.header(canvas)[0]
+    if banner:
+        ox, oy = 12, banner[1] + banner[3] + 26
+        found = cv.grid(canvas.crop((ox, oy, w - 12, h - 12)))
+    return [[cx + x + ox, cy + y + oy, cw, ch] for cx, cy, cw, ch in found] if found else None
 
 
 def _log_odds(e, crops, labels, positives):
@@ -191,6 +197,36 @@ def spot(page, family, size=110, apart=80):
     return {"points": [[round(ox + cx), round(oy + cy)]], "confidence": 1.0 if sure else 0.0}
 
 
+OPEN = {"openclip-b32-laion2b": 2.0, "clip-b32": 0.5}
+_LEAD = re.compile(r"^(please\s+)?(identify\s+and\s+)?(click|tap|select|choose|pick|find)\s+(on\s+)?(the\s+|an?\s+)?", re.I)
+
+
+def open_prompt(page):
+    """A prompt no family knows, on a photo grid: each tower ranks the tiles against the prompt's own words, and the
+    tile every tower puts first, by at least its ``OPEN`` margin over the runner-up, is clicked. Answers only area
+    pages with a grid, so motion prompts (no grid, or binary tiles) stay with the fallback."""
+    if page.get("type") != "area" or page.get("tiles") or not page.get("canvas") or not embed.ready(models=list(OPEN)):
+        return None
+    img = view(page)
+    boxes = cells(page, img)
+    if not boxes or len(boxes) < 4:
+        return None
+    crops = [img.crop((x, y, x + w, y + h)) for x, y, w, h in boxes]
+    text = "a photo of " + _LEAD.sub("", page["prompt"]).strip().rstrip(".")
+    picks = set()
+    for model, margin in OPEN.items():
+        e = embed.embedder(model)
+        score = 100 * (e.images(crops) @ e.texts([text]).T)[:, 0]
+        first, second = np.argsort(-score)[:2]
+        if score[first] - score[second] < margin:
+            return None
+        picks.add(int(first))
+    if len(picks) != 1:
+        return None
+    x, y, w, h = boxes[picks.pop()]
+    return {"points": [[x + w / 2, y + h / 2]], "confidence": 1.0}
+
+
 HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern, "spiral": spiral, "spot": spot}
 
 
@@ -206,7 +242,9 @@ def solve(page):
     """A local answer the family trusts, or None for the fallback. A ``trial`` family answers only when
     ``HUTCH_VISION_TRIAL`` is set, so a handler can be measured on our own sitekey before it reaches the field."""
     family = vision.route(page["prompt"])
-    if family and family.get("trial") and not os.environ.get("HUTCH_VISION_TRIAL"):
+    if not family:
+        return open_prompt(page) if os.environ.get("HUTCH_VISION_TRIAL") else None
+    if family.get("trial") and not os.environ.get("HUTCH_VISION_TRIAL"):
         return None
     got = answer(page)
     return got if got and got["confidence"] >= family.get("threshold", 1.0) else None

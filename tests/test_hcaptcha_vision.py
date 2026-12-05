@@ -518,3 +518,33 @@ def test_trail_rings_the_bee_even_when_a_bigger_mover_shares_its_frame():
     frames = [scene(None, False)] * 5 + [scene((310, 210), True), scene(None, True), scene(None, False)]
     _, seen = cv.trail(frames)
     assert any(abs(x - 319) < 30 and abs(y - 217) < 30 for x, y in seen)
+
+
+def _grid_canvas(red):
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (500, 470), (215, 215, 215))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, 499, 105], fill=(0, 130, 140))
+    for i in range(9):
+        x, y = 85 + (i % 3) * 112, 140 + (i // 3) * 108
+        d.rectangle([x, y, x + 100, y + 98], fill=(220, 30, 30) if i == red else (30, 30, 220))
+    return img
+
+
+def test_open_prompt_clicks_the_tile_both_towers_read_as_the_prompt(monkeypatch):
+    pytest.importorskip("numpy")
+    from hutch.vision import embed, skills
+    monkeypatch.setenv("HUTCH_VISION_TRIAL", "1")
+    monkeypatch.setattr(embed, "ready", lambda root=None, models=None: True)
+    monkeypatch.setattr(skills.vision, "route", lambda prompt: None)
+    page = {"prompt": "Click on the red item", "type": "area", "canvas": [0, 0, 500, 470], "image": _grid_canvas(4)}
+    towers = {"openclip-b32-laion2b": _FakeEmbedder(), "clip-b32": _FakeEmbedder()}
+    monkeypatch.setattr(embed, "embedder", lambda model="clip-b32": towers[model])
+    (x, y), = skills.solve(page)["points"]
+    assert 197 <= x <= 297 and 248 <= y <= 346
+    assert skills.solve({**page, "type": "binary"}) is None
+    towers["clip-b32"] = _ColourBlind()
+    assert skills.solve(page) is None
+    monkeypatch.delenv("HUTCH_VISION_TRIAL")
+    towers["clip-b32"] = _FakeEmbedder()
+    assert skills.solve(page) is None
