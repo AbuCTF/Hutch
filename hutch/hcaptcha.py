@@ -235,15 +235,19 @@ def _pieceless(page):
 
 
 def _blank(page):
-    """Whether the page has not drawn yet: a flat canvas, or a tile grid with an empty tile."""
+    """Whether the page has not drawn yet: a tile still on its loading placeholder (a small grey square on white), or
+    a puzzle area of one shade inside its border (white, or grey behind a spinner). In the corpus a real tile keeps at
+    most 76% of its pixels in one shade and a real puzzle area 91%; a placeholder tile 91% and an undrawn area 99%."""
     import numpy as np
 
-    def flat(x, y, w, h):
-        return float(np.asarray(page["image"].crop((x, y, x + w, y + h)).convert("L"), float).std()) < 4
+    def share(x, y, w, h):
+        a = np.asarray(page["image"].crop((x, y, x + max(w, 1), y + max(h, 1))).convert("L")) // 8
+        return float(np.bincount(a.ravel(), minlength=32).max() / a.size)
 
     if page["tiles"]:
-        return any(flat(*t) for t in page["tiles"])
-    return flat(*_below_banner(page["image"]))
+        return any(share(*t) >= 0.85 for t in page["tiles"])
+    x, y, w, h = _below_banner(page["image"])
+    return share(x + 12, y + 12, w - 24, h - 24) >= 0.98
 
 
 _DRAG = re.compile(r"^\W*(please\s+)?(drag|move|place)\b", re.I)

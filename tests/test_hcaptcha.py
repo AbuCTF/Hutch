@@ -279,7 +279,39 @@ async def test_a_canvas_that_never_draws_is_not_sent_to_the_solver(tmp_path):
     surf = Challenge(Image.fromarray(np.full((470, 500, 3), 200, "uint8")), "Click the flower the bee never lands on")
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"points": [[5, 5]]}, seen),
                                root=str(tmp_path))
-    assert not out["solved"] and out["reason"] == "challenge never drew" and not seen
+    assert not out["solved"] and out["reason"] == "challenge never drew" and not seen and not surf.events
+
+
+@pytest.mark.asyncio
+async def test_a_grid_still_on_its_loading_tiles_is_answered_only_once_drawn(tmp_path):
+    tiles = [(20 + 130 * (i % 3), 130 + 110 * (i // 3), 100, 100) for i in range(9)]
+    a = np.full((470, 500, 3), 255, "uint8")
+    a[10:100, 10:490] = (0, 128, 138)
+    for x, y, w, h in tiles:
+        a[y + 32:y + 68, x + 32:x + 68] = 232
+        a[y + 48:y + 52, x + 40:x + 60:7] = 150
+    drawn = _grid_view()
+
+    class Loading(Challenge):
+        shots = 0
+
+        async def send(self, method, params=None):
+            if method == "Page.captureScreenshot":
+                self.shots += 1
+                self.view = drawn if self.shots > 2 else Image.fromarray(a)
+            return await super().send(method, params)
+
+    asked_at = []
+
+    async def solver(task):
+        asked_at.append((surf.shots, len(surf.events)))
+        return {"cells": [1]}
+
+    surf = Loading(Image.fromarray(a), "Find things you push or pull on the floor to use", tiles)
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), solver, root=str(tmp_path))
+    assert out["solved"] and out["pages"] == 1 and asked_at == [(3, 0)]
+    assert hcaptcha._blank({"tiles": tiles, "image": Image.fromarray(a)}) and not hcaptcha._blank(
+        {"tiles": tiles, "image": drawn})
 
 
 def _scene(bee):
