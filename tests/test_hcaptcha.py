@@ -125,6 +125,29 @@ async def test_drag_page_goes_to_the_solver_and_is_dragged_with_the_button_held(
     assert (dropped["x"], dropped["y"]) == (350, 350)
     assert not any(m.startswith("Runtime.") for m in surf.frame_calls)
 
+@pytest.mark.asyncio
+async def test_a_drag_page_with_anchors_sends_the_marked_canvas_and_their_centres(tmp_path, monkeypatch):
+    marked = Image.new("RGB", (40, 30), (1, 2, 3))
+    centres = ({"A": [70.0, 175.0]}, {"1": [150.0, 186.0], "2": [250.0, 300.0]})
+    monkeypatch.setattr(hcaptcha, "_anchors", lambda page: (marked, *centres))
+    surf, seen = Challenge(_drag_view(), "Please drag the screw to the empty joint"), []
+    pointer = challenge.Pointer(surf, random.Random(3))
+    out = await hcaptcha.solve(surf, pointer, _solver({"drags": [[70, 175, 250, 300]]}, seen), "https://x/", root=str(tmp_path))
+    assert out["solved"] and seen[0]["anchors"] == {"pieces": centres[0], "targets": centres[1]}
+    assert Image.open(io.BytesIO(base64.b64decode(seen[0]["image"]))).size == (40, 30)
+    dropped = next(e for e in surf.events if e["type"] == "mouseReleased")
+    assert (dropped["x"], dropped["y"]) == (350, 350)
+
+
+@pytest.mark.asyncio
+async def test_a_drag_page_without_anchors_sends_no_anchor_map(tmp_path, monkeypatch):
+    monkeypatch.setattr(hcaptcha, "_anchors", lambda page: None)
+    surf, seen = Challenge(_drag_view(), "Please drag the screw to the empty joint"), []
+    await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)), _solver({"drags": [[70, 175, 250, 300]]}, seen),
+                         "https://x/", root=str(tmp_path))
+    assert "anchors" not in seen[0]
+
+
 
 @pytest.mark.asyncio
 async def test_binary_page_clicks_tiles_then_submit_and_records_the_corpus(tmp_path):

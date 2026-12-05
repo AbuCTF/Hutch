@@ -274,6 +274,15 @@ def _local(page):
     return skills.solve(page)
 
 
+def _anchors(page):
+    """The canvas with lettered pieces and numbered drop targets, and their centres, or None."""
+    try:
+        from hutch.vision import skills
+    except ImportError:
+        return None
+    return skills.anchors(page)
+
+
 def _png(img):
     out = io.BytesIO()
     img.save(out, "PNG")
@@ -316,16 +325,20 @@ def _shift(answer, dx, dy):
 async def _fallback(solver, page, fam, url):
     """Ask the solver with only the puzzle pixels: the prompt travels as text, so the banner and footer are not
     sent. ``image`` is the work area (answers come back in its pixels and are shifted to the view), ``example``
-    the reference picture upscaled, when the page has one."""
+    the reference picture upscaled, when the page has one. A drag page whose pieces and drop targets are found goes
+    with them lettered and numbered and their centres in ``anchors``, so the solver can answer by id."""
     mode = {"binary": "grid", "area": "coordinates", "drag": "drag"}[page["type"]]
     family = fam["name"] if fam else None
     x, y, w, h = _work_box(page)
     shown = page["image"].crop((x, y, x + w, y + h))
-    note = ""
+    note, marks = "", None
     if page.get("frames"):
         from hutch.vision import cv
         shown = cv.trail([f.crop((x, y, x + w, y + h)) for f in page["frames"]])[0]
         note = " Red rings mark every spot where something moved to over a few seconds (the bee's visits)."
+    elif mode == "drag" and not page["tiles"] and (found := _anchors(page)):
+        shown, pieces, targets = found
+        marks = {"pieces": pieces, "targets": targets}
     task = {"kind": "image", "mode": mode, "url": url, "image": _png(shown),
             "prompt": page["prompt"], "family": family, "cropped": True,
             "instructions": page["prompt"] or "Follow the instructions shown in the image.",
@@ -335,6 +348,8 @@ async def _fallback(solver, page, fam, url):
     if page["example"]:
         ex, ey, ew, eh = page["example"]
         task["example"] = _png(page["image"].crop((ex, ey, ex + ew, ey + eh)).resize((ew * 2, eh * 2)))
+    if marks:
+        task["anchors"] = marks
     answer = await solver(task) or {}
     return None if answer.get("error") else _inside(_shift(answer, x, y), page["image"].size)
 
