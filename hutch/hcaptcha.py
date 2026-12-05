@@ -502,7 +502,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
         rec["family"] = family
         if fam and fam.get("animated"):
             page["frames"] = await burst(surf, outer)
-        answer = _local(page) if fam else None
+        answer = _local(page)
         source = "local"
         step = {"read": round(time.monotonic() - mark, 1)}
         mark = time.monotonic()

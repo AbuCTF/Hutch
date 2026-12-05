@@ -88,6 +88,9 @@ class Challenge(challenge.Surface):
         return send
 
 
+_real_local = hcaptcha._local
+
+
 @pytest.fixture(autouse=True)
 def fast(monkeypatch):
     real = asyncio.sleep
@@ -154,6 +157,23 @@ async def test_a_trusted_local_answer_spends_no_fallback(tmp_path, monkeypatch):
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({}, seen), root=str(tmp_path))
     assert out["solved"] and out["local"] == 1 and out["fallbacks"] == 0 and not seen
     assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["source"] == "local"
+
+
+@pytest.mark.asyncio
+async def test_an_unrouted_page_asks_the_local_solver_and_falls_back_outside_trial(tmp_path, monkeypatch):
+    from hutch import vision
+    monkeypatch.delenv("HUTCH_VISION_TRIAL", raising=False)
+    asked = []
+    monkeypatch.setattr(hcaptcha, "_local", lambda page: asked.append(page["prompt"]) or _real_local(page))
+    prompt = "Select every tile showing a test pattern"
+    assert vision.route(prompt) is None
+    tiles = [(20 + 100 * (i % 3), 130 + 100 * (i // 3), 90, 90) for i in range(9)]
+    surf, seen = Challenge(_grid_view(), prompt, tiles), []
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"cells": [2]}, seen),
+                               root=str(tmp_path))
+    assert asked == [prompt]
+    assert out["solved"] and out["local"] == 0 and out["fallbacks"] == 1 and seen[0]["family"] is None
+    assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["source"] == "llm"
 
 
 @pytest.mark.asyncio
