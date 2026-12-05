@@ -225,7 +225,7 @@ def kinds(page, family):
             "confidence": confidence}
 
 
-OPEN = {"openclip-b32-laion2b": 2.0, "clip-b32": 0.5}
+OPEN = {"openclip-b32-laion2b": 3.0, "clip-b32": 1.0}
 _LEAD = re.compile(r"^(please\s+)?(identify\s+and\s+)?(click|tap|select|choose|pick|find)\s+(on\s+)?(the\s+|an?\s+)?", re.I)
 
 
