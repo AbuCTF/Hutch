@@ -283,6 +283,15 @@ def _anchors(page):
     return skills.anchors(page)
 
 
+def _raw(page):
+    """The local handler's pick whatever its confidence, or None: what a solver's answer is checked against."""
+    try:
+        from hutch.vision import skills
+    except ImportError:
+        return None
+    return skills.answer(page)
+
+
 def _png(img):
     out = io.BytesIO()
     img.save(out, "PNG")
@@ -326,7 +335,8 @@ async def _fallback(solver, page, fam, url):
     """Ask the solver with only the puzzle pixels: the prompt travels as text, so the banner and footer are not
     sent. ``image`` is the work area (answers come back in its pixels and are shifted to the view), ``example``
     the reference picture upscaled, when the page has one. A drag page whose pieces and drop targets are found goes
-    with them lettered and numbered and their centres in ``anchors``, so the solver can answer by id."""
+    with them lettered and numbered and their centres in ``anchors``, so the solver can answer by id, plus the
+    local handler's pick (``local``, whatever its confidence) for the solver to check its answer against."""
     mode = {"binary": "grid", "area": "coordinates", "drag": "drag"}[page["type"]]
     family = fam["name"] if fam else None
     x, y, w, h = _work_box(page)
@@ -339,6 +349,8 @@ async def _fallback(solver, page, fam, url):
     elif mode == "drag" and not page["tiles"] and (found := _anchors(page)):
         shown, pieces, targets = found
         marks = {"pieces": pieces, "targets": targets}
+        if drags := (_raw(page) or {}).get("drags"):
+            marks["local"] = [[a - x, b - y, c - x, d - y] for a, b, c, d in drags]
     task = {"kind": "image", "mode": mode, "url": url, "image": _png(shown),
             "prompt": page["prompt"], "family": family, "cropped": True,
             "instructions": page["prompt"] or "Follow the instructions shown in the image.",

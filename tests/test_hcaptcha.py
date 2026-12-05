@@ -129,11 +129,15 @@ async def test_drag_page_goes_to_the_solver_and_is_dragged_with_the_button_held(
 async def test_a_drag_page_with_anchors_sends_the_marked_canvas_and_their_centres(tmp_path, monkeypatch):
     marked = Image.new("RGB", (40, 30), (1, 2, 3))
     centres = ({"A": [70.0, 175.0]}, {"1": [150.0, 186.0], "2": [250.0, 300.0]})
-    monkeypatch.setattr(hcaptcha, "_anchors", lambda page: (marked, *centres))
+    pages = []
+    monkeypatch.setattr(hcaptcha, "_anchors", lambda page: pages.append(page) or (marked, *centres))
+    monkeypatch.setattr(hcaptcha, "_raw", lambda page: {"drags": [[100, 200, 300, 400]], "confidence": 0.1})
     surf, seen = Challenge(_drag_view(), "Please drag the screw to the empty joint"), []
     pointer = challenge.Pointer(surf, random.Random(3))
     out = await hcaptcha.solve(surf, pointer, _solver({"drags": [[70, 175, 250, 300]]}, seen), "https://x/", root=str(tmp_path))
-    assert out["solved"] and seen[0]["anchors"] == {"pieces": centres[0], "targets": centres[1]}
+    x, y = pages[0]["canvas"][:2]
+    assert out["solved"] and seen[0]["anchors"] == {"pieces": centres[0], "targets": centres[1],
+                                                    "local": [[100 - x, 200 - y, 300 - x, 400 - y]]}
     assert Image.open(io.BytesIO(base64.b64decode(seen[0]["image"]))).size == (40, 30)
     dropped = next(e for e in surf.events if e["type"] == "mouseReleased")
     assert (dropped["x"], dropped["y"]) == (350, 350)
@@ -142,6 +146,7 @@ async def test_a_drag_page_with_anchors_sends_the_marked_canvas_and_their_centre
 @pytest.mark.asyncio
 async def test_a_drag_page_without_anchors_sends_no_anchor_map(tmp_path, monkeypatch):
     monkeypatch.setattr(hcaptcha, "_anchors", lambda page: None)
+    monkeypatch.setattr(hcaptcha, "_raw", lambda page: {"drags": [[1, 2, 3, 4]], "confidence": 0.1})
     surf, seen = Challenge(_drag_view(), "Please drag the screw to the empty joint"), []
     await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)), _solver({"drags": [[70, 175, 250, 300]]}, seen),
                          "https://x/", root=str(tmp_path))
