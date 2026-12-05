@@ -394,3 +394,9 @@ async def test_blocking_names_what_holds_the_page(monkeypatch):
             return {"title": "Just a moment...", "url": "https://example.com/"}
 
     assert await challenge.blocking(Moment()) == "interstitial"
+
+    class Anubis(challenge.Surface):
+        async def info(self):
+            return {"title": "Making sure you’re not a bot!", "url": "https://git.example.org/"}
+
+    assert await challenge.blocking(Anubis()) == "interstitial"

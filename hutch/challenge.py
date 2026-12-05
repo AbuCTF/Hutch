@@ -248,7 +248,8 @@ _ARKOSE_INJECT_JS = r"""((token, callback) => {
   }
   return {applied: n > 0, field: 'fc-token', callback_fired: fired};
 })(%s, %s)"""
-_INTERSTITIAL_TITLE = re.compile(r"just a moment|attention required|checking your browser|verify you are", re.I)
+_INTERSTITIAL_TITLE = re.compile(
+    r"just a moment|attention required|checking your browser|verify you are|making sure you.re not a bot", re.I)
 # a document that has parsed (interactive) or finished (complete) can be judged; one still "loading" cannot
 _LOADED = ("interactive", "complete")
 
