@@ -412,7 +412,10 @@ async def _act(surf, pointer, outer, frame, page, answer, pacer, settle=0.8):
     if _fsm.next_action(_fsm.classify(obs)) != _fsm.SUBMIT:
         return False
     x, y, w, h = page["submit"]
-    page["answered"] = await _shot(surf, outer)
+    try:
+        page["answered"] = await _shot(surf, outer)
+    except Exception:
+        pass
     await pacer.hold("btn")
     await pointer.click(ox + x + w / 2, oy + y + h / 2, min(w, h))
     return True
