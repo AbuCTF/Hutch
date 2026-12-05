@@ -124,9 +124,10 @@ def strokes(img, rise=40, floor=110):
 
 
 def shapes(img, scale=2, size=(40, 160), min_area=300):
-    """Boxes ``[x, y, w, h]`` of stroke drawings (a spiral, a loop) once their strokes are closed into blobs."""
+    """Boxes ``[x, y, w, h]`` of stroke drawings (a spiral, a loop) once their strokes are closed into blobs. The
+    stroke cut sits below the default so a thin double-line spiral, faint once halved, is not lost."""
     small = img.resize((img.width // scale, img.height // scale), Image.BILINEAR)
-    mask = Image.fromarray((strokes(small) * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(9))
+    mask = Image.fromarray((strokes(small, rise=30, floor=90) * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(9))
     mask = mask.filter(ImageFilter.MinFilter(5))
     out = []
     for x0, y0, x1, y1, area in components(np.asarray(mask) > 0):

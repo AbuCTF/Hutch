@@ -564,3 +564,28 @@ def test_kinds_picks_tiles_of_the_examples_kind_and_gates(monkeypatch):
     assert skills.solve({**page, "example": [120, 0, 120, 120]})["cells"] == [2, 3, 4, 6, 7, 8]
     towers["b"] = _ColourBlind()
     assert skills.solve(page) is None
+
+
+def test_shapes_keep_a_faint_thin_spiral():
+    pytest.importorskip("numpy")
+    from PIL import Image, ImageDraw
+    from hutch.vision import cv
+    img = Image.new("RGB", (240, 240), (18, 18, 28))
+    d = ImageDraw.Draw(img)
+    for r in (14, 26, 38, 50):
+        d.arc([120 - r, 120 - r, 120 + r, 120 + r], 30, 330, fill=(125, 125, 130), width=2)
+    assert len(cv.shapes(img)) == 1
+
+
+def test_anchors_letter_the_piece_and_number_each_spiral():
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    page = {"image": _spiral_canvas(), "canvas": [0, 0, 500, 470],
+            "prompt": "Please drag the missing spiral piece to its matching gap"}
+    img, pieces, targets = skills.anchors(page)
+    assert img.size == (500, 470) and list(pieces) == ["A"] and list(targets) == ["1", "2", "3"]
+    assert abs(pieces["A"][0] - 430) <= 4
+    assert any(abs(x - 260) <= 8 and abs(y - 230) <= 8 for x, y in targets.values())
+    x, y = targets["1"]
+    assert img.getpixel((int(x), int(y))) == page["image"].convert("RGB").getpixel((int(x), int(y)))
+    assert skills.anchors({**page, "prompt": "Select the red things"}) is None

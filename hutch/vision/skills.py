@@ -10,7 +10,7 @@ import os
 import re
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from hutch import vision
 from hutch.vision import cv, embed
@@ -95,24 +95,67 @@ def _thumb(img, box, inset=8, size=12):
                       float)
 
 
+def _layout(canvas, handler):
+    """Piece boxes (under each Move pill) and drop-target boxes (spiral: the stroke drawings left of the pills,
+    below the banner; pattern: the 4x4 lattice cells) in canvas pixels, or None when either is missing."""
+    pills = cv.badges(canvas)
+    banner = cv.header(canvas)[0]
+    if not pills:
+        return None
+    if handler == "spiral":
+        if not banner:
+            return None
+        top = banner[1] + banner[3] + 12
+        drawn = cv.shapes(canvas.crop((8, top, pills[0][0] - 20, canvas.height - 8)))
+        targets = [[bx + 8, by + top, bw, bh] for bx, by, bw, bh in drawn]
+        pieces = [[px - 6, py + ph + 2, pw + 12, 70] for px, py, pw, ph in pills]
+    else:
+        targets = cv.lattice(canvas.crop((0, 0, pills[0][0] - 20, canvas.height)), banner[1] + banner[3] if banner else 0)
+        pieces = [[px + pw // 2 - 36, py + ph - 8, 72, 72] for px, py, pw, ph in pills]
+    return (pieces, targets) if targets else None
+
+
+def anchors(page):
+    """The puzzle with every piece lettered (blue A, B...) and every drop target numbered (red 1, 2...), so a model
+    answers by id and geometry supplies the pixels. Returns the canvas image and the centre of each piece and
+    target in canvas pixels (the fallback's work area for drag pages), or None outside the spiral and pattern
+    families or when their geometry is not found."""
+    handler = (vision.route(page.get("prompt") or "") or {}).get("handler")
+    if handler not in ("spiral", "pattern") or not page.get("canvas"):
+        return None
+    x, y, w, h = page["canvas"]
+    canvas = view(page).crop((x, y, x + w, y + h)).convert("RGB")
+    found = _layout(canvas, handler)
+    if not found:
+        return None
+    pieces = {chr(65 + i): box for i, box in enumerate(found[0])}
+    targets = {str(i + 1): box for i, box in enumerate(found[1])}
+    draw, font = ImageDraw.Draw(canvas), ImageFont.load_default(size=14)
+    for marks, colour in ((targets, (220, 30, 30)), (pieces, (30, 90, 230))):
+        for name, (bx, by, bw, bh) in marks.items():
+            draw.rectangle([bx, by, bx + bw, by + bh], outline=colour, width=2)
+            draw.rectangle([bx, by, bx + draw.textlength(name, font=font) + 6, by + 17], fill=colour)
+            draw.text((bx + 3, by), name, fill=(255, 255, 255), font=font)
+    centres = lambda marks: {k: [bx + bw / 2, by + bh / 2] for k, (bx, by, bw, bh) in marks.items()}
+    return canvas, centres(pieces), centres(targets)
+
+
 def pattern(page, family, flat=20):
     """'Place the icon that fits the grid pattern': the empty cell is the one flat cell of the 4x4 lattice, and the
     piece to drop there is the one closest to its row or column mates. Confidence is the margin over the runner-up."""
     img = view(page)
     x, y, w, h = page["canvas"]
     canvas = img.crop((x, y, x + w, y + h))
-    pills = cv.badges(canvas)
-    banner = cv.header(canvas)[0]
-    grid = pills and cv.lattice(canvas.crop((0, 0, pills[0][0] - 20, h)), banner[1] + banner[3] if banner else 0)
-    if not grid:
+    found = _layout(canvas, "pattern")
+    if not found:
         return None
+    pieces, grid = found
     thumbs = [_thumb(canvas, box) for box in grid]
     empty = [i for i, t in enumerate(thumbs) if t.std(axis=(0, 1)).mean() < flat]
     if len(empty) != 1:
         return None
     r, c = divmod(empty[0], 4)
     mates = [[j for j in range(r * 4, r * 4 + 4) if j != empty[0]], [j for j in range(c, 16, 4) if j != empty[0]]]
-    pieces = [[px + pw // 2 - 36, py + ph - 8, 72, 72] for px, py, pw, ph in pills]
     costs = sorted((min(np.median([np.abs(_thumb(canvas, box) - thumbs[j]).mean() for j in m]) for m in mates), i)
                    for i, box in enumerate(pieces))
     gx, gy, gw, gh = grid[empty[0]]
@@ -142,14 +185,10 @@ def spiral(page, family):
     img = view(page)
     x, y, w, h = page["canvas"]
     canvas = img.crop((x, y, x + w, y + h))
-    pills = cv.badges(canvas)
-    banner = cv.header(canvas)[0]
-    if len(pills or []) != 1 or not banner:
+    layout = _layout(canvas, "spiral")
+    if not layout or len(layout[0]) != 1:
         return None
-    top = banner[1] + banner[3] + 12
-    found = [[bx + 8, by + top, bw, bh] for bx, by, bw, bh in cv.shapes(canvas.crop((8, top, pills[0][0] - 20, h - 8)))]
-    px, py, pw, ph = pills[0]
-    piece = [px - 6, py + ph + 2, pw + 12, 70]
+    (piece,), found = layout
     want = _style(canvas, piece)
     styles = [_style(canvas, box) for box in found]
     costs = sorted((np.abs(s - want).sum(), i) for i, s in enumerate(styles) if s is not None)
