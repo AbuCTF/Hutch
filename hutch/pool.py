@@ -90,7 +90,8 @@ class Pool:
     async def create(self, name, *, proxy=None, headless=False, ignore_https_errors=False,
                      launch=True, tags=None, caido=False, browser=None, endpoint=None,
                      strict_proxy=True, require_proxy=False, block_private=False, driver="patchright",
-                     humanize=False, nav_timeout=None, restore=False, observe_responses=None):
+                     humanize=False, nav_timeout=None, restore=False, observe_responses=None,
+                     effects="standard"):
         if name in self._sessions:
             raise ValueError(f"session '{name}' already exists")
 
@@ -118,6 +119,7 @@ class Pool:
             nav_timeout=nav_timeout,
             restore=restore,
             observe_responses=observe_responses,
+            effects=effects,
         )
 
         if launch:

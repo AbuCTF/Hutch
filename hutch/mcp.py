@@ -19,11 +19,67 @@ import contextlib
 import json
 import logging
 import os
+from collections import Counter
 from dataclasses import asdict
 
 log = logging.getLogger(__name__)
 
 STATE_MAX = 30_000  # chars of page state after an action; a big app's diff can be 100k, more than a tool result holds
+EFFECTS_MAX = 4_000
+_LISTED_REQUESTS = frozenset({"document", "xhr", "fetch", "websocket", "eventsource"})
+
+
+def _truncated(node, path=""):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key.endswith("_truncated") and value:
+                yield f"{path}{key[:-10]}"
+            else:
+                yield from _truncated(value, f"{path}{key}.")
+
+
+def _effects_text(effects):
+    """What an action did, one line per thing that happened; empty parts are left out."""
+    settle = effects.get("settle") or {}
+    lines = [f"effects: settled in {settle.get('waited_ms', 0)} ms"
+             + (f" ({settle['reason']})" if settle.get("reason") else "")]
+    page = effects.get("page") or {}
+    before, after = (page.get("before") or {}).get("url"), (page.get("after") or {}).get("url")
+    if before != after:
+        lines.append(f"url: {before} -> {after}")
+    network = effects.get("network") or {}
+    requests = network.get("requests") or []
+    for r in requests:
+        if r.get("resource_type") in _LISTED_REQUESTS:
+            lines.append(f"request: {r['method']} {r['url']} {r['status']} {r['resource_type']}")
+    other = Counter(r.get("resource_type") for r in requests
+                    if r.get("resource_type") not in _LISTED_REQUESTS | {"script"})
+    if other:
+        lines.append("other requests: " + ", ".join(f"{n} {t}" for t, n in other.most_common()))
+    lines += [f"failed: {r['method']} {r['url']} ({r['error']})" for r in network.get("failed") or []]
+    lines += [f"new script: {s['url']} {s['status']}" for s in network.get("new_scripts") or []]
+    lines += [f"console {c['level']}: {str(c['text'])[:300]}" for c in effects.get("console") or []]
+    lines += [f"page error: {str(e['message'])[:300]}" for e in effects.get("errors") or []]
+    for e in effects.get("events") or []:
+        data = {k: v for k, v in e.items() if k not in ("seq", "time", "type")}
+        lines.append(f"event {e['type']}: {json.dumps(data, default=str)[:300]}")
+    tabs = effects.get("tabs") or {}
+    lines += [f"tab opened: {t['url']}" for t in tabs.get("opened") or []]
+    lines += [f"tab closed: {t['url']}" for t in tabs.get("closed") or []]
+    stores = {"cookies": effects.get("cookies") or {}}
+    for area, change in (effects.get("storage") or {}).items():
+        stores[f"{area}Storage"] = change
+    for store, change in stores.items():
+        for kind in ("added", "removed", "changed"):
+            if change.get(kind):
+                lines.append(f"{store} {kind}: {', '.join(change[kind])}")
+    if effects.get("challenge"):
+        lines.append(f"challenge: {json.dumps(effects['challenge'], default=str)[:500]}")
+    cut = list(_truncated(effects))
+    if cut:
+        lines.append("more not shown: " + ", ".join(cut))
+    text = "\n".join(lines)
+    return text if len(text) <= EFFECTS_MAX else text[:EFFECTS_MAX] + "\n... effects cut"
 
 
 def create_mcp_server():
@@ -113,6 +169,7 @@ def create_mcp_server():
             "block_private": s.block_private,
             "driver": s.driver,
             "humanize": s.humanize,
+            "effects": s.effects,
         }
 
     def _state(result) -> str:
@@ -126,11 +183,14 @@ def create_mcp_server():
             body = "\nchanges:\n" + result["changes"] if result["changes"] else "\nno changes"
         else:
             body = "\n" + result["dom"] if result.get("dom") else ""
-        if len(body) > STATE_MAX:
-            cut = body[:STATE_MAX].rsplit("\n", 1)[0]
+        effects = result.get("effects")
+        effects_text = "\n" + _effects_text(effects) if effects else ""
+        body_limit = max(1_000, STATE_MAX - len(head) - len(effects_text))
+        if len(body) > body_limit:
+            cut = body[:body_limit].rsplit("\n", 1)[0]
             body = (f"{cut}\n... {body.count(chr(10)) - cut.count(chr(10))} more lines not shown; read a part "
                     "with hutch_observe selector=<ref or css>, or save the page with hutch_content path=<file>")
-        return head + body
+        return head + body + effects_text
 
     def _json(obj) -> str:
         return json.dumps(obj, indent=2, default=_serialize)
@@ -226,6 +286,13 @@ def create_mcp_server():
                             "default": 60000,
                             "description": "How long a goto waits for a page to load, in ms, before "
                                            "retrying once and then raising (create only)",
+                        },
+                        "effects": {
+                            "type": "string",
+                            "enum": ["standard", "full"],
+                            "default": "standard",
+                            "description": "Action effect detail; full also compares local/session storage "
+                                           "keys (create only)",
                         },
                         "tags": {
                             "type": "object",
@@ -879,6 +946,7 @@ def create_mcp_server():
                     driver=arguments.get("driver") or "patchright",
                     humanize=arguments.get("humanize", False),
                     nav_timeout=arguments.get("nav_timeout"),
+                    effects=arguments.get("effects", "standard"),
                 )
                 return [TextContent(type="text", text=_json(_session_info(s)))]
 

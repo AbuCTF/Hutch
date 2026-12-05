@@ -91,6 +91,8 @@ def _load(args, name, *, create=False):
         if getattr(args, "observe_responses", None) is not None \
                 and args.observe_responses != s.observe_responses:
             s.observe_responses, changed = args.observe_responses, True
+        if getattr(args, "effects", None) and args.effects != s.effects:
+            s.effects, changed = args.effects, True
         if changed:
             s._save_meta()
         return s
@@ -113,6 +115,7 @@ def _load(args, name, *, create=False):
         humanize=bool(getattr(args, "humanize", False)),
         nav_timeout=getattr(args, "nav_timeout", None),
         observe_responses=getattr(args, "observe_responses", None),
+        effects=getattr(args, "effects", None) or "standard",
     )
     print(f"created: {name}")
     return s
@@ -931,6 +934,8 @@ def main():
                             "(sticks to the profile)")
         c.add_argument("--observe-responses", metavar="PROGRAM_ID",
                        help="send observed text responses to the configured hook for this program")
+        c.add_argument("--effects", choices=("standard", "full"),
+                       help="action effects detail; full also compares storage (sticks to the profile)")
         if tags:
             c.add_argument("--tag", action="append", metavar="K=V", help="attach metadata tag")
 

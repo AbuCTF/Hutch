@@ -141,10 +141,50 @@ _WS_PAYLOAD_MAX = 4096  # truncation limit for individual frame payloads
 _WS_CONN_CAP = 100    # connections kept; reconnecting SPAs open many
 _MANY_TABS = 15       # more open tabs than this make an attach slow; say so
 _QUIET_MAX = 10_000   # ms; a page holding a connection open (a listen channel, a chat widget) never goes quiet
+_DOM_QUIET_MS = 400
+_DOM_QUIET_MAX = 2_000
+_EFFECT_LIST_MAX = 50
+_EFFECT_DOM_MAX = 30_000
 _HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 window
 
 
 _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
+
+
+_DOM_QUIET_ARM_JS = """() => {
+    const key = Symbol.for("hutch.domQuiet");
+    const old = globalThis[key];
+    if (old && old.observer) old.observer.disconnect();
+    const state = {last: performance.now()};
+    state.observer = new MutationObserver(() => { state.last = performance.now(); });
+    state.observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+    globalThis[key] = state;
+}"""
+
+
+_DOM_QUIET_WAIT_JS = """async ({quiet, limit}) => {
+    const key = Symbol.for("hutch.domQuiet");
+    let state = globalThis[key];
+    if (!state) {
+        state = {last: performance.now()};
+        state.observer = new MutationObserver(() => { state.last = performance.now(); });
+        state.observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+        globalThis[key] = state;
+    }
+    const started = performance.now();
+    while (performance.now() - started < limit) {
+        const remaining = quiet - (performance.now() - state.last);
+        if (remaining <= 0) {
+            state.observer.disconnect();
+            delete globalThis[key];
+            return true;
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 50)));
+    }
+    state.observer.disconnect();
+    delete globalThis[key];
+    return false;
+}"""
 
 
 _MASKED_JS = """(arg) => {
@@ -295,6 +335,54 @@ def _command_solver():
 def _loaded(wait_until):
     """What a navigation itself waits for; networkidle is waited for after it, with a limit."""
     return "load" if wait_until == "networkidle" else wait_until
+
+
+def _effect_list(items):
+    return items[:_EFFECT_LIST_MAX], len(items) > _EFFECT_LIST_MAX
+
+
+def _effect_text(value, limit):
+    if value is None or len(value) <= limit:
+        return value, False
+    return value[:limit], True
+
+
+def _effect_changes(added, removed, changed):
+    result = {}
+    for name, items in (("added", added), ("removed", removed), ("changed", changed)):
+        result[name], result[f"{name}_truncated"] = _effect_list(sorted(items))
+    return result
+
+
+def _cookie_changes(before, after):
+    def keyed(cookies):
+        return {(item.get("name"), item.get("domain"), item.get("path")):
+                tuple(item.get(k) for k in ("value", "httpOnly", "secure", "sameSite")) for item in cookies}
+
+    old = keyed(before)
+    new = keyed(after)
+    added = {key[0] for key in new.keys() - old.keys()}
+    removed = {key[0] for key in old.keys() - new.keys()}
+    changed = {key[0] for key in old.keys() & new.keys() if old[key] != new[key]}
+    return _effect_changes(added, removed, changed)
+
+
+def _storage_changes(before, after):
+    def change(old, new):
+        old = old or {}
+        new = new or {}
+        return _effect_changes(
+            new.keys() - old.keys(),
+            old.keys() - new.keys(),
+            (key for key in old.keys() & new.keys() if old[key] != new[key]),
+        )
+
+    before = before or {}
+    after = after or {}
+    return {
+        "local": change(before.get("localStorage"), after.get("localStorage")),
+        "session": change(before.get("sessionStorage"), after.get("sessionStorage")),
+    }
 
 
 def _is_web(page):
@@ -515,7 +603,7 @@ class Session:
                  proxy=None, headless=False, ignore_https_errors=False, tags=None,
                  capture=True, browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
                  block_private=False, driver="patchright", humanize=False, nav_timeout=None, restore=False,
-                 observe_responses=None):
+                 observe_responses=None, effects="standard"):
         self.name = name
         # how long goto() waits for a page to load before it gives up (milliseconds); sticks to the profile
         self.nav_timeout = int(nav_timeout or DEFAULT_NAV_TIMEOUT)
@@ -552,6 +640,9 @@ class Session:
         self.capture = capture
         self.context = Context() if capture else None
         self.observe_responses = observe_responses
+        if effects not in ("standard", "full"):
+            raise ValueError("effects must be 'standard' or 'full'")
+        self.effects = effects
         self._response_hook = None
         self.state = SessionState.ACTIVE
         self.pause_reason = None
@@ -630,6 +721,7 @@ class Session:
             "humanize": self.humanize,
             "nav_timeout": self.nav_timeout,
             "observe_responses": self.observe_responses,
+            "effects": self.effects,
         }
         with open(os.path.join(self.profile_dir, _META_FILE), "w") as f:
             json.dump(meta, f, indent=2)
@@ -664,6 +756,7 @@ class Session:
             nav_timeout=meta.get("nav_timeout"),
             restore=meta.get("restore", False),
             observe_responses=meta.get("observe_responses"),
+            effects=meta.get("effects", "standard"),
         )
         s._created_at = meta.get("created_at", time.time())
         s.state = SessionState.HIBERNATED
@@ -1607,6 +1700,190 @@ class Session:
         self._snapshot_cursor = self.context.cursor
         return d
 
+    async def _effect_start(self, kind, page, target=None):
+        cookies = await self._effect_cookies()
+        storage = await self.storage() if self.effects == "full" else None
+        tabs = await self._effect_tabs()
+        before_title = ""
+        with contextlib.suppress(Exception):
+            before_title = await page.title()
+        before_dom = None
+        with contextlib.suppress(Exception):
+            before_dom = await self._aria(page)
+        with contextlib.suppress(Exception):
+            await page.evaluate(_DOM_QUIET_ARM_JS)
+        return {
+            "kind": kind,
+            "target": target,
+            "started": time.time(),
+            "page": page,
+            "url": page.url,
+            "title": before_title,
+            "dom": before_dom,
+            "cursor": self.context.cursor if self.context else 0,
+            "event_cursor": self.events.last,
+            "cookies": cookies,
+            "storage": storage,
+            "tabs": tabs,
+        }
+
+    async def _effect_result(self, before, *, wait_after="networkidle", timeout=_DOM_QUIET_MAX,
+                             timeout_note=False):
+        settle_page = before["page"] if not before["page"].is_closed() else self._active_page()
+        settle = await self._effect_settle(settle_page, wait_after, timeout)
+        await asyncio.sleep(0)
+        state = await self.page_state()
+        effects = await self._effect_report(before, state, settle)
+        result = {**state, "effects": effects}
+        if timeout_note and not settle["network_idle"]:
+            limit = timeout or self.nav_timeout
+            result["note"] = (f"loaded, but the network was still busy after {limit // 1000} s (the page holds "
+                              "a connection open); this is the page as it stands")
+        return result
+
+    async def _effect_settle(self, page, wait_after, timeout):
+        started = time.monotonic()
+
+        async def network_idle():
+            if not wait_after:
+                return None, None
+            try:
+                await page.wait_for_load_state(wait_after, timeout=timeout)
+                return (True if wait_after == "networkidle" else None), None
+            except _driver.TIMEOUTS:
+                return False, "network_idle_timeout" if wait_after == "networkidle" else "load_state_timeout"
+            except Exception as exc:
+                return False, f"network_idle_error: {type(exc).__name__}"
+
+        async def dom_quiet():
+            for attempt in (0, 1):
+                try:
+                    quiet = await page.evaluate(
+                        _DOM_QUIET_WAIT_JS, {"quiet": _DOM_QUIET_MS, "limit": _DOM_QUIET_MAX})
+                    return bool(quiet), None if quiet else "dom_quiet_timeout"
+                except Exception as exc:
+                    if attempt or page.is_closed():
+                        return False, f"dom_quiet_error: {type(exc).__name__}"
+                    with contextlib.suppress(Exception):
+                        await page.wait_for_load_state("domcontentloaded", timeout=_DOM_QUIET_MAX)
+
+        (network_ok, network_reason), (dom_ok, dom_reason) = await asyncio.gather(
+            network_idle(), dom_quiet())
+        reasons = [reason for reason in (network_reason, dom_reason) if reason]
+        return {
+            "network_idle": network_ok,
+            "dom_quiet": dom_ok,
+            "waited_ms": round((time.monotonic() - started) * 1000),
+            "timed_out": any(reason.endswith("_timeout") for reason in reasons),
+            "reason": ", ".join(reasons) if reasons else None,
+        }
+
+    async def _effect_report(self, before, state, settle):
+        after_url = state.get("url", "")
+        url_changed = before["url"] != after_url
+        after_dom = state.get("dom")
+        dom = after_dom if url_changed else (
+            _snapshot.diff(before["dom"], after_dom)
+            if before["dom"] is not None and after_dom is not None else None)
+        dom, dom_truncated = _effect_text(dom, _EFFECT_DOM_MAX)
+        network = self.context.network.since(before["cursor"]) if self.context else []
+        console = self.context.console.since(before["cursor"]) if self.context else []
+        errors = self.context.errors.since(before["cursor"]) if self.context else []
+        navigations = self.context.navigations.since(before["cursor"]) if self.context else []
+        requests = [{"method": item.method, "url": item.url, "status": item.status,
+                     "resource_type": item.resource_type} for item in network]
+        failed = [item for item in network if item.status == 0]
+        failed = [{"method": item.method, "url": item.url,
+                   "error": (item.response_headers or {}).get("x-failure", "unknown"),
+                   "resource_type": item.resource_type} for item in failed]
+        scripts = [{"url": item.url, "status": item.status, "size": item.size}
+                   for item in network if item.resource_type == "script"]
+        console = [{"level": item.level, "text": item.text, "source": item.source, "line": item.line}
+                   for item in console if item.level in ("error", "assert")]
+        errors = [{"message": item.message, "stack": item.stack} for item in errors]
+        events = self.events.since(before["event_cursor"], {"dialog", "download", "filechooser", "popup"})
+        after_tabs = await self._effect_tabs()
+        before_tabs = before["tabs"]
+        cookies = _cookie_changes(before["cookies"], await self._effect_cookies())
+        storage = None
+        if self.effects == "full":
+            storage = _storage_changes(before["storage"], await self.storage())
+        request_items, requests_truncated = _effect_list(requests)
+        failed_items, failed_truncated = _effect_list(failed)
+        script_items, scripts_truncated = _effect_list(scripts)
+        console_items, console_truncated = _effect_list(console)
+        error_items, errors_truncated = _effect_list(errors)
+        event_items, events_truncated = _effect_list(events)
+        opened, opened_truncated = _effect_list(
+            [tab for key, tab in after_tabs.items() if key not in before_tabs and key != "active"])
+        closed, closed_truncated = _effect_list(
+            [tab for key, tab in before_tabs.items() if key not in after_tabs and key != "active"])
+        report = {
+            "action": {
+                "kind": before["kind"],
+                "target": before["target"],
+                "started": round(before["started"], 3),
+                "duration_ms": round((time.time() - before["started"]) * 1000),
+            },
+            "settle": settle,
+            "page": {
+                "before": {"url": before["url"], "title": before["title"]},
+                "after": {"url": after_url, "title": state.get("title", "")},
+                "history_changed": url_changed or bool(navigations),
+            },
+            "dom": {
+                "changed": bool(dom),
+                "diff": dom,
+                "full": url_changed,
+                "truncated": dom_truncated,
+            },
+            "network": {
+                "requests": request_items,
+                "requests_truncated": requests_truncated,
+                "failed": failed_items,
+                "failed_truncated": failed_truncated,
+                "new_scripts": script_items,
+                "new_scripts_truncated": scripts_truncated,
+            },
+            "console": console_items,
+            "console_truncated": console_truncated,
+            "errors": error_items,
+            "errors_truncated": errors_truncated,
+            "events": event_items,
+            "events_truncated": events_truncated,
+            "tabs": {
+                "opened": opened,
+                "opened_truncated": opened_truncated,
+                "closed": closed,
+                "closed_truncated": closed_truncated,
+                "active_before": before_tabs.get("active", {}).get("index"),
+                "active_after": after_tabs.get("active", {}).get("index"),
+            },
+            "cookies": cookies,
+            "storage": storage,
+            "challenge": None,
+        }
+        return self.redact(report)
+
+    async def _effect_cookies(self):
+        if not self._context:
+            return []
+        try:
+            return await self._context.cookies()
+        except Exception:
+            return []
+
+    async def _effect_tabs(self):
+        tabs = {}
+        live = [page for page in self._pages if not page.is_closed()]
+        active = self._active_page()
+        for index, page in enumerate(live):
+            key = id(page)
+            tabs[key] = {"id": self._target_ids.get(page), "index": index, "url": page.url}
+            if page is active:
+                tabs["active"] = tabs[key]
+        return tabs
+
     @_retry_on_disconnect
     async def goto(self, url, *, wait_until="load", timeout=None, retries=1):
         """Open ``url`` and wait for ``wait_until``.
@@ -1637,6 +1914,7 @@ class Session:
             if off_list:
                 self._focus = page  # drive our own tab, not the restored/front one
                 self._claim(page)
+        before = await self._effect_start("goto", page, url)
         self._last_activity = time.time()
         self._last_url = url
         for attempt in range(max(0, retries) + 1):
@@ -1647,20 +1925,10 @@ class Session:
                 if attempt >= retries:
                     raise
                 _log.warning("session '%s': %s did not load (%s), trying again", self.name, url, exc)
-        return await self._settled(page, wait_until, timeout)
-
-    async def _settled(self, page, wait_until, timeout=None):
-        """Page state once loaded; networkidle waits at most _QUIET_MAX, since some pages never go quiet."""
-        note = None
-        if wait_until == "networkidle":
-            limit = min(timeout or self.nav_timeout, _QUIET_MAX)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=limit)
-            except _driver.TIMEOUTS:
-                note = (f"loaded, but the network was still busy after {limit // 1000} s (the page holds a "
-                        "connection open); this is the page as it stands")
-        state = await self.page_state()
-        return {**state, "note": note} if note else state
+        explicit_idle = wait_until == "networkidle"
+        limit = min(timeout or self.nav_timeout, _QUIET_MAX) if explicit_idle else _DOM_QUIET_MAX
+        return await self._effect_result(
+            before, timeout=limit, timeout_note=explicit_idle)
 
     @_retry_on_disconnect(retry=False)
     async def click(self, selector, *, wait_after="networkidle", timeout=5000):
@@ -1670,6 +1938,7 @@ class Session:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
         self._guard_action_host(page)
+        before = await self._effect_start("click", page, selector)
         self._follow_new_tab_until = time.time() + 2.0  # follow a tab this click opens (e.g. a verify link)
         ref = _ref(selector)
         loc = page.locator(ref).first
@@ -1679,12 +1948,7 @@ class Session:
             await self._click_proxy(page, ref)
         else:
             await self._coord_click(page, ref, loc)
-        if wait_after:
-            try:
-                await page.wait_for_load_state(wait_after, timeout=timeout)
-            except Exception:
-                pass
-        return await self.page_state()
+        return await self._effect_result(before, wait_after=wait_after, timeout=timeout)
 
     async def _clickable(self, page, ref):
         """Whether a click would actually land on ``ref`` (an sr-only control reads as visible but is not)."""
@@ -1798,6 +2062,7 @@ class Session:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
         self._guard_action_host(page)
+        before = await self._effect_start("fill", page, selector)
         ref = _ref(selector)
         val = self._secret(value, page)
 
@@ -1827,7 +2092,7 @@ class Session:
             except Exception:
                 pass
             await page.keyboard.press("Enter")
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect(retry=False)
     async def type_text(self, selector, text, *, delay=50):
@@ -1837,12 +2102,13 @@ class Session:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
         self._guard_action_host(page)
+        before = await self._effect_start("type", page, selector)
         if self.humanize:
             await _human.click(page, page.locator(_ref(selector)).first)
             await _human.type_text(page, self._secret(text, page))
         else:
             await page.type(_ref(selector), self._secret(text, page), delay=delay)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def press(self, selector, key):
@@ -1851,8 +2117,9 @@ class Session:
         if not page:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
+        before = await self._effect_start("press", page, selector)
         await page.press(_ref(selector), key)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def select_option(self, selector, value):
@@ -1862,8 +2129,9 @@ class Session:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
         self._guard_action_host(page)
+        before = await self._effect_start("select", page, selector)
         await page.select_option(_ref(selector), value)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     async def request(self, url=None, *, method=None, headers=None, body=None, seq=None, follow=True,
                       hosts=(), credentials="include", limit=100_000, timeout=30000):
@@ -2351,49 +2619,57 @@ class Session:
     @_retry_on_disconnect
     async def go_back(self, *, wait_until="load"):
         page = self._require_page()
+        before = await self._effect_start("back", page)
         await page.go_back(wait_until=_loaded(wait_until))
-        return await self._settled(page, wait_until)
+        limit = _QUIET_MAX if wait_until == "networkidle" else _DOM_QUIET_MAX
+        return await self._effect_result(
+            before, timeout=limit, timeout_note=wait_until == "networkidle")
 
     @_retry_on_disconnect
     async def go_forward(self, *, wait_until="load"):
         page = self._require_page()
+        before = await self._effect_start("forward", page)
         await page.go_forward(wait_until=_loaded(wait_until))
-        return await self._settled(page, wait_until)
+        limit = _QUIET_MAX if wait_until == "networkidle" else _DOM_QUIET_MAX
+        return await self._effect_result(
+            before, timeout=limit, timeout_note=wait_until == "networkidle")
 
     @_retry_on_disconnect
     async def reload(self, *, wait_until="load"):
         page = self._require_page()
+        before = await self._effect_start("reload", page)
         await page.reload(wait_until=_loaded(wait_until))
-        return await self._settled(page, wait_until)
+        limit = _QUIET_MAX if wait_until == "networkidle" else _DOM_QUIET_MAX
+        return await self._effect_result(
+            before, timeout=limit, timeout_note=wait_until == "networkidle")
 
     # --- interaction ---
 
     @_retry_on_disconnect
     async def hover(self, selector):
         page = self._require_page()
+        before = await self._effect_start("hover", page, selector)
         await page.hover(_ref(selector))
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def dblclick(self, selector, *, wait_after="networkidle", timeout=5000):
         page = self._require_page()
+        before = await self._effect_start("dblclick", page, selector)
         await page.dblclick(_ref(selector))
-        if wait_after:
-            try:
-                await page.wait_for_load_state(wait_after, timeout=timeout)
-            except Exception:
-                pass
-        return await self.page_state()
+        return await self._effect_result(before, wait_after=wait_after, timeout=timeout)
 
     @_retry_on_disconnect
     async def right_click(self, selector):
         page = self._require_page()
+        before = await self._effect_start("right_click", page, selector)
         await page.click(_ref(selector), button="right")
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def scroll(self, *, direction="down", amount=500, selector=None):
         page = self._require_page()
+        before = await self._effect_start("scroll", page, selector or direction)
         if selector:
             loc = page.locator(_ref(selector))
             await loc.scroll_into_view_if_needed()
@@ -2411,7 +2687,7 @@ class Session:
                 await _human.scroll(page, delta_y)
             else:
                 await page.mouse.wheel(delta_x, delta_y)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def focus(self, selector):
@@ -2422,17 +2698,19 @@ class Session:
     async def check(self, selector):
         page = self._require_page()
         self._guard_action_host(page)
+        before = await self._effect_start("check", page, selector)
         ref = _ref(selector)
         try:
             await page.check(ref, timeout=3000)
-            return await self.page_state()
         except Exception:
             pass
+        else:
+            return await self._effect_result(before)
         # a Radix-style checkbox hides the real input and toggles a visible button; click it, but only
         # when it is not already checked (a click would toggle it back off)
         if not await self._control_checked(page, ref):
             await self._click_proxy(page, ref)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     async def _control_checked(self, page, ref):
         try:
@@ -2444,32 +2722,37 @@ class Session:
     @_retry_on_disconnect
     async def uncheck(self, selector):
         page = self._require_page()
+        before = await self._effect_start("uncheck", page, selector)
         await page.uncheck(_ref(selector))
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def set_checked(self, selector, checked):
         page = self._require_page()
+        before = await self._effect_start("check" if checked else "uncheck", page, selector)
         await page.set_checked(_ref(selector), checked)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def set_input_files(self, selector, files):
         page = self._require_page()
+        before = await self._effect_start("set_input_files", page, selector)
         await page.set_input_files(_ref(selector), files)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def drag_and_drop(self, source, target):
         page = self._require_page()
+        before = await self._effect_start("drag", page, f"{source} -> {target}")
         await page.drag_and_drop(_ref(source), _ref(target))
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def tap(self, selector):
         page = self._require_page()
+        before = await self._effect_start("tap", page, selector)
         await page.tap(_ref(selector))
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def dispatch_event(self, selector, event_type, event_init=None):
@@ -2578,9 +2861,10 @@ class Session:
         frame = _find_frame(page, name, url)
         if not frame:
             raise RuntimeError("frame not found")
+        before = await self._effect_start("frame_click", page, selector)
         # nth picks among several matches in the frame; frame.click is strict and would raise on >1
         await frame.locator(_ref(selector)).nth(nth).click()
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def frame_fill(self, selector, value, *, name=None, url=None):
@@ -2591,6 +2875,7 @@ class Session:
         frame = _find_frame(page, name, url)
         if not frame:
             raise RuntimeError("frame not found")
+        before = await self._effect_start("frame_fill", page, selector)
         ref = _ref(selector)
         val = self._secret(value, frame)
         await self._fillable_gate(frame, ref, selector)
@@ -2600,7 +2885,7 @@ class Session:
             pass
         # same robustness as fill(): a controlled input in the frame can drop or async-clear the set
         await self._ensure_filled(frame, ref, val, page.keyboard)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def frame_rect(self, selector, *, name=None, url=None, nth=0):
@@ -2717,9 +3002,10 @@ class Session:
                                          nth=nth, exact=exact)
         if target is None:
             raise RuntimeError("specify text, role, or label")
+        before = await self._effect_start("click", page, text or name or label or role)
         self._follow_new_tab_until = time.time() + 2.0  # follow a tab this click opens (e.g. a verify link)
         await target.click()
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def locator_fill(self, value, *, label=None, placeholder=None,
@@ -2730,8 +3016,9 @@ class Session:
                                          role=role, name=name, nth=nth, exact=exact)
         if target is None:
             raise RuntimeError("specify label, placeholder, or role")
+        before = await self._effect_start("fill", page, label or placeholder or name or role)
         await target.fill(self._secret(value, page))
-        return await self.page_state()
+        return await self._effect_result(before)
 
     # --- advanced waits ---
 
@@ -2960,8 +3247,9 @@ class Session:
 
     async def set_content(self, html, *, wait_until="load"):
         page = self._require_page()
+        before = await self._effect_start("set_content", page)
         await page.set_content(html, wait_until=wait_until)
-        return await self.page_state()
+        return await self._effect_result(before)
 
 
     async def bring_to_front(self):
@@ -3075,6 +3363,7 @@ class Session:
     async def mouse_click(self, x, y, *, button="left", click_count=1, delay=0):
         page = self._require_page()
         self._guard_action_host(page)
+        before = await self._effect_start("click", page, f"{x},{y}")
         x, y = float(x), float(y)
         if self.humanize:
             await _human.move(page, x, y)
@@ -3083,15 +3372,16 @@ class Session:
         else:
             await page.mouse.click(x, y, button=button, click_count=click_count,
                                    delay=delay)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect(retry=False)
     async def mouse_dblclick(self, x, y, *, button="left", delay=0):
         page = self._require_page()
         self._guard_action_host(page)
+        before = await self._effect_start("dblclick", page, f"{x},{y}")
         x, y = float(x), float(y)
         await page.mouse.dblclick(x, y, button=button, delay=delay)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def mouse_move(self, x, y, *, steps=1):
@@ -3127,6 +3417,7 @@ class Session:
         (e.g. from ``frame_rect``). ``steps`` sets the interpolation granularity of the non-humanized path."""
         page = self._require_page()
         self._guard_action_host(page)
+        before = await self._effect_start("drag", page, f"{x1},{y1} -> {x2},{y2}")
         x1, y1, x2, y2 = float(x1), float(y1), float(x2), float(y2)
         if self.humanize:
             await _human.move(page, x1, y1)
@@ -3142,21 +3433,23 @@ class Session:
                 e = t * t * (3 - 2 * t)  # smoothstep: the slow-fast-slow velocity a slider check expects
                 await page.mouse.move(x1 + (x2 - x1) * e, y1 + (y2 - y1) * e)
             await page.mouse.up(button=button)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect(retry=False)
     async def keyboard_press(self, key):
         page = self._require_page()
         self._guard_action_host(page)
+        before = await self._effect_start("press", page, key)
         await page.keyboard.press(key)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect(retry=False)
     async def keyboard_type(self, text, *, delay=0):
         page = self._require_page()
         self._guard_action_host(page)
+        before = await self._effect_start("type", page)
         await page.keyboard.type(self._secret(text, page), delay=delay)
-        return await self.page_state()
+        return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def keyboard_down(self, key):
@@ -3950,6 +4243,7 @@ class Session:
             "block_private": self.block_private,
             "humanize": self.humanize,
             "nav_timeout": self.nav_timeout,
+            "effects": self.effects,
             "challenge": self.challenge["status"] if self.challenge else None,
             "owned": self._owned if self.is_alive else None,
             "running": self.running,
