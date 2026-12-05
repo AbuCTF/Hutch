@@ -358,6 +358,41 @@ async def test_a_token_after_the_checkbox_without_a_challenge_is_a_passive_pass(
 
 
 @pytest.mark.asyncio
+async def test_a_slow_verify_is_waited_out_without_answering_the_page_again(tmp_path, monkeypatch):
+    import time
+    import types
+
+    clock = [0.0]
+
+    def tick():
+        clock[0] += 0.5
+        return clock[0]
+
+    monkeypatch.setattr(hcaptcha, "time", types.SimpleNamespace(monotonic=tick, time=time.time))
+
+    class SlowVerify(Challenge):
+        pressed_at, presses = None, 0
+
+        async def send(self, method, params=None):
+            was_open = self.open
+            out = await super().send(method, params)
+            if was_open and not self.open:
+                self.open, self.pressed_at, self.presses = True, clock[0], self.presses + 1
+            return out
+
+        async def child_frames(self):
+            if self.pressed_at is not None and clock[0] - self.pressed_at >= 9.5:
+                self.open = False
+            return [FRAME] if self.open else []
+
+    surf = SlowVerify(_drag_view(), "Please drag the screw to the empty joint")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)),
+                               _solver({"drags": [[70, 175, 250, 300]]}, []), root=str(tmp_path))
+    assert out["solved"] and out["pages"] == 1 and surf.presses == 1
+    assert out["timing"][0]["settle"] >= 9
+
+
+@pytest.mark.asyncio
 async def test_a_node_that_vanishes_mid_read_is_read_again(tmp_path):
     class Flaky(Challenge):
         failed = False

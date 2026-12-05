@@ -417,8 +417,10 @@ async def _act(surf, pointer, outer, frame, page, answer, pacer, settle=0.8):
     return True
 
 
-async def _settled(surf, before, wait=6.0):
-    """After Submit: ``gone`` when the frame closed, ``next`` when a new page drew, else ``same``."""
+async def _settled(surf, before, wait=15.0):
+    """After Submit: ``gone`` when the frame closed, ``next`` when a new page drew, else ``same``. Checking an answer
+    can take ten seconds (a person's solve took 9.5 s from Verify to token), and the widget is not touched while it
+    runs: a page read again too early is answered again, and a stray click cancels the challenge."""
     end = time.monotonic() + wait
     while time.monotonic() < end:
         await asyncio.sleep(0.6)
