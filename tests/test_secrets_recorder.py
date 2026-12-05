@@ -98,9 +98,10 @@ def test_totp_secret_matches_rfc6238_and_resolves_to_the_current_code():
     entry = json.load(open(secrets.path()))["site"]
     assert entry["kind"] == "totp" and entry["label"] == "Example:alice"
     assert secrets.totp(entry, 59) == "94287082" and secrets.totp(entry, 1111111109) == "07081804"
+    before = time.time()
     code, left = secrets.code("site")
     assert len(code) == 8 and 0 < left <= 30
-    assert secrets.resolve("{{site}}", "https://example.com/auth") in (code, secrets.totp(entry, time.time() + 30))
+    assert secrets.resolve("{{site}}", "https://example.com/auth") in (code, secrets.totp(entry, before + 30))
     assert secrets.placeholder_for(code) == "{{site}}"
     assert secrets.listing()[0]["kind"] == "totp"
     with pytest.raises(secrets.SecretError, match="base32"):
