@@ -412,16 +412,25 @@ async def _act(surf, pointer, outer, frame, page, answer, pacer, settle=0.8):
     if _fsm.next_action(_fsm.classify(obs)) != _fsm.SUBMIT:
         return False
     x, y, w, h = page["submit"]
+    page["answered"] = await _shot(surf, outer)
     await pacer.hold("btn")
     await pointer.click(ox + x + w / 2, oy + y + h / 2, min(w, h))
     return True
 
 
+def _area(img, page):
+    x, y, w, h = page["canvas"]
+    return img.crop((x, y, x + w, y + h)).tobytes()
+
+
 async def _settled(surf, before, wait=15.0):
     """After Submit: ``gone`` when the frame closed, ``next`` when a new page drew, else ``same``. Checking an answer
     can take ten seconds (a person's solve took 9.5 s from Verify to token), and the widget is not touched while it
-    runs: a page read again too early is answered again, and a stray click cancels the challenge."""
+    runs: a page read again too early is answered again, and a stray click cancels the challenge. A new page is a new
+    prompt or a puzzle area unlike the one Submit was pressed on: the answer itself moves pieces and marks tiles, so
+    the page as first read would look new straight away."""
     end = time.monotonic() + wait
+    shown = _area(before.get("answered") or before["image"], before)
     while time.monotonic() < end:
         await asyncio.sleep(0.6)
         frame, outer = await find(surf)
@@ -431,7 +440,7 @@ async def _settled(surf, before, wait=15.0):
             page = await asyncio.wait_for(read(surf, frame, outer), 4)
         except Exception:
             continue
-        if page["prompt"] != before["prompt"] or page["image"].tobytes() != before["image"].tobytes():
+        if page["prompt"] != before["prompt"] or _area(page["image"], before) != shown:
             return "next"
     return "same"
 

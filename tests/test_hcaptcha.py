@@ -393,6 +393,48 @@ async def test_a_slow_verify_is_waited_out_without_answering_the_page_again(tmp_
 
 
 @pytest.mark.asyncio
+async def test_a_piece_moved_by_the_answer_is_not_taken_for_a_new_page(tmp_path, monkeypatch):
+    import time
+    import types
+
+    clock = [0.0]
+
+    def tick():
+        clock[0] += 0.5
+        return clock[0]
+
+    monkeypatch.setattr(hcaptcha, "time", types.SimpleNamespace(monotonic=tick, time=time.time))
+
+    class MovedPiece(Challenge):
+        pressed_at, presses = None, 0
+
+        async def send(self, method, params=None):
+            params = params or {}
+            if method == "Input.dispatchMouseEvent" and params.get("type") == "mouseReleased" and self.pressed_at is None:
+                x, y = int(params["x"] - OUTER["x"]), int(params["y"] - OUTER["y"])
+                if not (380 <= x <= 480 and 400 <= y <= 440):
+                    a = np.asarray(self.view).copy()
+                    a[y - 10:y + 10, x - 10:x + 10] = (250, 250, 250)
+                    self.view = Image.fromarray(a)
+            was_open = self.open
+            out = await super().send(method, params)
+            if was_open and not self.open:
+                self.open, self.pressed_at, self.presses = True, clock[0], self.presses + 1
+            return out
+
+        async def child_frames(self):
+            if self.pressed_at is not None and clock[0] - self.pressed_at >= 9.5:
+                self.open = False
+            return [FRAME] if self.open else []
+
+    seen = []
+    surf = MovedPiece(_drag_view(), "Please drag the screw to the empty joint")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)),
+                               _solver({"drags": [[70, 175, 250, 300]]}, seen), root=str(tmp_path))
+    assert out["solved"] and out["pages"] == 1 and surf.presses == 1 and len(seen) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_node_that_vanishes_mid_read_is_read_again(tmp_path):
     class Flaky(Challenge):
         failed = False
