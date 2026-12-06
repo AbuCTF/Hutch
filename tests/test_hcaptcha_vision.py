@@ -270,6 +270,15 @@ def test_labels_handler_picks_positive_tiles_and_gates(monkeypatch):
     assert skills.solve(page) is None and skills.answer(page)["confidence"] == 0.0
 
 
+def test_labels_family_with_a_cell_count_skips_a_grid_split_wrong(monkeypatch):
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    family = _labels_family(monkeypatch, {"a": _FakeEmbedder(), "b": _FakeEmbedder()})
+    family["cells"] = 9
+    assert skills.solve(_red_tiles())["cells"] == [1, 5, 9]
+    assert skills.answer({**_red_tiles(), "tiles": _red_tiles()["tiles"][:6]}) is None
+
+
 def test_labels_handler_abstains_when_towers_disagree(monkeypatch):
     pytest.importorskip("numpy")
     from hutch.vision import skills

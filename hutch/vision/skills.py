@@ -52,10 +52,11 @@ def _log_odds(e, crops, labels, positives):
 def labels(page, family):
     """Zero-shot over independently trained towers: a tile is chosen by a tower when the log-odds of its probability
     mass on the family's positive labels pass that tower's cut (``cuts`` in families.json, fitted on reviewed pages).
-    Confidence is 1 when every tower chooses the same tiles and the count fits, else 0."""
+    Confidence is 1 when every tower chooses the same tiles and the count fits, else 0. A family with ``cells``
+    answers only when the grid splits into exactly that many tiles."""
     img = view(page)
     boxes = cells(page, img)
-    if not boxes:
+    if not boxes or len(boxes) != family.get("cells", len(boxes)):
         return None
     crops = [img.crop((x, y, x + w, y + h)) for x, y, w, h in boxes]
     pos, neg = family["positive"], family["negative"]
