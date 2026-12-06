@@ -169,6 +169,7 @@ def test_llm_arm_sends_only_own_sitekey_pages(tmp_path, monkeypatch):
     result = bench.run(list(corpus.pages(str(tmp_path))), bench.HANDLERS["llm"])
     row = result["families"]["towers"]
     assert len(sent) == 1 and sent[0]["mode"] == "coordinates" and sent[0]["cropped"]
+    assert sent[0]["url"] == "https://accounts.hcaptcha.com/demo?sitekey=cdf2245e-2014-4030-b622-7d0c8b70aade"
     assert (row["pages"], row["answered"], row["right"], row["llm"]) == (2, 1, 1, 1)
 
 

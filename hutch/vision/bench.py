@@ -70,7 +70,7 @@ def _llm(page):
         return _solver(task)
 
     CALLS["llm"] += 1
-    got = asyncio.run(hcaptcha._fallback(solver, live, vision.route(page["prompt"]), ""))
+    got = asyncio.run(hcaptcha._fallback(solver, live, vision.route(page["prompt"]), hcaptcha.LAB_URL))
     return got and {**got, "confidence": 1.0}
 
 
