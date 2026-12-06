@@ -18,8 +18,8 @@ FRAME = {"id": "f1", "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/
          "key": 1}
 
 
-def _drag_view():
-    a = np.clip(np.array((150, 90, 60)) + np.random.default_rng(5).integers(-30, 30, (470, 500, 3)), 0, 255).astype("uint8")
+def _drag_view(seed=5):
+    a = np.clip(np.array((150, 90, 60)) + np.random.default_rng(seed).integers(-30, 30, (470, 500, 3)), 0, 255).astype("uint8")
     a[155:175, 40:100] = cv.BADGE
     a[160:168, 60:88] = 245
     return Image.fromarray(a)
@@ -553,6 +553,71 @@ async def test_a_frame_left_blank_while_the_answer_is_checked_is_not_a_new_page(
     assert out["pages"] == 1 and surf.presses == 1 and len(seen) == 1
     assert out["solved"] if token else out == {**out, "solved": False, "reason": "challenge never drew"}
     assert out["timing"][0]["settle"] <= 16
+
+
+@pytest.mark.asyncio
+async def test_the_old_board_shown_after_a_wrong_answer_is_not_answered_again(tmp_path, monkeypatch):
+    import time
+    import types
+
+    clock = [0.0]
+
+    def tick():
+        clock[0] += 0.5
+        return clock[0]
+
+    monkeypatch.setattr(hcaptcha, "time", types.SimpleNamespace(monotonic=tick, time=time.time))
+    piece = {"first": (70, 175), "try again": (250, 300), "fresh": (70, 175)}
+
+    class TryAgain(Challenge):
+        board, label, wrong_at, grabbed = "first", "Skip", None, None
+
+        async def send(self, method, params=None):
+            params = params or {}
+            if method == "Input.dispatchMouseEvent" and params.get("type") in ("mousePressed", "mouseReleased"):
+                x, y = params["x"] - OUTER["x"], params["y"] - OUTER["y"]
+                px, py = piece[self.board]
+                if params["type"] == "mousePressed":
+                    self.grabbed = abs(x - px) < 30 and abs(y - py) < 30
+                elif self.grabbed and not (380 <= x <= 480 and 400 <= y <= 440):
+                    self.label = "Verify"
+            was_open = self.open
+            out = await super().send(method, params)
+            if was_open and not self.open and self.board == "first":
+                a = np.asarray(self.view).copy()
+                a[290:310, 240:260] = (250, 250, 250)
+                self.open, self.board, self.view, self.wrong_at = True, "try again", Image.fromarray(a), clock[0]
+            return out
+
+        def redraw(self):
+            self.board, self.view, self.label = "fresh", _drag_view(9), "Skip"
+
+        async def child_frames(self):
+            if self.board == "try again" and clock[0] - self.wrong_at >= 3:
+                self.redraw()
+            return [FRAME] if self.open else []
+
+        async def frame_send(self, frame):
+            send = await super().frame_send(frame)
+
+            async def labelled(method, params=None):
+                if method == "DOM.getOuterHTML" and (params or {}).get("nodeId") == 3:
+                    return {"outerHTML": f"<div class='button-submit'>{self.label}</div>"}
+                return await send(method, params)
+            return labelled
+
+    seen = []
+
+    async def solver(task):
+        seen.append(surf.board)
+        if surf.board == "try again":
+            surf.redraw()
+            return {"drags": [[250, 300, 400, 300]]}
+        return {"drags": [[70, 175, 250, 300]]}
+
+    surf = TryAgain(_drag_view(), "Please drag the screw to the empty joint")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)), solver, root=str(tmp_path))
+    assert out["solved"] and seen == ["first", "fresh"], (out, seen)
 
 
 @pytest.mark.asyncio
