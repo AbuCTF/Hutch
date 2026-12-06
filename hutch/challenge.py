@@ -832,7 +832,7 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
         if any(info.get(k, 0) > 20 for k in ("turnstile", "recaptcha")):
             return done("passed", clicked=clicks > 0)
         grid_frame, grid_box = await _grid_box(surf)
-        if grid_box is not None and os.environ.get("HUTCH_RECAPTCHA_ROTE"):
+        if grid_box is not None and os.environ.get("HUTCH_RECAPTCHA_ROTE") == "1":
             from hutch import recaptcha as _recaptcha
             outcome = await _recaptcha.solve(surf, pointer, solver, meta.get("url", ""))
             emit("challenge", status="solver", **outcome)

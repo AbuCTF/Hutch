@@ -89,6 +89,10 @@ async def test_rote_takes_a_grid_first_only_when_switched_on(monkeypatch):
     monkeypatch.delenv("HUTCH_RECAPTCHA_ROTE", raising=False)
     out = await challenge.clear(challenge.Surface(), timeout=5, settle=0.1)
     assert out["status"] == "grid-required" and not calls
+    for off in ("0", "false", "no", ""):
+        monkeypatch.setenv("HUTCH_RECAPTCHA_ROTE", off)
+        out = await challenge.clear(challenge.Surface(), timeout=5, settle=0.1)
+        assert out["status"] == "grid-required" and not calls
     s.grid = True
     monkeypatch.setenv("HUTCH_RECAPTCHA_ROTE", "1")
     out = await challenge.clear(challenge.Surface(), timeout=5, settle=0.1)
