@@ -31,6 +31,10 @@ hwall.onclick = () => box('<div class="h-captcha" data-sitekey="10000000-ffff-ff
 
 _MOMENT = b"""<title>Just a moment...</title><p>Checking your browser</p>
 <script>setTimeout(() => { document.title = 'shop'; }, 2500);</script>"""
+_TWICE = b"""<title>Just a moment...</title><p>Checking your browser</p>
+<script>setTimeout(() => { document.title = 'shop'; }, 1000);
+setTimeout(() => { document.title = 'Just a moment...'; }, 1600);
+setTimeout(() => { document.title = 'shop'; }, 4000);</script>"""
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -38,7 +42,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        body = {"/": _PAGE, "/moment": _MOMENT}.get(self.path)
+        body = {"/": _PAGE, "/moment": _MOMENT, "/twice": _TWICE}.get(self.path)
         self.send_response(200 if body else 404)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body or b"")))
@@ -102,6 +106,17 @@ async def test_a_passive_interstitial_is_waited_out(pool, site):
     assert session.state == SessionState.ACTIVE
     assert result["title"] == "shop"
     assert _challenge_events(session) == [("detected", "interstitial")]
+    assert outcome["seconds"] < 6, outcome
+
+
+@pytest.mark.asyncio
+async def test_a_wall_that_comes_back_is_waited_out_again(pool, site):
+    session = await pool.create("twice", headless=True, auto_clear=True)
+    result = await session.goto(site + "/twice")
+    outcome = result["effects"]["challenge"]
+    assert outcome["status"] in ("clear", "passed") and outcome["via"] == "passive", outcome
+    assert result["title"] == "shop"
+    assert 5.3 < outcome["seconds"] < 7.8, outcome
 
 
 @pytest.mark.asyncio

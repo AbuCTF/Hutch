@@ -250,7 +250,7 @@ _ARKOSE_INJECT_JS = r"""((token, callback) => {
   return {applied: n > 0, field: 'fc-token', callback_fired: fired};
 })(%s, %s)"""
 _INTERSTITIAL_TITLE = re.compile(
-    r"just a moment|attention required|checking your browser|verify you are|making sure you.re not a bot", re.I)
+    r"just a moment|attention required|checking your browser|verify you are|making sure you.re not a bot|powblock", re.I)
 # a document that has parsed (interactive) or finished (complete) can be judged; one still "loading" cannot
 _LOADED = ("interactive", "complete")
 
@@ -800,6 +800,7 @@ async def clear(surf, *, timeout=60.0, forbids_bypass=False, settle=4.0, rng=Non
 async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_event, solver=None):
     emit = on_event or (lambda *a, **k: None)
     clicks, kind, last_seen, clicked_at, loaded = 0, None, 0.0, None, False
+    walled, left = False, None
 
     def done(status, **extra):
         return {"status": status, "kind": kind, "seconds": round(time.monotonic() - started, 1),
@@ -823,6 +824,11 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
             emit("challenge", status="load-failed", title=info.get("title"))
             return done("load-failed", reason="the browser could not load the page")
         loaded = loaded or on_interstitial or info.get("ready") in _LOADED
+        walled = walled or on_interstitial
+        if on_interstitial:
+            left = None
+        elif walled and left is None and info.get("ready") in _LOADED:
+            left = time.monotonic()
         shown = await widgets(surf)
         if shown:
             kind, last_seen = shown[0]["kind"], time.monotonic()
@@ -860,7 +866,9 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
                 continue
             if last_seen and time.monotonic() - last_seen > settle:
                 return done("passed", clicked=clicks > 0)
-            if not last_seen and time.monotonic() - started > settle * 2 and loaded:
+            # a page that has loaded past a wall needs a shorter look for a late widget than a fresh one
+            past_wall = left is not None and time.monotonic() - left > settle / 2
+            if not last_seen and loaded and (past_wall or time.monotonic() - started > settle * 2):
                 found = await detect(surf)
                 blocking = [v for v in found if v["interactive"] and v["visible"]]
                 if blocking:

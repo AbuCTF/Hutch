@@ -21,7 +21,7 @@ RESUME_FILE = "hutch_resume"
 # a title or element of an interstitial page that holds the whole site back until it is passed
 _INTERSTITIAL_TITLE = re.compile(
     r"just a moment|attention required|verify you are (a )?human|checking your browser|"
-    r"one more step|ddos-guard|are you a (robot|human)|human verification|security check",
+    r"one more step|ddos-guard|are you a (robot|human)|human verification|security check|powblock",
     re.I,
 )
 _INTERSTITIAL_JS = """() => !!document.querySelector(

@@ -426,3 +426,11 @@ async def test_blocking_names_what_holds_the_page(monkeypatch):
             return {"title": "Making sure you’re not a bot!", "url": "https://git.example.org/"}
 
     assert await challenge.blocking(Anubis()) == "interstitial"
+
+    class POWBlock(challenge.Surface):
+        async def info(self):
+            return {"title": "POWBlock Check…", "url": "https://forum.example.org/"}
+
+    assert await challenge.blocking(POWBlock()) == "interstitial"
+    from hutch import handoff
+    assert handoff._INTERSTITIAL_TITLE.search("Vérification POWBlock…")

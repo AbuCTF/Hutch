@@ -18,8 +18,10 @@ DevTools-level view of every page.
 - **Secrets it types but can't read.** A `{{name}}` value is typed into the page and never returned.
   Passwords, one-time codes, masked and credential-named fields come back `[masked]`, and are masked in
   screenshots too.
-- **Challenges.** Clicks a Turnstile or reCAPTCHA checkbox like a person. For the ones it won't clear
-  (hCaptcha, other vendors) it hands back the sitekey and state for a solver or a human.
+- **Challenges.** Clicks a Turnstile or reCAPTCHA checkbox like a person. Waits out walls that need no
+  click (Cloudflare "Just a moment", Anubis and POWBlock proof of work) and returns once the site loads.
+  For the ones it won't clear (hCaptcha, other vendors) it hands back the sitekey and state for a solver or
+  a human.
 - **The tester kit.** Explorer, network capture and replay, login and TOTP health, a scoped network guard,
   load-aware pacing. Detail under [Reference](#reference).
 
