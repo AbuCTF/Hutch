@@ -191,11 +191,11 @@ async def test_mcp_appends_events_to_tool_results(base, site):
         await client.call_tool("hutch_navigate", {"session": "m", "url": site})
         res = await client.call_tool("hutch_interact", {"session": "m", "action": "click", "selector": "#alert"})
         text = "\n".join(c.text for c in res.content if hasattr(c, "text"))
-        assert "events:" in text and "alert" in text and "'xss'" in text
+        assert "events:" in text and "alert" in text and "<untrusted_web_content>'xss'</untrusted_web_content>" in text
         res = await client.call_tool("hutch_events", {"session": "m", "action": "list", "types": ["dialog"]})
         assert json.loads(res.content[0].text)[0]["message"] == "xss"
         await client.call_tool("hutch_events", {"session": "m", "action": "dialog", "accept": True})
         await client.call_tool("hutch_interact", {"session": "m", "action": "click", "selector": "#confirm"})
         res = await client.call_tool("hutch_observe", {"session": "m"})
-        assert "true" in res.content[0].text.splitlines()[0]
+        assert "true" in res.content[0].text.splitlines()[1]
         await client.call_tool("hutch_sessions", {"action": "close", "name": "m"})

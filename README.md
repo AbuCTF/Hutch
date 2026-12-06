@@ -176,6 +176,13 @@ nothing returns after 150 ms. `HUTCH_SETTLE=full` restores the older, fixed wait
 `steps`, up to 8 actions in one call: it checks every ref first and stops at the first error, URL change,
 new tab, dialog or challenge.
 
+**Page text is marked as untrusted.** The page state after an action, observe output, `hutch_content` text,
+the annotated-screenshot legend and step results come back inside `<untrusted_web_content>` tags. The page
+can't close the tags early, because any copy of the tag in its text is escaped. Hutch's own notes, hints
+and errors sit outside the tags, and the server's instructions tell the agent to read what's inside as data,
+never as instructions. This is a defence against prompt injection from hostile pages. JSON tools (network,
+evaluate, events, page_state) are unchanged.
+
 **Explorer.** `hutch_explore` maps the app on the active tab like a tester: every control clicked, every
 field filled with a marker, every write held and classified before it may leave. `writes="none"` (default)
 refuses them all; `writes="own"` lets your own creates and updates through but still blocks deletes,
