@@ -301,15 +301,24 @@ def _hatch(page):
     return skills.hatch_board(page)
 
 
+_GATED = {"letter"}
+
+
 def _raw(page):
-    """The local handler's answer below its trust threshold, or None when it does not answer: what a solver's answer
-    is checked against. The letter handler answers only when both towers read the same A-E letter and pick the same
-    target (always with confidence 0), so a page whose towers split carries no local pick and goes unchecked."""
+    """The local handler's answer as the pick a solver's answer is checked against, or None. A family with a threshold
+    sends its answer only at or above it: below, two candidates nearly tie (on spiral gold, 11 of 45 such picks were
+    wrong, 3 of 69 above; Vision-4, 2026-12-07). A handler in ``_GATED`` sends whatever it answers, because it answers
+    only when both towers agree (letter: the same A-E letter and the same target, always with confidence 0). Any other
+    family sends nothing. A page without a pick goes to the solver unchecked."""
     try:
+        from hutch import vision
         from hutch.vision import skills
     except ImportError:
         return None
-    return skills.answer(page)
+    family = vision.route(page["prompt"]) or {}
+    got, cut = skills.answer(page), family.get("threshold")
+    trusted = family.get("handler") in _GATED or cut is not None and got and got["confidence"] >= cut
+    return got if got and trusted else None
 
 
 def _png(img):
@@ -356,7 +365,7 @@ async def _fallback(solver, page, fam, url):
     sent. ``image`` is the work area (answers come back in its pixels and are shifted to the view), ``example``
     the reference picture upscaled, when the page has one. A drag page whose pieces and drop targets are found goes
     with them lettered and numbered and their centres in ``anchors``, so the solver can answer by id, plus the
-    local handler's pick (``local``, whatever its confidence) for the solver to check its answer against. A letter
+    local handler's pick (``local``) when :func:`_raw` gives one, for the solver to check its answer against. A letter
     page also carries ``hatch``: the same area as a hatch map with the same numbered targets, where faint hatched
     letters show solid."""
     mode = {"binary": "grid", "area": "coordinates", "drag": "drag"}[page["type"]]

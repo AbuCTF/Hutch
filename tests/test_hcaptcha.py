@@ -740,3 +740,28 @@ async def test_a_letter_page_whose_towers_split_sends_the_solver_no_local_pick(m
         await hcaptcha._fallback(solver, page, vision.route(page["prompt"]), "https://x/")
         assert ("local" in seen[-1]["anchors"]) is local, second
     assert seen[0]["anchors"]["local"] == [[420, 179, 100, 300]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt,confidence,family,sent", [
+    ("Please drag the missing spiral piece to its matching gap", 0.05, None, False),
+    ("Please drag the missing spiral piece to its matching gap", 0.35, None, True),
+    ("Place the correct shape in the empty cell", 0.29, None, False),
+    ("Place the correct shape in the empty cell", 0.3, None, True),
+    ("Drag the new thing to its place", 0.9, {"name": "new", "type": "drag", "handler": "spiral"}, False),
+])
+async def test_a_check_pick_is_sent_only_when_its_family_would_trust_it(monkeypatch, prompt, confidence, family, sent):
+    from hutch import vision
+    from hutch.vision import skills
+    if family:
+        monkeypatch.setattr(vision, "route", lambda p: family)
+    monkeypatch.setattr(skills, "answer", lambda page: {"drags": [[100, 200, 300, 400]], "confidence": confidence})
+    centres = ({"A": [70.0, 175.0]}, {"1": [150.0, 186.0]})
+    monkeypatch.setattr(hcaptcha, "_anchors", lambda page: (Image.new("RGB", (40, 30)), *centres))
+    monkeypatch.setattr(hcaptcha, "_hatch", lambda page: None)
+    page = {"prompt": prompt, "type": "drag", "canvas": [0, 0, 500, 470], "tiles": [], "example": None,
+            "image": _drag_view()}
+    seen = []
+    await hcaptcha._fallback(_solver({"drags": [[70, 175, 150, 186]]}, seen), page, vision.route(prompt), "https://x/")
+    assert ("local" in seen[0]["anchors"]) is sent
+
