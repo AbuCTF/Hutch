@@ -612,6 +612,19 @@ def test_glyphs_find_hatched_letters_and_part_two_that_touch():
     assert len(cv.glyphs(img, split=1.0)) == 1
 
 
+def test_hatch_draws_a_faint_hatched_letter_bright_on_a_dark_backdrop():
+    np = pytest.importorskip("numpy")
+    from PIL import Image
+    from hutch.vision import cv
+    y, x = np.mgrid[0:200, 0:300]
+    a = np.where(y % 6 < 3, 90.0, 170.0)
+    letter = (abs(x - 150) < 36) & (abs(y - 100) < 40)
+    a[letter] = np.where((x + y)[letter] % 8 < 4, 125, 145)
+    m = np.asarray(cv.hatch(Image.fromarray(np.stack([a] * 3, -1).astype("uint8"))))
+    assert m.shape == (200, 300)
+    assert m[85:115, 125:175].min() > 120 and m[20:50, 20:80].max() < 30
+
+
 def test_anchors_letter_the_piece_and_number_each_spiral():
     pytest.importorskip("numpy")
     from hutch.vision import skills
