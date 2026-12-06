@@ -130,6 +130,33 @@ class TestAwaitHuman:
         await page.evaluate("document.title = 'Welcome'")
         result = await task
         assert result["outcome"] == "cleared"
+        assert result["challenge"] == {"before": "interstitial", "after": None} and result["person_acted"]
+
+    async def test_report_counts_what_the_person_did_and_masks_what_they_typed(self, pool, store):
+        s, page = await _ready(pool, "aw-acted", "<html><body><input id=code></body></html>")
+        task = asyncio.create_task(s.await_human("email code", timeout=10, poll=0.1, artifacts=store))
+        await _until(lambda: s.state == SessionState.PAUSED)
+        await page.click("#code")
+        await page.keyboard.type("839201")
+        await page.mouse.wheel(0, 40)
+        await asyncio.sleep(0.3)
+        s.resume()
+        result = await task
+        assert result["person_acted"] and not result["skipped"]
+        assert result["input"]["pointer"] >= 1 and result["input"]["keys"] >= 6 and result["input"]["scroll"] >= 1
+        assert result["typed_masked"] == 1 and not result["url_changed"]
+        assert "839201" not in s.redact("your code is 839201")
+        assert await page.evaluate("typeof window.__hutchHandoff", isolated_context=False) == "undefined"
+
+    async def test_resume_with_nothing_done_is_skipped(self, pool, store):
+        s, _ = await _ready(pool, "aw-skipped", "<html><body><input id=user value=alice-was-here></body></html>")
+        task = asyncio.create_task(s.await_human(timeout=10, poll=0.1, artifacts=store))
+        await _until(lambda: s.state == SessionState.PAUSED)
+        s.resume()
+        result = await task
+        assert result["skipped"] and result["person_acted"] is False
+        assert result["input"] == {"pointer": 0, "keys": 0, "scroll": 0} and result["typed_masked"] == 0
+        assert "alice-was-here" in s.redact("alice-was-here")
 
     async def test_challenge_widget_needs_its_answer(self, pool):
         s, page = await _ready(pool, "aw-widget")
@@ -285,3 +312,29 @@ class TestSeenFromElsewhere:
         info = type(s).from_profile_dir(s.profile_dir).status()
         assert info["state"] != "paused" and info["waiting"] is None
         assert handoff.read_request(s.profile_dir) is None  # cleaned up
+
+
+@pytest.mark.asyncio
+async def test_mcp_call_id_replays_instead_of_acting_twice(tmp_path):
+    pytest.importorskip("mcp")
+    import sys
+
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    params = StdioServerParameters(command=sys.executable, args=["-m", "hutch.mcp"],
+                                   env={**os.environ, "HUTCH_BASE_DIR": str(tmp_path)})
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as client:
+        await client.initialize()
+        tools = (await client.list_tools()).tools
+        assert all("call_id" in t.inputSchema["properties"] for t in tools)
+        create = {"action": "create", "name": "aw-callid", "headless": True, "call_id": "c1"}
+        first = await client.call_tool("hutch_sessions", create)
+        again = await client.call_tool("hutch_sessions", create)
+        assert not first.content[0].text.startswith("replayed")
+        assert again.content[0].text.startswith("replayed") and again.content[1].text == first.content[0].text
+        clash = await client.call_tool("hutch_sessions", {"action": "list", "call_id": "c1"})
+        assert "already used for a different call" in clash.content[0].text
+        listed = await client.call_tool("hutch_sessions", {"action": "list"})
+        assert listed.content[0].text.count('"aw-callid"') == 1
+        await client.call_tool("hutch_sessions", {"action": "close", "name": "aw-callid"})

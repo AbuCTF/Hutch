@@ -11,12 +11,15 @@ written to the corpus with the challenge's outcome so the bench keeps learning f
 
 import asyncio
 import base64
+import contextlib
 import io
+import ipaddress
 import logging
 import os
 import re
 import time
 import uuid
+from urllib.parse import parse_qs, urlparse
 
 from hutch import challenge as _challenge
 from hutch import hcaptcha_fsm as _fsm
@@ -29,6 +32,8 @@ _warned_no_vision = False
 FRAME = re.compile(r"hcaptcha\.com/captcha/v\d+/.*frame=challenge")
 CHECKBOX_FRAME = re.compile(r"hcaptcha\.com/captcha/v\d+/.*frame=checkbox")
 CHECKBOX = "#checkbox"
+LAB_SITEKEY = "cdf2245e-2014-4030-b622-7d0c8b70aade"
+LAB_URL = f"https://accounts.hcaptcha.com/demo?sitekey={LAB_SITEKEY}"
 PROMPT, TILE, CANVAS, SUBMIT, CRUMB = ".prompt-text", "div.task", "canvas", ".button-submit", ".Crumb"
 _TAGS = re.compile(r"<[^>]+>")
 
@@ -488,13 +493,29 @@ async def _token_after_close(surf, wait=4.0):
     return token
 
 
-def _record(root, session, served, outcome):
+def _origin(page_url):
+    """``live`` for our lab: hCaptcha's demo page with our sitekey, or a page served from this machine. ``field``
+    anywhere else, so a site's real challenge is kept apart (its own id prefix, its host noted) and benches never
+    send it to a model as lab data."""
+    parts = urlparse(page_url or "")
+    host = parts.hostname or ""
+    with contextlib.suppress(ValueError):
+        if ipaddress.ip_address(host).is_loopback:
+            return "live"
+    if host == "localhost" or host.endswith(".localhost"):
+        return "live"
+    lab = host == "accounts.hcaptcha.com" and parts.path.startswith("/demo")
+    return "live" if lab and parse_qs(parts.query).get("sitekey") == [LAB_SITEKEY] else "field"
+
+
+def _record(root, session, served, outcome, page_url=""):
+    origin, host = _origin(page_url), urlparse(page_url or "").hostname
     for step, rec in enumerate(served, 1):
         page, answer, source, family = rec["page"], rec["answer"], rec["source"], rec["family"]
-        meta = {"id": f"live-{session}-{step:02d}", "session": session, "step": step, "prompt": page["prompt"],
+        meta = {"id": f"{origin}-{session}-{step:02d}", "session": session, "step": step, "prompt": page["prompt"],
                 "family": family, "type": page["type"], "canvas": page["canvas"], "example": page["example"],
                 "tiles": page["tiles"], "answer": answer, "source": source, "outcome": outcome,
-                "origin": "live"}
+                "origin": origin, "host": host}
         path = corpus.write(meta, base64.b64decode(_png(page["image"])), root)
         for n, frame in enumerate(page.get("frames") or []):
             os.makedirs(f"{path}/frames", exist_ok=True)
@@ -606,6 +627,6 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
                         {"solved": False, "reason": "challenge closed without a token"})
             break
     if record and served:
-        _record(root, session, served, "pass" if outcome["solved"] else "unknown")
+        _record(root, session, served, "pass" if outcome["solved"] else "unknown", page_url)
     return {**outcome, "via": "hcaptcha", "pages": len(history), "local": local, "fallbacks": used,
             "fallbacks_by_family": by_family, "timing": timing}

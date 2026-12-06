@@ -191,6 +191,25 @@ _DOM_QUIET_WAIT_JS = """async ({quiet, limit}) => {
 }"""
 
 
+_HANDOFF_ARM_JS = """() => {
+    const n = window.__hutchHandoff || (window.__hutchHandoff = {pointer: 0, keys: 0, scroll: 0});
+    if (!n.armed) {
+        n.armed = true;
+        addEventListener('pointerdown', e => { if (e.isTrusted) n.pointer++; }, true);
+        addEventListener('keydown', e => { if (e.isTrusted) n.keys++; }, true);
+        addEventListener('wheel', e => { if (e.isTrusted) n.scroll++; }, {capture: true, passive: true});
+    }
+    n.pointer = n.keys = n.scroll = 0;
+}"""
+
+_HANDOFF_READ_JS = "() => window.__hutchHandoff || null"
+
+_FIELD_VALUES_JS = """() => Array.from(document.querySelectorAll('input, textarea'))
+    .filter(e => !['hidden', 'checkbox', 'radio', 'submit', 'button', 'reset', 'file', 'image', 'range',
+                   'color'].includes(e.type))
+    .map(e => e.value).filter(v => v && v.length >= 6)"""
+
+
 _MASKED_JS = """(arg) => {
     const out = [];
     const mode = typeof arg === 'string' ? arg : (arg && arg.mode);
@@ -3852,7 +3871,13 @@ class Session:
 
         Either way the session is active again on return, unless ``stay_paused`` is set and the time ran
         out: then it stays paused, and a session a challenge paused keeps refusing actions. ``outcome``
-        says which of resumed, cleared, timeout or closed it was. ``until`` is a callable(session) returning a
+        says which of resumed, cleared, timeout or closed it was. The result also says what the person did:
+        ``input`` counts their presses, keys and scrolls (counts only, read in an isolated world; None under
+        the playwright driver or when every counted page navigated away), ``url_changed``, ``challenge``
+        before and after, ``person_acted`` when any of those moved, and ``skipped`` for a resume with nothing
+        done. Values of six or more characters the person typed into fields are masked from later reads
+        (``typed_masked`` counts them).
+        ``until`` is a callable(session) returning a
         bool (or an awaitable of one), or "challenge" (no challenge page and no unanswered
         widget left on the tab), or {"gone": selector}, {"visible": selector} or
         {"url": substring}.
@@ -3876,6 +3901,7 @@ class Session:
                     shot = artifacts.save_screenshot(self.name, png, label="handoff").path
             except Exception as exc:
                 _log.warning("session '%s': handoff screenshot failed: %s", self.name, exc)
+        before = await self._handoff_marks(page)
         started = time.time()
         self.handoff_request = {
             "session": self.name,
@@ -3941,11 +3967,57 @@ class Session:
                 self.pause_reason = None
                 self._resume_event.set()
         waited = round(time.time() - started, 2)
-        page = self._active_page()
+        page = self._active_page() if self.is_alive else None
         url = page.url if page else None
-        self.events.emit("handoff_end", outcome=outcome, reason=reason, waited_s=waited, url=url)
+        report = await self._handoff_report(page, before, outcome)
+        self.events.emit("handoff_end", outcome=outcome, reason=reason, waited_s=waited, url=url,
+                         person_acted=report["person_acted"])
         return {"outcome": outcome, "reason": reason, "waited_s": waited, "screenshot": shot,
-                "url": url}
+                "url": url, **report}
+
+    async def _frames_eval(self, page, js):
+        out = []
+        for frame in (page.frames[:20] if page else []):
+            with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
+                out.append(await asyncio.wait_for(frame.evaluate(js), _FRAME_EVAL_TIMEOUT))
+        return out
+
+    async def _handoff_marks(self, page):
+        """What a handoff report is measured against: the URL, the challenge, the field values already there, and
+        input counters armed in an isolated world (patchright only, so the page never sees them)."""
+        from hutch import handoff as _handoff
+        if page is None:
+            return None
+        counting = _driver.name_of(page) == "patchright"
+        if counting:
+            await self._frames_eval(page, _HANDOFF_ARM_JS)
+        challenge = None
+        with contextlib.suppress(Exception):
+            challenge = await _handoff.challenge_state(page)
+        return {"url": page.url, "counting": counting, "challenge": challenge,
+                "fields": {v for found in await self._frames_eval(page, _FIELD_VALUES_JS) for v in found or []}}
+
+    async def _handoff_report(self, page, before, outcome):
+        from hutch import handoff as _handoff
+        if page is None or before is None:
+            return {"person_acted": None, "skipped": False, "input": None, "url_changed": None,
+                    "challenge": None, "typed_masked": 0}
+        counts = None
+        if before["counting"]:
+            found = [c for c in await self._frames_eval(page, _HANDOFF_READ_JS) if c]
+            counts = {k: sum(c.get(k, 0) for c in found) for k in ("pointer", "keys", "scroll")} if found else None
+        typed = {v for found in await self._frames_eval(page, _FIELD_VALUES_JS) for v in found or []} - before["fields"]
+        self._masked.update(typed)
+        after = None
+        with contextlib.suppress(Exception):
+            after = await _handoff.challenge_state(page)
+        kind = lambda state: state["kind"] if state and state["present"] else None
+        moved = page.url != before["url"]
+        cleared = kind(before["challenge"]) is not None and after is not None and kind(after) is None
+        acted = bool(moved or typed or cleared or (counts and any(counts.values())))
+        return {"person_acted": acted, "skipped": outcome == "resumed" and not acted, "input": counts,
+                "url_changed": moved, "challenge": {"before": kind(before["challenge"]), "after": kind(after)},
+                "typed_masked": len(typed)}
 
     def _require_active(self):
         if self.state == SessionState.PAUSED and self._blocked:

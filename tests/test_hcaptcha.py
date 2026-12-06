@@ -168,6 +168,22 @@ async def test_a_letter_page_also_sends_the_hatch_board(tmp_path, monkeypatch):
     assert seen[0]["anchors"] == {"pieces": centres[0], "targets": centres[1]}
 
 
+@pytest.mark.asyncio
+async def test_a_field_letter_page_still_sends_the_local_pick_with_the_trial_off(tmp_path, monkeypatch):
+    from hutch.vision import skills
+
+    monkeypatch.delenv("HUTCH_VISION_TRIAL", raising=False)
+    centres = ({"A": [70.0, 175.0]}, {"1": [150.0, 186.0], "2": [250.0, 300.0]})
+    monkeypatch.setattr(hcaptcha, "_anchors", lambda page: (Image.new("RGB", (40, 30)), *centres))
+    monkeypatch.setattr(hcaptcha, "_hatch", lambda page: None)
+    monkeypatch.setattr(skills, "answer", lambda page: {"drags": [[170, 225, 350, 350]], "confidence": 0.0})
+    assert skills.solve({"prompt": "Drag the letter to the place where it fits"}) is None
+    surf, seen = Challenge(_drag_view(), "Drag the letter to the place where it fits"), []
+    await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)), _solver({"drags": [[70, 175, 250, 300]]}, seen),
+                         "https://signup.example.com/join", root=str(tmp_path))
+    assert seen[0]["anchors"]["pieces"] == centres[0] and len(seen[0]["anchors"]["local"]) == 1
+
+
 
 @pytest.mark.asyncio
 async def test_binary_page_clicks_tiles_then_submit_and_records_the_corpus(tmp_path):
@@ -180,9 +196,26 @@ async def test_binary_page_clicks_tiles_then_submit_and_records_the_corpus(tmp_p
     assert len(pressed) == 3
     assert 20 <= pressed[0][0] <= 110 and 130 <= pressed[0][1] <= 220
     assert 220 <= pressed[1][0] <= 310 and 330 <= pressed[1][1] <= 420
-    meta = json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())
+    meta = json.loads(next(tmp_path.glob("field-*/meta.json")).read_text())
     assert meta["outcome"] == "pass" and meta["source"] == "llm" and meta["family"] == "vehicles"
     assert meta["answer"] == {"cells": [1, 9]} and meta["type"] == "binary"
+
+
+@pytest.mark.asyncio
+async def test_only_our_lab_records_as_live_and_every_page_keeps_its_host(tmp_path):
+    for url, origin in ((hcaptcha.LAB_URL, "live"), ("http://signup.gym.localhost:8471/join", "live"),
+                        ("http://127.0.0.1:8471/join", "live"), ("https://accounts.hcaptcha.com/demo?sitekey=other", "field"),
+                        ("https://signup.example.com/register", "field"), ("", "field")):
+        assert hcaptcha._origin(url) == origin, url
+    tiles = [(20 + 100 * (i % 3), 130 + 100 * (i // 3), 90, 90) for i in range(9)]
+    for url, root in ((hcaptcha.LAB_URL, tmp_path / "lab"), ("https://signup.example.com/register", tmp_path / "site")):
+        surf = Challenge(_grid_view(), "Select vehicles that could be towed by this one", tiles)
+        await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"cells": [1, 9]}, []), url,
+                             root=str(root))
+    lab = json.loads(next((tmp_path / "lab").glob("live-*/meta.json")).read_text())
+    site = json.loads(next((tmp_path / "site").glob("field-*/meta.json")).read_text())
+    assert lab["origin"] == "live" and lab["host"] == "accounts.hcaptcha.com"
+    assert site["origin"] == "field" and site["host"] == "signup.example.com" and not site["id"].startswith("live-")
 
 
 @pytest.mark.asyncio
@@ -199,7 +232,7 @@ async def test_a_trusted_local_answer_spends_no_fallback(tmp_path, monkeypatch):
     surf, seen = Challenge(_drag_view(), "Please drag the screw to the empty joint"), []
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({}, seen), root=str(tmp_path))
     assert out["solved"] and out["local"] == 1 and out["fallbacks"] == 0 and not seen
-    assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["source"] == "local"
+    assert json.loads(next(tmp_path.glob("field-*/meta.json")).read_text())["source"] == "local"
 
 
 @pytest.mark.asyncio
@@ -216,7 +249,7 @@ async def test_an_unrouted_page_asks_the_local_solver_and_falls_back_outside_tri
                                root=str(tmp_path))
     assert asked == [prompt]
     assert out["solved"] and out["local"] == 0 and out["fallbacks"] == 1 and seen[0]["family"] is None
-    assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["source"] == "llm"
+    assert json.loads(next(tmp_path.glob("field-*/meta.json")).read_text())["source"] == "llm"
 
 
 @pytest.mark.asyncio
@@ -252,7 +285,7 @@ async def test_a_closed_challenge_without_a_token_is_not_a_pass(tmp_path):
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
                                _solver({"drags": [[70, 175, 250, 300]]}, []), root=str(tmp_path))
     assert not out["solved"] and "token" in out["reason"]
-    assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["outcome"] == "unknown"
+    assert json.loads(next(tmp_path.glob("field-*/meta.json")).read_text())["outcome"] == "unknown"
 
 
 def _wheels_view():
@@ -284,7 +317,7 @@ async def test_fallback_gets_only_the_canvas_and_the_example_and_answers_shift_b
     assert task["family"] == "wheels" and "wheel" in task["hint"]
     assert task["cropped"] and Image.open(io.BytesIO(base64.b64decode(task["image"]))).size == (480, 350)
     assert Image.open(io.BytesIO(base64.b64decode(task["example"]))).size == (164, 148)
-    meta = json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())
+    meta = json.loads(next(tmp_path.glob("field-*/meta.json")).read_text())
     assert meta["answer"] == {"points": [[40, 150]]} and meta["example"] == [400, 18, 82, 74]
 
 
@@ -355,7 +388,7 @@ async def test_an_animated_family_records_frames_and_sends_the_trail(tmp_path):
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"points": [[30, 40]]}, seen),
                                root=str(tmp_path))
     assert "Red rings" in seen[0]["hint"]
-    assert len(list(next(tmp_path.glob("live-*")).glob("frames/*.png"))) == 8
+    assert len(list(next(tmp_path.glob("field-*")).glob("frames/*.png"))) == 8
 
 
 @pytest.mark.asyncio
@@ -558,7 +591,7 @@ async def test_a_banner_over_an_empty_canvas_is_not_answered_and_a_failed_page_i
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"error": "x"}, seen),
                                root=str(tmp_path))
     assert out["reason"] == "solver gave no usable answer"
-    assert json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())["answer"] == {}
+    assert json.loads(next(tmp_path.glob("field-*/meta.json")).read_text())["answer"] == {}
 
 
 @pytest.mark.asyncio

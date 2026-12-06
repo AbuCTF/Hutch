@@ -27,6 +27,8 @@ log = logging.getLogger(__name__)
 STATE_MAX = 30_000  # chars of page state after an action; a big app's diff can be 100k, more than a tool result holds
 EFFECTS_MAX = 4_000
 _LISTED_REQUESTS = frozenset({"document", "xhr", "fetch", "websocket", "eventsource"})
+_KEPT_CALLS = 32
+_CALL_ID = {"type": "string", "description": "Optional id for this call. Sending the same id again returns the first call's result without acting twice (a retry after a timeout or a dropped connection), and waits for it while it still runs."}
 
 
 def _truncated(node, path=""):
@@ -212,6 +214,12 @@ def create_mcp_server():
     # --------------------------------------------------------------- tools
     @server.list_tools()
     async def list_tools():
+        tools = _tools()
+        for tool in tools:
+            tool.inputSchema.setdefault("properties", {})["call_id"] = _CALL_ID
+        return tools
+
+    def _tools():
         return [
             # 1. sessions
             Tool(
@@ -881,8 +889,11 @@ def create_mcp_server():
                     "until_gone / until_visible (a selector), until_url (a substring). Tell the "
                     "person what to do before calling; a headless session is shown with "
                     "`hutch headed NAME`. The session is active again on return, even after a "
-                    "timeout, unless stay_paused=true. action=status shows whether a session is "
-                    "waiting; action=resume carries on."
+                    "timeout, unless stay_paused=true. The result says how it ended (outcome) and what "
+                    "the person did: person_acted, skipped (resumed with nothing done, so do not assume "
+                    "it is solved), input counts (presses, keys, scrolls), url_changed, and challenge "
+                    "before/after. Values they typed are masked from later reads. action=status shows "
+                    "whether a session is waiting; action=resume carries on."
                 ),
                 inputSchema={
                     "type": "object",
@@ -907,8 +918,27 @@ def create_mcp_server():
         ]
 
     # ---------------------------------------------------------- call_tool
+    calls = {}
+
     @server.call_tool()
     async def call_tool(name: str, arguments: dict):
+        call_id = arguments.pop("call_id", None)
+        if not call_id:
+            return await _call(name, arguments)
+        key = json.dumps([name, arguments], sort_keys=True, default=str)
+        if call_id in calls:
+            first, task = calls[call_id]
+            if first != key:
+                return [TextContent(type="text", text=f"error: call_id {call_id!r} was already used for a different call")]
+            note = f"replayed: call {call_id!r} was already sent; this is its result and nothing was done twice"
+            return [TextContent(type="text", text=note), *await asyncio.shield(task)]
+        task = asyncio.ensure_future(_call(name, arguments))
+        calls[call_id] = (key, task)
+        while len(calls) > _KEPT_CALLS:
+            calls.pop(next(iter(calls)))
+        return await asyncio.shield(task)
+
+    async def _call(name, arguments):
         try:
             result = await _dispatch(name, arguments)
         except Exception as e:
