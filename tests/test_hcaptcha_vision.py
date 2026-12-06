@@ -625,6 +625,45 @@ def test_hatch_draws_a_faint_hatched_letter_bright_on_a_dark_backdrop():
     assert m[85:115, 125:175].min() > 120 and m[20:50, 20:80].max() < 30
 
 
+class _Reader:
+    def __init__(self, letters):
+        self.letters = letters
+
+    def images(self, crops):
+        np = pytest.importorskip("numpy")
+        return np.eye(26)[[ord(c) - 65 for c in self.letters[:len(crops)]]]
+
+    def texts(self, texts):
+        np = pytest.importorskip("numpy")
+        return np.eye(26)[:len(texts)]
+
+
+def test_letter_pick_answers_only_when_both_towers_agree_and_never_alone(monkeypatch):
+    np = pytest.importorskip("numpy")
+    from PIL import Image
+    from hutch.vision import cv, embed, skills
+    y, x = np.mgrid[0:470, 0:500]
+    a = np.where(y % 6 < 3, 90.0, 170.0)
+    a[:, 360:] = 150
+    for cx in (100, 250):
+        letter = (abs(x - cx) < 30) & (abs(y - 300) < 30)
+        a[letter] = np.where((x + y)[letter] % 8 < 4, 125, 145)
+    a[170:220, 405:435] = 30
+    page = {"prompt": "Drag the letter to the place where it fits", "type": "drag", "canvas": [0, 0, 500, 470],
+            "image": Image.fromarray(np.stack([a] * 3, -1).astype("uint8"))}
+    monkeypatch.setattr(cv, "header", lambda img: ([0, 0, 500, 90], None))
+    monkeypatch.setattr(cv, "badges", lambda img: [[390, 122, 60, 20]])
+    monkeypatch.setattr(cv, "glyphs", lambda board: [[58, 150, 60, 60], [208, 150, 60, 60]])
+    monkeypatch.setattr(embed, "ready", lambda root=None, models=None: True)
+    monkeypatch.setenv("HUTCH_VISION_TRIAL", "1")
+    towers = {"openclip-b32-laion2b": _Reader("CCCA"), "clip-b32": _Reader("CCCA")}
+    monkeypatch.setattr(embed, "embedder", lambda model="clip-b32": towers[model])
+    assert skills.answer(page) == {"drags": [[420, 179, 100, 300]], "confidence": 0.0}
+    assert skills.solve(page) is None
+    towers["clip-b32"] = _Reader("CCAC")
+    assert skills.answer(page) is None
+
+
 def test_anchors_letter_the_piece_and_number_each_spiral():
     pytest.importorskip("numpy")
     from hutch.vision import skills

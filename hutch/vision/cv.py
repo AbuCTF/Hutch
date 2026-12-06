@@ -141,7 +141,7 @@ def glyphs(img, r=8, cut=0.65, split=1.3, size=(28, 130), min_area=800):
     """Boxes ``[x, y, w, h]`` of hatched letters on a backdrop of horizontal stripes. Diagonal hatching has as much
     horizontal gradient as vertical and the backdrop almost none, so the ratio finds faint letters as well as bold
     ones. A blob too big for one letter is cut again higher, up to twice, to part letters that touch."""
-    out, todo = [], [(0, 0, 0, _ratio(img, r)[::2, ::2])]
+    out, todo = [], [(0, 0, 0, ratio(img, r)[::2, ::2])]
     while todo:
         depth, ox, oy, part = todo.pop()
         for x0, y0, x1, y1, area in components(part > cut * split ** depth):
@@ -156,11 +156,13 @@ def glyphs(img, r=8, cut=0.65, split=1.3, size=(28, 130), min_area=800):
 def hatch(img):
     """A grey picture the size of ``img`` where hatched strokes show bright and a striped backdrop dark (white at a
     gradient ratio of 1.5), so faint hatched letters read as solid ones."""
-    m = np.pad(_ratio(img, 4), ((0, 1), (0, 1)), mode="edge")
+    m = np.pad(ratio(img), ((0, 1), (0, 1)), mode="edge")
     return Image.fromarray(np.clip(m / 1.5 * 255, 0, 255).astype(np.uint8))
 
 
-def _ratio(img, r):
+def ratio(img, r=4):
+    """Horizontal over vertical gradient per pixel, each a ``2r+1`` box mean, one pixel short of ``img`` each way:
+    near 1 on diagonal hatching, near 0 on horizontal stripes."""
     a = np.asarray(img.convert("RGB"), float)
     gx = _box_mean(np.abs(np.diff(a, axis=1))[:-1].sum(2), r)
     gy = _box_mean(np.abs(np.diff(a, axis=0))[:, :-1].sum(2), r)

@@ -294,8 +294,78 @@ def open_prompt(page):
     return {"points": [[x + w / 2, y + h / 2]], "confidence": 1.0}
 
 
+LETTER_TOWERS = ("openclip-b32-laion2b", "clip-b32")
+_LETTERS = [f'the capital letter "{chr(65 + i)}"' for i in range(26)]
+
+
+def _biggest(mask):
+    comps = cv.components(mask)
+    if not comps:
+        return mask
+    x0, y0, x1, y1, _ = max(comps, key=lambda c: c[4])
+    out = np.zeros_like(mask)
+    out[y0:y1, x0:x1] = mask[y0:y1, x0:x1]
+    return out
+
+
+def _glyph(mask, pad=0.25):
+    """The mask's strokes black on a white square, or None when it is empty."""
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        return None
+    m = mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    s = int(max(m.shape) * (1 + 2 * pad))
+    out = np.full((s, s), 255, np.uint8)
+    oy, ox = (s - m.shape[0]) // 2, (s - m.shape[1]) // 2
+    out[oy:oy + m.shape[0], ox:ox + m.shape[1]][m] = 0
+    return Image.fromarray(out).convert("RGB")
+
+
+def letter(page, family, pieces=5):
+    """'Drag the letter to the place where it fits': each tower reads the piece under the Move badge as one of the
+    first ``pieces`` letters and every hatched target over all 26, and picks the target likeliest to be the piece's
+    letter. Answers only when both towers read the same letter and pick the same target, and always with confidence
+    0: the pick checks the solver's answer and never answers alone."""
+    if not page.get("canvas") or not embed.ready(models=list(LETTER_TOWERS)):
+        return None
+    x, y, w, h = page["canvas"]
+    c = view(page).crop((x, y, x + w, y + h)).convert("RGB")
+    banner, pills = cv.header(c)[0], cv.badges(c)
+    if not banner or not pills:
+        return None
+    top = banner[1] + banner[3] + 30
+    px, py, pw, ph = pills[0]
+    board = c.crop((12, top, w - 12, h - 12))
+    boxes = [b for b in ([bx + 12, by + top, bw, bh] for bx, by, bw, bh in cv.glyphs(board))
+             if not (px - 16 <= b[0] + b[2] / 2 <= px + pw + 16 and py <= b[1] + b[3] / 2 <= py + ph + 82)]
+    r = cv.ratio(board)
+    targets = [_glyph(_biggest(r[by - top:by - top + bh, bx - 12:bx - 12 + bw] > 0.65)) for bx, by, bw, bh in boxes]
+    keep = [i for i, t in enumerate(targets) if t is not None]
+    crop = np.asarray(c.crop((int(px + pw / 2 - 55), py + ph + 2, int(px + pw / 2 + 55), py + ph + 112)), float)
+    edge = np.concatenate([crop[:4].reshape(-1, 3), crop[-4:].reshape(-1, 3), crop[:, :4].reshape(-1, 3),
+                           crop[:, -4:].reshape(-1, 3)])
+    piece = _glyph(_biggest(np.abs(crop - np.median(edge, 0)).max(2) > 50))
+    if not keep or piece is None:
+        return None
+    colour = c.crop((int(px + pw / 2 - 50), py + ph + 2, int(px + pw / 2 + 50), py + ph + 102))
+    crops = [colour, piece] + [targets[i] for i in keep]
+    picks = set()
+    for model in LETTER_TOWERS:
+        e = embed.embedder(model)
+        logits = 100 * (e.images(crops) @ e.texts(_LETTERS).T).astype(np.float64)
+        prob = np.exp(logits - logits.max(1, keepdims=True))
+        prob /= prob.sum(1, keepdims=True)
+        read = int(prob[:2].sum(0)[:pieces].argmax())
+        picks.add((read, keep[int(prob[2:, read].argmax())]))
+    if len(picks) != 1:
+        return None
+    bx, by, bw, bh = boxes[picks.pop()[1]]
+    drag = [round(x + px + pw / 2), round(y + py + ph + 37), round(x + bx + bw / 2), round(y + by + bh / 2)]
+    return {"drags": [drag], "confidence": 0.0}
+
+
 HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern, "spiral": spiral, "spot": spot,
-            "kinds": kinds}
+            "kinds": kinds, "letter": letter}
 
 
 def answer(page):
