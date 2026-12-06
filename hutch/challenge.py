@@ -24,6 +24,7 @@ page.
 import asyncio
 import base64
 import json
+import os
 import random
 import re
 import struct
@@ -831,6 +832,13 @@ async def _clear(surf, pointer, started, timeout, forbids_bypass, settle, on_eve
         if any(info.get(k, 0) > 20 for k in ("turnstile", "recaptcha")):
             return done("passed", clicked=clicks > 0)
         grid_frame, grid_box = await _grid_box(surf)
+        if grid_box is not None and os.environ.get("HUTCH_RECAPTCHA_ROTE"):
+            from hutch import recaptcha as _recaptcha
+            outcome = await _recaptcha.solve(surf, pointer, solver, meta.get("url", ""))
+            emit("challenge", status="solver", **outcome)
+            if outcome.get("solved"):
+                return done("solved", **outcome)
+            grid_frame, grid_box = await _grid_box(surf)
         if grid_box is not None:
             if solver:
                 # a server-side token is cleaner than clicking tiles, so try it first; fall back to the

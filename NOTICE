@@ -21,6 +21,15 @@ Fenced-display build source (not included in Python wheels):
 The pinned Cage patch and upstream license are in vendor/cage/. A separately built Cage binary remains
 under Cage's MIT license and is installed only by the consuming security harness.
 
+Bundled data:
+
+  hutch/recaptcha_probe.npz   linear classifier weights over the CLIP image embeddings, trained on the
+                              reCAPTCHAv2 tile dataset by Andreas Plesner, Tobias Vontobel and Roger
+                              Wattenhofer ("Breaking reCAPTCHAv2", COMPSAC 2024),
+                              https://huggingface.co/datasets/aplesner-eth/reCAPTCHAv2, used under CC-BY-4.0
+                              (https://creativecommons.org/licenses/by/4.0/). The weights are our own;
+                              no code or model from the paper's repository is included.
+
 Development only: pytest (MIT), pytest-asyncio (Apache-2.0).
 
 Hutch drives Google Chrome, Brave, Microsoft Edge or Playwright's Chromium build, which are installed

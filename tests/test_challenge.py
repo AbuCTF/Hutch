@@ -74,6 +74,28 @@ async def test_grid_stops_without_guessing(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_rote_takes_a_grid_first_only_when_switched_on(monkeypatch):
+    from hutch import recaptcha
+
+    s = Script(monkeypatch, shown=[widget("recaptcha", checkbox=False)], grid=True)
+    calls = []
+
+    async def rote(surf, pointer, solver, url):
+        calls.append(url)
+        s.grid = False
+        return {"solved": True, "via": "recaptcha", "boards": 2, "local": 1, "fallbacks": 1}
+
+    monkeypatch.setattr(recaptcha, "solve", rote)
+    monkeypatch.delenv("HUTCH_RECAPTCHA_ROTE", raising=False)
+    out = await challenge.clear(challenge.Surface(), timeout=5, settle=0.1)
+    assert out["status"] == "grid-required" and not calls
+    s.grid = True
+    monkeypatch.setenv("HUTCH_RECAPTCHA_ROTE", "1")
+    out = await challenge.clear(challenge.Surface(), timeout=5, settle=0.1)
+    assert out["status"] == "solved" and out["via"] == "recaptcha" and len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_grid_falls_back_to_the_image_path_when_no_token(monkeypatch):
     Script(monkeypatch, shown=[widget("recaptcha", checkbox=False)], grid=True)
     calls = []
