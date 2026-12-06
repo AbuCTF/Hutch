@@ -664,6 +664,42 @@ def test_letter_pick_answers_only_when_both_towers_agree_and_never_alone(monkeyp
     assert skills.answer(page) is None
 
 
+def _letter_page(monkeypatch):
+    np = pytest.importorskip("numpy")
+    from PIL import Image
+    from hutch.vision import cv
+    y, x = np.mgrid[0:470, 0:500]
+    a = np.where(y % 6 < 3, 90.0, 170.0)
+    a[:, 360:] = 150
+    for cx in (100, 250):
+        letter = (abs(x - cx) < 30) & (abs(y - 300) < 30)
+        a[letter] = np.where((x + y)[letter] % 8 < 4, 125, 145)
+    monkeypatch.setattr(cv, "header", lambda img: ([0, 0, 500, 90], None))
+    monkeypatch.setattr(cv, "badges", lambda img: [[390, 122, 60, 20]])
+    monkeypatch.setattr(cv, "glyphs", lambda board: [[58, 150, 60, 60], [208, 150, 60, 60], [370, 40, 60, 60]])
+    return {"prompt": "Drag the letter to the place where it fits", "type": "drag", "canvas": [0, 0, 500, 470],
+            "image": Image.fromarray(np.stack([a] * 3, -1).astype("uint8"))}
+
+
+def test_anchors_letter_the_piece_and_number_each_glyph_off_the_pill(monkeypatch):
+    from hutch.vision import skills
+    page = _letter_page(monkeypatch)
+    img, pieces, targets = skills.anchors(page)
+    assert img.size == (500, 470) and pieces == {"A": [420.0, 179.0]}
+    assert targets == {"1": [100.0, 300.0], "2": [250.0, 300.0]}
+    assert img.getpixel((71, 285)) == (220, 30, 30) and img.getpixel((385, 158)) == (30, 90, 230)
+
+
+def test_hatch_board_shows_the_hatched_letters_with_the_numbered_targets_only(monkeypatch):
+    from hutch.vision import skills
+    page = _letter_page(monkeypatch)
+    board = skills.hatch_board(page)
+    assert board.size == (500, 470) and board.getpixel((71, 285)) == (220, 30, 30)
+    assert min(board.getpixel((100, 305))) > 120 and max(board.getpixel((40, 420))) < 30
+    assert board.getpixel((385, 158)) != (30, 90, 230)
+    assert skills.hatch_board({**page, "prompt": "Please drag the missing spiral piece to its matching gap"}) is None
+
+
 def test_anchors_letter_the_piece_and_number_each_spiral():
     pytest.importorskip("numpy")
     from hutch.vision import skills

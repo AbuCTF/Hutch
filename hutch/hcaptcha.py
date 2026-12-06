@@ -287,6 +287,15 @@ def _anchors(page):
     return skills.anchors(page)
 
 
+def _hatch(page):
+    """The letter board as a hatch map with the same numbered drop targets, or None."""
+    try:
+        from hutch.vision import skills
+    except ImportError:
+        return None
+    return skills.hatch_board(page)
+
+
 def _raw(page):
     """The local handler's pick whatever its confidence, or None: what a solver's answer is checked against."""
     try:
@@ -340,12 +349,14 @@ async def _fallback(solver, page, fam, url):
     sent. ``image`` is the work area (answers come back in its pixels and are shifted to the view), ``example``
     the reference picture upscaled, when the page has one. A drag page whose pieces and drop targets are found goes
     with them lettered and numbered and their centres in ``anchors``, so the solver can answer by id, plus the
-    local handler's pick (``local``, whatever its confidence) for the solver to check its answer against."""
+    local handler's pick (``local``, whatever its confidence) for the solver to check its answer against. A letter
+    page also carries ``hatch``: the same area as a hatch map with the same numbered targets, where faint hatched
+    letters show solid."""
     mode = {"binary": "grid", "area": "coordinates", "drag": "drag"}[page["type"]]
     family = fam["name"] if fam else None
     x, y, w, h = _work_box(page)
     shown = page["image"].crop((x, y, x + w, y + h))
-    note, marks = "", None
+    note, marks, board = "", None, None
     if page.get("frames"):
         from hutch.vision import cv
         shown = cv.trail([f.crop((x, y, x + w, y + h)) for f in page["frames"]])[0]
@@ -355,6 +366,7 @@ async def _fallback(solver, page, fam, url):
         marks = {"pieces": pieces, "targets": targets}
         if drags := (_raw(page) or {}).get("drags"):
             marks["local"] = [[a - x, b - y, c - x, d - y] for a, b, c, d in drags]
+        board = _hatch(page)
     task = {"kind": "image", "mode": mode, "url": url, "image": _png(shown),
             "prompt": page["prompt"], "family": family, "cropped": True,
             "instructions": page["prompt"] or "Follow the instructions shown in the image.",
@@ -366,6 +378,8 @@ async def _fallback(solver, page, fam, url):
         task["example"] = _png(page["image"].crop((ex, ey, ex + ew, ey + eh)).resize((ew * 2, eh * 2)))
     if marks:
         task["anchors"] = marks
+    if board:
+        task["hatch"] = _png(board)
     answer = await solver(task) or {}
     return None if answer.get("error") else _inside(_shift(answer, x, y), page["image"].size)
 

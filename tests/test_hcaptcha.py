@@ -132,13 +132,14 @@ async def test_a_drag_page_with_anchors_sends_the_marked_canvas_and_their_centre
     pages = []
     monkeypatch.setattr(hcaptcha, "_anchors", lambda page: pages.append(page) or (marked, *centres))
     monkeypatch.setattr(hcaptcha, "_raw", lambda page: {"drags": [[100, 200, 300, 400]], "confidence": 0.1})
+    monkeypatch.setattr(hcaptcha, "_hatch", lambda page: None)
     surf, seen = Challenge(_drag_view(), "Please drag the screw to the empty joint"), []
     pointer = challenge.Pointer(surf, random.Random(3))
     out = await hcaptcha.solve(surf, pointer, _solver({"drags": [[70, 175, 250, 300]]}, seen), "https://x/", root=str(tmp_path))
     x, y = pages[0]["canvas"][:2]
     assert out["solved"] and seen[0]["anchors"] == {"pieces": centres[0], "targets": centres[1],
                                                     "local": [[100 - x, 200 - y, 300 - x, 400 - y]]}
-    assert Image.open(io.BytesIO(base64.b64decode(seen[0]["image"]))).size == (40, 30)
+    assert Image.open(io.BytesIO(base64.b64decode(seen[0]["image"]))).size == (40, 30) and "hatch" not in seen[0]
     dropped = next(e for e in surf.events if e["type"] == "mouseReleased")
     assert (dropped["x"], dropped["y"]) == (350, 350)
 
@@ -150,7 +151,21 @@ async def test_a_drag_page_without_anchors_sends_no_anchor_map(tmp_path, monkeyp
     surf, seen = Challenge(_drag_view(), "Please drag the screw to the empty joint"), []
     await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)), _solver({"drags": [[70, 175, 250, 300]]}, seen),
                          "https://x/", root=str(tmp_path))
-    assert "anchors" not in seen[0]
+    assert "anchors" not in seen[0] and "hatch" not in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_a_letter_page_also_sends_the_hatch_board(tmp_path, monkeypatch):
+    centres = ({"A": [70.0, 175.0]}, {"1": [150.0, 186.0], "2": [250.0, 300.0]})
+    monkeypatch.setattr(hcaptcha, "_anchors", lambda page: (Image.new("RGB", (40, 30)), *centres))
+    monkeypatch.setattr(hcaptcha, "_raw", lambda page: None)
+    monkeypatch.setattr(hcaptcha, "_hatch", lambda page: Image.new("RGB", (40, 30), (9, 9, 9)))
+    surf, seen = Challenge(_drag_view(), "Drag the letter to the place where it fits"), []
+    await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)), _solver({"drags": [[70, 175, 250, 300]]}, seen),
+                         "https://x/", root=str(tmp_path))
+    board = Image.open(io.BytesIO(base64.b64decode(seen[0]["hatch"])))
+    assert board.size == (40, 30) and board.getpixel((0, 0)) == (9, 9, 9)
+    assert seen[0]["anchors"] == {"pieces": centres[0], "targets": centres[1]}
 
 
 

@@ -97,12 +97,21 @@ def _thumb(img, box, inset=8, size=12):
 
 def _layout(canvas, handler):
     """Piece boxes (under each Move pill) and drop-target boxes (spiral: the stroke drawings left of the pills,
-    below the banner; pattern: the 4x4 lattice cells) in canvas pixels, or None when either is missing."""
+    below the banner; pattern: the 4x4 lattice cells; letter: the hatched glyphs on the whole board below the
+    banner, minus any under a pill) in canvas pixels, or None when either is missing."""
     pills = cv.badges(canvas)
     banner = cv.header(canvas)[0]
     if not pills:
         return None
-    if handler == "spiral":
+    if handler == "letter":
+        if not banner:
+            return None
+        top = banner[1] + banner[3] + 30
+        free = lambda cx, cy: not any(px - 16 <= cx <= px + pw + 16 and py <= cy <= py + ph + 82 for px, py, pw, ph in pills)
+        found = cv.glyphs(canvas.crop((12, top, canvas.width - 12, canvas.height - 12)))
+        targets = [[bx + 12, by + top, bw, bh] for bx, by, bw, bh in found if free(bx + 12 + bw / 2, by + top + bh / 2)]
+        pieces = [[px + pw / 2 - 36, py + ph + 1, 72, 72] for px, py, pw, ph in pills]
+    elif handler == "spiral":
         if not banner:
             return None
         top = banner[1] + banner[3] + 12
@@ -118,26 +127,49 @@ def _layout(canvas, handler):
 def anchors(page):
     """The puzzle with every piece lettered (blue A, B...) and every drop target numbered (red 1, 2...), so a model
     answers by id and geometry supplies the pixels. Returns the canvas image and the centre of each piece and
-    target in canvas pixels (the fallback's work area for drag pages), or None outside the spiral and pattern
-    families or when their geometry is not found."""
+    target in canvas pixels (the fallback's work area for drag pages), or None outside the spiral, pattern and
+    letter families or when their geometry is not found."""
+    found = _marked(page)
+    if not found:
+        return None
+    canvas, pieces, targets = found
+    _draw(canvas, targets, (220, 30, 30))
+    _draw(canvas, pieces, (30, 90, 230))
+    centres = lambda marks: {k: [bx + bw / 2, by + bh / 2] for k, (bx, by, bw, bh) in marks.items()}
+    return canvas, centres(pieces), centres(targets)
+
+
+def hatch_board(page):
+    """The letter board as :func:`cv.hatch` draws it (hatched strokes bright, the striped backdrop dark) with the
+    same red numbered drop targets as :func:`anchors` and no pieces, so a model reads faint letters as solid ones.
+    None outside the letter family or when its geometry is not found."""
+    found = _marked(page, ("letter",))
+    if not found:
+        return None
+    canvas, _, targets = found
+    board = cv.hatch(canvas).convert("RGB")
+    _draw(board, targets, (220, 30, 30))
+    return board
+
+
+def _marked(page, handlers=("spiral", "pattern", "letter")):
     handler = (vision.route(page.get("prompt") or "") or {}).get("handler")
-    if handler not in ("spiral", "pattern") or not page.get("canvas"):
+    if handler not in handlers or not page.get("canvas"):
         return None
     x, y, w, h = page["canvas"]
     canvas = view(page).crop((x, y, x + w, y + h)).convert("RGB")
     found = _layout(canvas, handler)
     if not found:
         return None
-    pieces = {chr(65 + i): box for i, box in enumerate(found[0])}
-    targets = {str(i + 1): box for i, box in enumerate(found[1])}
-    draw, font = ImageDraw.Draw(canvas), ImageFont.load_default(size=14)
-    for marks, colour in ((targets, (220, 30, 30)), (pieces, (30, 90, 230))):
-        for name, (bx, by, bw, bh) in marks.items():
-            draw.rectangle([bx, by, bx + bw, by + bh], outline=colour, width=2)
-            draw.rectangle([bx, by, bx + draw.textlength(name, font=font) + 6, by + 17], fill=colour)
-            draw.text((bx + 3, by), name, fill=(255, 255, 255), font=font)
-    centres = lambda marks: {k: [bx + bw / 2, by + bh / 2] for k, (bx, by, bw, bh) in marks.items()}
-    return canvas, centres(pieces), centres(targets)
+    return canvas, {chr(65 + i): box for i, box in enumerate(found[0])}, {str(i + 1): box for i, box in enumerate(found[1])}
+
+
+def _draw(img, marks, colour):
+    draw, font = ImageDraw.Draw(img), ImageFont.load_default(size=14)
+    for name, (bx, by, bw, bh) in marks.items():
+        draw.rectangle([bx, by, bx + bw, by + bh], outline=colour, width=2)
+        draw.rectangle([bx, by, bx + draw.textlength(name, font=font) + 6, by + 17], fill=colour)
+        draw.text((bx + 3, by), name, fill=(255, 255, 255), font=font)
 
 
 def pattern(page, family, flat=20):
