@@ -167,6 +167,13 @@ knows, so the page cannot tell it is watched. Network capture carries bodies, ti
 each response set (names, not values); the repeater resends any captured request from the tab's own origin;
 DevTools exports HAR and names the API paths and source maps the page's scripts reference.
 
+**After an action.** Hutch returns once the page has had 400 ms with no DOM change and no network event,
+counted from the end of the action, and no request younger than 1.5 s is still open. A slow answer or a
+debounced search lands in the state you get back, and a long poll does not hold it. A click that changed
+nothing returns after 150 ms. `HUTCH_SETTLE=full` restores the older, fixed wait. `hutch_interact` takes
+`steps`, up to 8 actions in one call: it checks every ref first and stops at the first error, URL change,
+new tab, dialog or challenge.
+
 **Explorer.** `hutch_explore` maps the app on the active tab like a tester: every control clicked, every
 field filled with a marker, every write held and classified before it may leave. `writes="none"` (default)
 refuses them all; `writes="own"` lets your own creates and updates through but still blocks deletes,

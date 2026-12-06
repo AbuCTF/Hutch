@@ -28,6 +28,8 @@ STATE_MAX = 30_000  # chars of page state after an action; a big app's diff can 
 EFFECTS_MAX = 4_000
 _LISTED_REQUESTS = frozenset({"document", "xhr", "fetch", "websocket", "eventsource"})
 _KEPT_CALLS = 32
+_STEPS_MAX = 8
+_STEP_STOPS = ("dialog", "popup", "download", "filechooser")
 _CALL_ID = {"type": "string", "description": "Optional id for this call. Sending the same id again returns the first call's result without acting twice (a retry after a timeout or a dropped connection), and waits for it while it still runs."}
 
 
@@ -387,7 +389,10 @@ def create_mcp_server():
                     "press, select, hover, scroll, dblclick, check, uncheck, "
                     "right_click, tap, focus, upload (set files on a file input: value is a "
                     "comma-separated list of absolute paths). Target by ref from hutch_observe, "
-                    "CSS selector or element index. Returns page state after action."
+                    "CSS selector or element index. Returns page state after action. "
+                    f"steps runs up to {_STEPS_MAX} actions in order in one call (fill a form, then submit): "
+                    "every ref is checked first, and it stops at the first error, URL change, new tab, dialog "
+                    "or challenge, then returns what each step did and the state after the last one."
                 ),
                 inputSchema={
                     "type": "object",
@@ -414,8 +419,26 @@ def create_mcp_server():
                         },
                         "amount": {"type": "integer", "default": 500, "description": "Scroll pixels"},
                         "timeout": {"type": "integer", "default": 5000, "description": "Wait timeout after click"},
+                        "steps": {
+                            "type": "array",
+                            "maxItems": _STEPS_MAX,
+                            "description": "Several actions in order instead of one; each takes the same fields",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "action": {"type": "string"},
+                                    "selector": {"type": "string"},
+                                    "value": {"type": "string"},
+                                    "press_enter": {"type": "boolean"},
+                                    "delay": {"type": "integer"},
+                                    "direction": {"type": "string"},
+                                    "amount": {"type": "integer"},
+                                },
+                                "required": ["action"],
+                            },
+                        },
                     },
-                    "required": ["session", "action"],
+                    "required": ["session"],
                 },
             ),
             # 5. screenshot
@@ -956,6 +979,132 @@ def create_mcp_server():
         return [TextContent(type="text", text=secrets.redact(c.text, masked)) if c.type == "text" else c
                 for c in result]
 
+    async def _interact(session, arguments):
+        """One hutch_interact action: the page state after it, or text."""
+        action = arguments.get("action")
+        selector = arguments.get("selector", "")
+
+        # resolve element index to selector via observe
+        if selector and selector.isdigit():
+            idx = int(selector)
+            elements = await session.observe()
+            match = [e for e in elements if e.get("idx") == idx]
+            if match:
+                selector = match[0].get("selector", selector)
+            else:
+                return f"error: element index {idx} not found (page has {len(elements)} elements)"
+
+        if action == "click":
+            return await session.click(
+                selector,
+                wait_after=arguments.get("wait_after", "networkidle"),
+                timeout=arguments.get("timeout", 5000),
+            )
+
+        if action == "fill":
+            value = arguments.get("value", "")
+            return await session.fill(
+                selector, value,
+                press_enter=arguments.get("press_enter", False),
+            )
+
+        if action == "type":
+            value = arguments.get("value", "")
+            return await session.type_text(
+                selector, value,
+                delay=arguments.get("delay", 50),
+            )
+
+        if action == "press":
+            key = arguments.get("value", "Enter")
+            return await session.press(selector, key)
+
+        if action == "select":
+            value = arguments.get("value", "")
+            return await session.select_option(selector, value)
+
+        if action == "upload":
+            files = [f.strip() for f in arguments.get("value", "").split(",") if f.strip()]
+            await session.set_input_files(selector, files)
+            return _json(await _page_state(session))
+
+        if action == "hover":
+            return await session.hover(selector)
+
+        if action == "scroll":
+            return await session.scroll(
+                direction=arguments.get("direction", "down"),
+                amount=arguments.get("amount", 500),
+                selector=selector if selector else None,
+            )
+
+        if action == "dblclick":
+            return await session.dblclick(
+                selector,
+                wait_after=arguments.get("wait_after", "networkidle"),
+                timeout=arguments.get("timeout", 5000),
+            )
+
+        if action == "check":
+            return await session.check(selector)
+
+        if action == "uncheck":
+            return await session.uncheck(selector)
+
+        if action == "right_click":
+            return await session.right_click(selector)
+
+        if action == "tap":
+            return await session.tap(selector)
+
+        if action == "focus":
+            await session.focus(selector)
+            state = await _page_state(session)
+            return _json({"focused": selector, **state})
+
+        return f"error: unknown action '{action}'"
+
+    async def _steps(session, steps):
+        """Run actions in order, stopping where the page moved on under the remaining ones."""
+        if len(steps) > _STEPS_MAX:
+            return f"error: at most {_STEPS_MAX} steps in one call"
+        stale = await session.missing_refs([step.get("selector") or "" for step in steps])
+        if stale:
+            return f"error: no element for {', '.join(stale)} on the page now; nothing was done, observe again"
+        lines, result = [], None
+        for i, step in enumerate(steps, 1):
+            label = f"{i}. {step.get('action')} {step.get('selector') or ''}".rstrip()
+            try:
+                with session.brisk() if i < len(steps) else contextlib.nullcontext():
+                    out = await _interact(session, step)
+            except Exception as e:
+                lines.append(f"{label}: error: {e}")
+                break
+            if isinstance(out, str):
+                lines.append(f"{label}: {out if out.startswith('error') else 'done'}")
+                if out.startswith("error"):
+                    break
+                result = None
+                continue
+            result = out
+            effects = out.get("effects") or {}
+            done = _effects_text(effects).split("\n")
+            lines.append(f"{label}: " + "; ".join(done)[:600] if i < len(steps) else f"{label}: done")
+            page = effects.get("page") or {}
+            why = ("the URL changed" if (page.get("before") or {}).get("url") != (page.get("after") or {}).get("url")
+                   else "a tab opened" if (effects.get("tabs") or {}).get("opened")
+                   else f"a challenge came up ({effects['challenge'].get('kind')})" if effects.get("challenge")
+                   else next((f"a {e['type']} came up" for e in effects.get("events") or []
+                              if e.get("type") in _STEP_STOPS), None))
+            if i < len(steps) and not why:
+                kind = await session.blocking_challenge()
+                why = f"a challenge came up ({kind})" if kind else None
+            if why and i < len(steps):
+                lines.append(f"stopped before step {i + 1}: {why}")
+                break
+        tail = _state(result) if result is not None else _json(await _page_state(session))
+        return "steps:\n" + "\n".join(lines) + "\n" + tail
+
     async def _dispatch(name: str, arguments: dict):
         from mcp.types import ImageContent, TextContent
 
@@ -1096,103 +1245,12 @@ def create_mcp_server():
         # ------ hutch_interact
         if name == "hutch_interact":
             session = await _get_session(arguments["session"])
-            action = arguments["action"]
-            selector = arguments.get("selector", "")
-
-            # resolve element index to selector via observe
-            if selector and selector.isdigit():
-                idx = int(selector)
-                elements = await session.observe()
-                match = [e for e in elements if e.get("idx") == idx]
-                if match:
-                    selector = match[0].get("selector", selector)
-                else:
-                    return [TextContent(
-                        type="text",
-                        text=f"error: element index {idx} not found (page has {len(elements)} elements)",
-                    )]
-
-            if action == "click":
-                result = await session.click(
-                    selector,
-                    wait_after=arguments.get("wait_after", "networkidle"),
-                    timeout=arguments.get("timeout", 5000),
-                )
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "fill":
-                value = arguments.get("value", "")
-                result = await session.fill(
-                    selector, value,
-                    press_enter=arguments.get("press_enter", False),
-                )
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "type":
-                value = arguments.get("value", "")
-                result = await session.type_text(
-                    selector, value,
-                    delay=arguments.get("delay", 50),
-                )
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "press":
-                key = arguments.get("value", "Enter")
-                result = await session.press(selector, key)
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "select":
-                value = arguments.get("value", "")
-                result = await session.select_option(selector, value)
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "upload":
-                files = [f.strip() for f in arguments.get("value", "").split(",") if f.strip()]
-                await session.set_input_files(selector, files)
-                return [TextContent(type="text", text=_json(await _page_state(session)))]
-
-            if action == "hover":
-                result = await session.hover(selector)
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "scroll":
-                result = await session.scroll(
-                    direction=arguments.get("direction", "down"),
-                    amount=arguments.get("amount", 500),
-                    selector=selector if selector else None,
-                )
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "dblclick":
-                result = await session.dblclick(
-                    selector,
-                    wait_after=arguments.get("wait_after", "networkidle"),
-                    timeout=arguments.get("timeout", 5000),
-                )
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "check":
-                result = await session.check(selector)
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "uncheck":
-                result = await session.uncheck(selector)
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "right_click":
-                result = await session.right_click(selector)
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "tap":
-                result = await session.tap(selector)
-                return [TextContent(type="text", text=_state(result))]
-
-            if action == "focus":
-                await session.focus(selector)
-                state = await _page_state(session)
-                return [TextContent(type="text", text=_json({"focused": selector, **state}))]
-
-            return [TextContent(type="text", text=f"error: unknown action '{action}'")]
+            if arguments.get("steps"):
+                return [TextContent(type="text", text=await _steps(session, arguments["steps"]))]
+            if not arguments.get("action"):
+                return [TextContent(type="text", text="error: give an action, or steps")]
+            out = await _interact(session, arguments)
+            return [TextContent(type="text", text=out if isinstance(out, str) else _state(out))]
 
         # ------ hutch_screenshot
         if name == "hutch_screenshot":

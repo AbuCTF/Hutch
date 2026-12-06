@@ -147,6 +147,12 @@ _MANY_TABS = 15       # more open tabs than this make an attach slow; say so
 _QUIET_MAX = 10_000   # ms; a page holding a connection open (a listen channel, a chat widget) never goes quiet
 _DOM_QUIET_MS = 400
 _DOM_QUIET_MAX = 2_000
+_SETTLE_QUIET = 0.4       # s with no DOM change and no network event, once the action stirred the page
+_SETTLE_QUIET_IDLE = 0.15  # s after an action that changed nothing and sent nothing
+_SETTLE_CAP = 2.0
+_SETTLE_NAV_CAP = 5.0      # s once a document is loading
+_NAV_KINDS = frozenset({"goto", "reload", "back", "forward", "set_content"})
+_CLICK_KINDS = frozenset({"click", "dblclick", "tap", "frame_click", "right_click"})
 _EFFECT_LIST_MAX = 50
 _EFFECT_DOM_MAX = 30_000
 _HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 window
@@ -160,9 +166,11 @@ _DOM_QUIET_ARM_JS = """() => {
     const old = globalThis[key];
     if (old && old.observer) old.observer.disconnect();
     const state = {last: performance.now()};
+    state.armed = state.last;
     state.observer = new MutationObserver(() => { state.last = performance.now(); });
     state.observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
     globalThis[key] = state;
+    return old && old.observer ? state.last - old.last : -1;
 }"""
 
 
@@ -188,6 +196,19 @@ _DOM_QUIET_WAIT_JS = """async ({quiet, limit}) => {
     state.observer.disconnect();
     delete globalThis[key];
     return false;
+}"""
+
+
+_SETTLE_PROBE_JS = """() => {
+    const key = Symbol.for("hutch.domQuiet");
+    let state = globalThis[key];
+    if (!state) {
+        state = {last: performance.now(), armed: -1};
+        state.observer = new MutationObserver(() => { state.last = performance.now(); });
+        state.observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+        globalThis[key] = state;
+    }
+    return [document.readyState, performance.now() - state.last, state.last > state.armed];
 }"""
 
 
@@ -458,6 +479,14 @@ def _host_in_allowlist(host, allow):
     return False
 
 
+async def _quietly(awaitable, default):
+    """``awaitable``'s result, or ``default`` when it raises."""
+    try:
+        return await awaitable
+    except Exception:
+        return default
+
+
 def _ref(selector):
     """Accept aria snapshot refs (e12, f1e3) anywhere a selector is expected."""
     if isinstance(selector, str) and _REF_RE.match(selector):
@@ -702,6 +731,7 @@ class Session:
         self._target_jobs = weakref.WeakKeyDictionary()
         self._watched = weakref.WeakSet()
         self._seen = weakref.WeakKeyDictionary()
+        self._brisk = False
         self._masked = set()
         self.last_explore = None
         self._front = None
@@ -1739,17 +1769,18 @@ class Session:
     async def _effect_start(self, kind, page, target=None):
         if self._blocked:
             self._require_active()
-        cookies = await self._effect_cookies()
-        storage = await self.storage() if self.effects == "full" else None
+        idle = await _quietly(page.evaluate(_DOM_QUIET_ARM_JS), -1)
+        seen = self._seen.get(page)
+        reuse = (self.effects != "full" and seen is not None and seen[0] == page.url
+                 and idle / 1000 > time.monotonic() - seen[2] + 0.02)
+        cookies, storage, before_title, before_dom = await asyncio.gather(
+            self._effect_cookies(),
+            self.storage() if self.effects == "full" else asyncio.sleep(0),
+            _quietly(page.title(), ""),
+            self._remember_masked(page) if reuse else _quietly(self._aria(page), None))
+        if reuse:
+            before_dom = seen[1]
         tabs = await self._effect_tabs()
-        before_title = ""
-        with contextlib.suppress(Exception):
-            before_title = await page.title()
-        before_dom = None
-        with contextlib.suppress(Exception):
-            before_dom = await self._aria(page)
-        with contextlib.suppress(Exception):
-            await page.evaluate(_DOM_QUIET_ARM_JS)
         return {
             "kind": kind,
             "target": target,
@@ -1768,7 +1799,13 @@ class Session:
     async def _effect_result(self, before, *, wait_after="networkidle", timeout=_DOM_QUIET_MAX,
                              timeout_note=False):
         settle_page = before["page"] if not before["page"].is_closed() else self._active_page()
-        settle = await self._effect_settle(settle_page, wait_after, timeout)
+        host = urllib.parse.urlsplit(settle_page.url).hostname
+        careful = (timeout_note or os.environ.get("HUTCH_SETTLE") == "full" or wait_after not in ("networkidle", None)
+                   or self._hosts.get(host, 0) >= before["started"])
+        if careful:
+            settle = await self._effect_settle(settle_page, wait_after, timeout)
+        else:
+            settle = await self._quick_settle(settle_page, wait_after, before)
         await asyncio.sleep(0)
         challenge = await self._intercept_challenge() if self.auto_clear else None
         if challenge and challenge["status"] != "blocked":
@@ -1819,24 +1856,83 @@ class Session:
             "reason": ", ".join(reasons) if reasons else None,
         }
 
+    async def _quick_settle(self, page, wait_after, before):
+        """Wait until nothing has changed in the DOM or on the network for ``_SETTLE_QUIET``, with no request
+        younger than 1.5 s still open (a long poll ages out). Quiet counts from the last change the action caused,
+        or from its end when it caused none, since a debounce stays silent. A click that changed nothing and sent
+        nothing, or any step inside ``brisk()``, needs only ``_SETTLE_QUIET_IDLE``."""
+        started = time.monotonic()
+        since = before["started"]
+        cap = _SETTLE_NAV_CAP if before["kind"] in _NAV_KINDS else _SETTLE_CAP
+        brief = before["kind"] in _CLICK_KINDS
+        net = self.context if wait_after and self.context else None
+        dom_ok = net_ok = False
+        error = None
+        while True:
+            try:
+                ready, idle, stirred = await page.evaluate(_SETTLE_PROBE_JS)
+                error = None
+            except Exception as exc:
+                ready, idle, stirred, error = "loading", 0, True, f"dom_quiet_error: {type(exc).__name__}"
+                if page.is_closed():
+                    break
+            elapsed = time.monotonic() - started
+            if ready == "loading":
+                cap = max(cap, _SETTLE_NAV_CAP)
+            sent = net is not None and net.last_activity >= since
+            need = _SETTLE_QUIET_IDLE if (brief or self._brisk) and not (stirred or sent) else _SETTLE_QUIET
+            quiet = idle / 1000 if stirred else min(idle / 1000, elapsed)
+            dom_ok = ready != "loading" and quiet >= need
+            net_ok = net is None or (not net.busy() and (time.time() - net.last_activity if sent else elapsed) >= need)
+            if (dom_ok and net_ok) or elapsed >= cap:
+                break
+            await asyncio.sleep(max(0.02, min(0.1, need - quiet)) if not dom_ok and ready != "loading" else 0.03)
+        reasons = [error] if error else []
+        if not error and not dom_ok:
+            reasons.append("dom_quiet_timeout")
+        if not net_ok and not page.is_closed():
+            reasons.append("network_idle_timeout")
+        return {
+            "network_idle": net_ok if net else None,
+            "dom_quiet": dom_ok,
+            "waited_ms": round((time.monotonic() - started) * 1000),
+            "timed_out": any(reason.endswith("_timeout") for reason in reasons),
+            "reason": ", ".join(reasons) if reasons else None,
+        }
+
+    @contextlib.contextmanager
+    def brisk(self):
+        """Settle actions briefly when they stir nothing, for steps another action follows at once."""
+        self._brisk = True
+        try:
+            yield
+        finally:
+            self._brisk = False
+
+    async def blocking_challenge(self):
+        """The kind of challenge holding the active tab right now, or None."""
+        page = self._active_page()
+        if not page:
+            return None
+        surf = _challenge.surface(page)
+        try:
+            return await _challenge.blocking(surf)
+        except (*_driver.ERRORS, RuntimeError):
+            return None
+        finally:
+            await surf.close()
+
     async def _intercept_challenge(self):
         """Clear a challenge the last action brought up, so the caller only sees the outcome.
 
         What clear_challenge cannot clear, or a program that forbids bypass, pauses the session for a
         person and comes back as status "blocked"; actions then raise ChallengeBlocked until it resumes.
         """
-        page = self._active_page()
-        if self._intercepting or not page:
+        if self._intercepting or not self._active_page():
             return None
         self._intercepting = True
         try:
-            surf = _challenge.surface(page)
-            try:
-                kind = await _challenge.blocking(surf)
-            except (*_driver.ERRORS, RuntimeError):
-                kind = None
-            finally:
-                await surf.close()
+            kind = await self.blocking_challenge()
             if not kind:
                 return None
             self.events.emit("challenge", status="detected", kind=kind)
@@ -1886,10 +1982,10 @@ class Session:
         events = self.events.since(before["event_cursor"], {"dialog", "download", "filechooser", "popup"})
         after_tabs = await self._effect_tabs()
         before_tabs = before["tabs"]
-        cookies = _cookie_changes(before["cookies"], await self._effect_cookies())
-        storage = None
-        if self.effects == "full":
-            storage = _storage_changes(before["storage"], await self.storage())
+        after_cookies, after_storage = await asyncio.gather(
+            self._effect_cookies(), self.storage() if self.effects == "full" else asyncio.sleep(0))
+        cookies = _cookie_changes(before["cookies"], after_cookies)
+        storage = _storage_changes(before["storage"], after_storage) if self.effects == "full" else None
         request_items, requests_truncated = _effect_list(requests)
         failed_items, failed_truncated = _effect_list(failed)
         script_items, scripts_truncated = _effect_list(scripts)
@@ -2031,6 +2127,13 @@ class Session:
         else:
             await self._coord_click(page, ref, loc)
         return await self._effect_result(before, wait_after=wait_after, timeout=timeout)
+
+    async def missing_refs(self, selectors):
+        """Refs among ``selectors`` that match no element on the active tab."""
+        page = self._require_page()
+        refs = [s for s in selectors if isinstance(s, str) and _REF_RE.match(s)]
+        counts = await asyncio.gather(*(_quietly(page.locator(_ref(r)).count(), 0) for r in refs))
+        return [r for r, n in zip(refs, counts) if not n]
 
     async def _clickable(self, page, ref):
         """Whether a click would actually land on ``ref`` (an sr-only control reads as visible but is not)."""
@@ -2538,24 +2641,22 @@ class Session:
         if not page:
             raise self._detached_error()
         self._last_activity = time.time()
-        dom = None
-        try:
-            dom = await self._aria(page)
-        except Exception:
-            pass
+        taken = time.monotonic()
+        dom, title = await asyncio.gather(_quietly(self._aria(page), None), page.title())
         url = page.url
         self._last_url = url
         return {
             "url": url,
-            "title": await page.title(),
+            "title": title,
             "dom": dom,
-            "changes": self._delta(page, url, dom) if dom is not None else None,
+            "changes": self._delta(page, url, dom, taken) if dom is not None else None,
         }
 
-    def _delta(self, page, url, snap):
-        """What changed since the agent last saw this tab; None after a navigation or first look."""
+    def _delta(self, page, url, snap, taken):
+        """What changed since the agent last saw this tab; None after a navigation or first look. ``taken`` is
+        when the snapshot began, so a change that landed while it was read never counts as seen."""
         prev = self._seen.get(page)
-        self._seen[page] = (url, snap)
+        self._seen[page] = (url, snap, taken)
         if not prev or prev[0] != url:
             return None
         return _snapshot.diff(prev[1], snap)
@@ -2571,8 +2672,9 @@ class Session:
         if selector:
             snap = await self._aria(page, page.locator(_ref(selector)))
         else:
+            taken = time.monotonic()
             snap = await self._aria(page)
-            delta = self._delta(page, page.url, snap)
+            delta = self._delta(page, page.url, snap, taken)
             if diff and delta is not None:
                 return delta or "no changes"
         return await self._name_unnamed(page, _snapshot.interactive(snap)) if interactive else snap
@@ -2600,14 +2702,11 @@ class Session:
     async def _name_unnamed(self, page, listing):
         """Give icon-and-text buttons and links the visible text the accessibility name missed."""
         lines = listing.splitlines()
-        for i, line in enumerate(lines):
-            m = _UNNAMED.match(line)
-            if not m or i > 400:
-                continue
-            try:
-                text = " ".join((await page.locator(f"aria-ref={m['ref']}").inner_text(timeout=800)).split())
-            except Exception:
-                continue
+        hits = [(i, m) for i, m in enumerate(map(_UNNAMED.match, lines[:401])) if m]
+        texts = await asyncio.gather(*(_quietly(page.locator(f"aria-ref={m['ref']}").inner_text(timeout=800), "")
+                                       for _, m in hits))
+        for (i, m), text in zip(hits, texts):
+            text = " ".join(text.split())
             if text:
                 lines[i] = f'- {m["role"]} "{text[:80]}" [ref={m["ref"]}]{m["rest"].split(" near ", 1)[0]}'
         return self.redact("\n".join(lines))

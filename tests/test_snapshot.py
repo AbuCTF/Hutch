@@ -24,6 +24,8 @@ _PAGE = b"""<title>shop</title><h1>Shop</h1>
 <nav><a href="/next">Next page</a></nav>
 <label>Email <input id=email></label>
 <button id=save onclick="msg.textContent='Saved!'">Save</button>
+<button id=wall onclick="document.title='Just a moment...'">Wall</button>
+<button id=count onclick="hits.textContent = String(Number(hits.textContent) + 1)">Count</button><p id=hits>0</p>
 <p id=msg>idle</p>
 <p>static text one</p><p>static text two</p>
 <div style="height:1500px"></div>
@@ -140,4 +142,23 @@ async def test_mcp_actions_return_changes_and_annotations(base, site):
         assert "textbox" in res.content[0].text and "static text" not in res.content[0].text
         res = await client.call_tool("hutch_screenshot", {"session": "m", "annotate": True})
         assert res.content[0].type == "image" and '"Save"' in res.content[1].text
+        res = await client.call_tool("hutch_interact", {"session": "m", "steps": [
+            {"action": "fill", "selector": "#email", "value": "a@b.c"},
+            {"action": "fill", "selector": "e9999", "value": "x"}]})
+        assert "e9999" in res.content[0].text and "nothing was done" in res.content[0].text
+        res = await client.call_tool("hutch_interact", {"session": "m", "steps": [
+            {"action": "fill", "selector": "#email", "value": "a@b.c"},
+            {"action": "click", "selector": "text=Next page"},
+            {"action": "click", "selector": "#save"}]})
+        text = res.content[0].text
+        assert text.startswith("steps:\n1. fill #email: effects:")
+        assert "stopped before step 3: the URL changed" in text and "/next" in text
+        await client.call_tool("hutch_navigate", {"session": "m", "url": site})
+        res = await client.call_tool("hutch_interact", {"session": "m", "steps": [
+            {"action": "click", "selector": "#count"},
+            {"action": "click", "selector": "#wall"},
+            {"action": "click", "selector": "#count"}]})
+        assert "stopped before step 3: a challenge came up (interstitial)" in res.content[0].text
+        res = await client.call_tool("hutch_observe", {"session": "m", "selector": "#hits"})
+        assert '"1"' in res.content[0].text or " 1" in res.content[0].text
         await client.call_tool("hutch_sessions", {"action": "close", "name": "m"})

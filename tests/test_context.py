@@ -255,3 +255,22 @@ class TestContextIntegration:
 
         errs = s.context.errors.all()
         assert any("hutch-uncaught" in e.message for e in errs)
+
+
+class _Request:
+    def __init__(self, url, resource_type):
+        self.url, self.resource_type, self.method, self.headers = url, resource_type, "GET", {}
+        self.post_data, self.failure = None, "net::ERR_ABORTED"
+
+
+def test_busy_counts_young_open_requests_and_lets_long_lived_ones_age_out(ctx):
+    fetch, beacon, poll = _Request("https://a.test/api", "fetch"), _Request("https://a.test/px", "ping"), \
+        _Request("https://a.test/poll", "xhr")
+    for request in (fetch, beacon, poll):
+        ctx._on_request(request)
+    assert ctx.busy() == 2
+    ctx._open[poll] -= 5
+    assert ctx.busy() == 1
+    ctx._on_request_failed(fetch)
+    assert ctx.busy() == 0
+    assert ctx.last_activity > 0

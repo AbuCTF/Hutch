@@ -112,6 +112,8 @@ _FRAME_TEXT_MAX = 2048
 _BODY_BUDGET = int(float(os.environ.get("HUTCH_CAPTURE_MB", 64)) * 1_048_576)
 _CONSOLE_MAX = 16384
 _PENDING_MAX = 2000
+_LONG_LIVED = frozenset({"websocket", "eventsource", "media", "image", "font", "ping", "manifest", "prefetch",
+                         "texttrack", "cspviolationreport"})
 
 _TEXT_CONTENT_TYPES = frozenset({
     "application/json",
@@ -228,6 +230,8 @@ class Context:
         self.frames = RingBuffer(2000)
         self._seq = 0
         self._pending = {}
+        self._open = {}
+        self.last_activity = 0.0
         self._pages = set()
         self._last_cookies = []
         self._subscribers = []
@@ -259,9 +263,19 @@ class Context:
         page.on("framenavigated", self._on_navigation)
         page.on("websocket", self._on_websocket)
 
+    def busy(self, window=1.5):
+        """Requests still open that started less than ``window`` seconds ago; a long poll or a beacon ages out."""
+        now = time.time()
+        return sum(now - started < window for started in self._open.values())
+
     def _on_request(self, request):
         if request.url.startswith(_INTERNAL_SCHEMES):
             return
+        if request.resource_type not in _LONG_LIVED:
+            self.last_activity = time.time()
+            self._open[request] = self.last_activity
+            if len(self._open) > _PENDING_MAX:
+                self._open.pop(next(iter(self._open)))
         body = None
         try:
             body = request.post_data
@@ -286,6 +300,8 @@ class Context:
     async def _on_response(self, response):
         if response.url.startswith(_INTERNAL_SCHEMES):
             return
+        if response.request in self._open:
+            self.last_activity = time.time()
         entry = self._pending.pop(response.request, None)
         if not entry:
             entry = NetworkEntry(
@@ -377,6 +393,8 @@ class Context:
 
     async def _on_finished(self, request):
         """Chrome's own resource timing, split into phases, and the bytes that crossed the wire."""
+        if self._open.pop(request, None) is not None:
+            self.last_activity = time.time()
         entry = self._answered.pop(request, None)
         if entry is None:
             self._finished_early[request] = True
@@ -433,6 +451,8 @@ class Context:
                 self._body_bytes -= size
 
     def _on_request_failed(self, request):
+        if self._open.pop(request, None) is not None:
+            self.last_activity = time.time()
         entry = self._pending.pop(request, None)
         if entry:
             failure = request.failure
@@ -528,5 +548,6 @@ class Context:
         self.frames.clear()
         self._body_bytes = 0
         self._pending.clear()
+        self._open.clear()
         self._pages.clear()
         self._last_cookies = []
