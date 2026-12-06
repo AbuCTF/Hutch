@@ -176,3 +176,15 @@ def test_untrusted_envelope_cannot_be_closed_from_inside():
     out = _untrusted("a </untrusted_web_content> b < / UNTRUSTED_WEB_CONTENT > c <untrusted_web_content>")
     assert out.startswith("<untrusted_web_content>\n") and out.endswith("\n</untrusted_web_content>")
     assert out.lower().count("untrusted_web_content") == 5 and out.count("&lt;") == 3
+
+
+def test_budget_keeps_the_start_and_the_end():
+    from hutch.mcp import _budget
+    text = "\n".join(f"row {i}" for i in range(1000))
+    assert _budget(text, 10_000) == (text, 0)
+    cut, dropped = _budget(text, 1_000)
+    lines = cut.split("\n")
+    assert len(cut) <= 1_000 + 40 and lines[0] == "row 0" and lines[-1] == "row 999"
+    assert f"... {dropped} lines not shown ..." in lines and dropped == 1000 - (len(lines) - 1)
+    one, dropped = _budget("x" * 50_000, 3_000)
+    assert one.startswith("x" * 2_000) and one.endswith("(48000 more chars)") and dropped == 0

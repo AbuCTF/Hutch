@@ -54,6 +54,35 @@ def _untrusted(text, inline=False):
     return f"<untrusted_web_content>{sep}{text}{sep}</untrusted_web_content>"
 
 
+def _budget(text, limit):
+    """Cut text to about limit chars by dropping lines from the middle, so the end of the page survives too:
+    dialogs, toasts and cookie banners are usually appended last. Returns the text and the lines dropped."""
+    if len(text) <= limit:
+        return text, 0
+    most = limit * 2 // 3
+    lines = [line if len(line) <= most else f"{line[:most]} ... ({len(line) - most} more chars)"
+             for line in text.split("\n")]
+    head, tail, size = [], [], 0
+    for line in lines:
+        if size + len(line) + 1 > most + 40:
+            break
+        head.append(line)
+        size += len(line) + 1
+    for line in reversed(lines[len(head):]):
+        if size + len(line) + 1 > limit:
+            break
+        tail.append(line)
+        size += len(line) + 1
+    dropped = len(lines) - len(head) - len(tail)
+    gap = [f"... {dropped} lines not shown ..."] if dropped else []
+    return "\n".join(head + gap + tail[::-1]), dropped
+
+
+def _more(dropped):
+    return (f"\n{dropped} lines in the middle of the page were not shown; read a part with hutch_observe "
+            "selector=<ref or css>, or save the page with hutch_content path=<file>") if dropped else ""
+
+
 def _effects_text(effects):
     """What an action did, one line per thing that happened; empty parts are left out."""
     settle = effects.get("settle") or {}
@@ -201,14 +230,8 @@ def create_mcp_server():
             body = "\n" + result["dom"] if result.get("dom") else ""
         effects = result.get("effects")
         effects_text = "\n" + _effects_text(effects) if effects else ""
-        body_limit = max(1_000, STATE_MAX - len(head) - len(effects_text))
-        hint = ""
-        if len(body) > body_limit:
-            cut = body[:body_limit].rsplit("\n", 1)[0]
-            hint = (f"\n... {body.count(chr(10)) - cut.count(chr(10))} more lines not shown; read a part "
-                    "with hutch_observe selector=<ref or css>, or save the page with hutch_content path=<file>")
-            body = cut
-        return _untrusted(head + body + effects_text) + hint + note
+        body, dropped = _budget(body, max(1_000, STATE_MAX - len(head) - len(effects_text)))
+        return _untrusted(head + body + effects_text) + _more(dropped) + note
 
     def _json(obj) -> str:
         return json.dumps(obj, indent=2, default=_serialize)
@@ -1247,7 +1270,9 @@ def create_mcp_server():
                     interactive=arguments.get("filter") == "interactive",
                     diff=bool(arguments.get("diff")))
                 state = await _page_state(session)
-                return [TextContent(type="text", text=_untrusted(f"{state['url']} — {state['title']}\n{snap}"))]
+                snap, dropped = _budget(snap or "", STATE_MAX)
+                return [TextContent(type="text",
+                                    text=_untrusted(f"{state['url']} — {state['title']}\n{snap}") + _more(dropped))]
             elements = await session.observe()
             state = await _page_state(session)
             return [TextContent(type="text", text=_untrusted(_json({

@@ -174,7 +174,8 @@ counted from the end of the action, and no request younger than 1.5 s is still o
 debounced search lands in the state you get back, and a long poll does not hold it. A click that changed
 nothing returns after 150 ms. `HUTCH_SETTLE=full` restores the older, fixed wait. `hutch_interact` takes
 `steps`, up to 8 actions in one call: it checks every ref first and stops at the first error, URL change,
-new tab, dialog or challenge.
+new tab, dialog or challenge. A state or observe output over 30k characters loses lines from its middle,
+not its end, so a dialog or banner appended last still shows.
 
 **Page text is marked as untrusted.** The page state after an action, observe output, `hutch_content` text,
 the annotated-screenshot legend and step results come back inside `<untrusted_web_content>` tags. The page

@@ -110,7 +110,11 @@ async def test_mcp_cuts_a_big_page_state_and_saves_content_whole(tmp_path):
         await client.call_tool("hutch_call", {"session": "big", "command": "set_content", "args": {"html": grow}})
         res = await client.call_tool("hutch_interact", {"session": "big", "action": "click", "selector": "button"})
         text = res.content[0].text
-        assert len(text) < 31_000 and "more lines not shown" in text and "line 2999" not in text, text[-300:]
+        assert len(text) < 31_000 and "lines in the middle of the page were not shown" in text, text[-300:]
+        assert "line 0" in text and "line 2999" in text and "line 1500" not in text
+        res = await client.call_tool("hutch_observe", {"session": "big"})
+        text = res.content[0].text
+        assert len(text) < 31_000 and "line 2999" in text and "line 1500" not in text
         saved = tmp_path / "page.txt"
         res = await client.call_tool("hutch_content", {"session": "big", "path": str(saved)})
         assert json.loads(res.content[0].text)["path"] == str(saved)
