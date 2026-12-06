@@ -302,7 +302,9 @@ def _hatch(page):
 
 
 def _raw(page):
-    """The local handler's pick whatever its confidence, or None: what a solver's answer is checked against."""
+    """The local handler's answer below its trust threshold, or None when it does not answer: what a solver's answer
+    is checked against. The letter handler answers only when both towers read the same A-E letter and pick the same
+    target (always with confidence 0), so a page whose towers split carries no local pick and goes unchecked."""
     try:
         from hutch.vision import skills
     except ImportError:

@@ -1002,7 +1002,7 @@ def create_mcp_server():
             result = await _dispatch(name, arguments)
         except Exception as e:
             log.exception("tool %s failed", name)
-            result = [TextContent(type="text", text=f"error: {e}")]
+            result = [TextContent(type="text", text="error: " + _untrusted(str(e), inline=True))]
         sname = arguments.get("session") or (arguments.get("name") if name == "hutch_sessions" else None)
         trailer = _new_events(sname) if sname and name != "hutch_events" else None
         if trailer:
@@ -1114,7 +1114,7 @@ def create_mcp_server():
                 with session.brisk() if i < len(steps) else contextlib.nullcontext():
                     out = await _interact(session, step)
             except Exception as e:
-                stop = f"\n{label}: error: {e}"
+                stop = f"\n{label}: error: " + _untrusted(str(e), inline=True)
                 break
             if isinstance(out, str):
                 if out.startswith("error"):

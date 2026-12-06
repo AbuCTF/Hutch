@@ -626,3 +626,52 @@ async def test_a_token_that_arrives_a_moment_after_the_frame_closes_still_counts
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)),
                                _solver({"drags": [[70, 175, 250, 300]]}, []), root=str(tmp_path))
     assert out["solved"]
+
+
+class _Tower:
+    def __init__(self, letters):
+        self.letters = letters
+
+    def images(self, crops):
+        np = pytest.importorskip("numpy")
+        return np.eye(26)[[ord(c) - 65 for c in self.letters[:len(crops)]]]
+
+    def texts(self, texts):
+        np = pytest.importorskip("numpy")
+        return np.eye(26)[:len(texts)]
+
+
+@pytest.mark.asyncio
+async def test_a_letter_page_whose_towers_split_sends_the_solver_no_local_pick(monkeypatch):
+    np = pytest.importorskip("numpy")
+    from hutch import vision
+    from hutch.vision import embed
+    y, x = np.mgrid[0:470, 0:500]
+    a = np.where(y % 6 < 3, 90.0, 170.0)
+    a[:, 360:] = 150
+    for cx in (100, 250):
+        letter = (abs(x - cx) < 30) & (abs(y - 300) < 30)
+        a[letter] = np.where((x + y)[letter] % 8 < 4, 125, 145)
+    a[170:220, 405:435] = 30
+    page = {"prompt": "Drag the letter to the place where it fits", "type": "drag", "canvas": [0, 0, 500, 470],
+            "tiles": [], "example": None, "image": Image.fromarray(np.stack([a] * 3, -1).astype("uint8"))}
+    monkeypatch.setattr(cv, "header", lambda img: ([0, 0, 500, 90], None))
+    monkeypatch.setattr(cv, "badges", lambda img: [[390, 122, 60, 20]])
+    monkeypatch.setattr(cv, "glyphs", lambda board: [[58, 150, 60, 60], [208, 150, 60, 60]])
+    monkeypatch.setattr(embed, "ready", lambda root=None, models=None: True)
+    centres = ({"A": [420.0, 179.0]}, {"1": [100.0, 300.0], "2": [250.0, 300.0]})
+    monkeypatch.setattr(hcaptcha, "_anchors", lambda p: (Image.new("RGB", (40, 30)), *centres))
+    monkeypatch.setattr(hcaptcha, "_hatch", lambda p: None)
+    seen = []
+
+    async def solver(task):
+        seen.append(task)
+        return {"drags": [[420, 179, 100, 300]]}
+
+    towers = {}
+    monkeypatch.setattr(embed, "embedder", lambda model="clip-b32": towers[model])
+    for second, local in (("CCCA", True), ("CCAC", False), ("DDDA", False)):
+        towers.update({"openclip-b32-laion2b": _Tower("CCCA"), "clip-b32": _Tower(second)})
+        await hcaptcha._fallback(solver, page, vision.route(page["prompt"]), "https://x/")
+        assert ("local" in seen[-1]["anchors"]) is local, second
+    assert seen[0]["anchors"]["local"] == [[420, 179, 100, 300]]
