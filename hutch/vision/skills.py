@@ -28,17 +28,19 @@ def frames(page):
     return [Image.open(p).convert("RGB") for p in paths] or None
 
 
-def cells(page, img):
-    """The page's tiles in view pixels: the DOM tiles of a binary page, else a photo grid on its canvas (or below its banner)."""
+def cells(page, img, split=None):
+    """The page's tiles in view pixels: the DOM tiles of a binary page, else a photo grid on its canvas (or below its
+    banner), found by ``split`` (default :func:`cv.grid`)."""
     if page.get("tiles"):
         return page["tiles"]
+    split = split or cv.grid
     x, y, w, h = page["canvas"]
     canvas = img.crop((x, y, x + w, y + h))
-    found, ox, oy = cv.grid(canvas), 0, 0
+    found, ox, oy = split(canvas), 0, 0
     banner = None if found else cv.header(canvas)[0]
     if banner:
         ox, oy = 12, banner[1] + banner[3] + 26
-        found = cv.grid(canvas.crop((ox, oy, w - 12, h - 12)))
+        found = split(canvas.crop((ox, oy, w - 12, h - 12)))
     return [[cx + x + ox, cy + y + oy, cw, ch] for cx, cy, cw, ch in found] if found else None
 
 
@@ -53,9 +55,14 @@ def labels(page, family):
     """Zero-shot over independently trained towers: a tile is chosen by a tower when the log-odds of its probability
     mass on the family's positive labels pass that tower's cut (``cuts`` in families.json, fitted on reviewed pages).
     Confidence is 1 when every tower chooses the same tiles and the count fits, else 0. A family with ``cells``
-    answers only when the grid splits into exactly that many tiles."""
+    answers only when the grid splits into exactly that many tiles; when the whole-board split does not, each row and
+    then each column is split on its own (:func:`cv.bands`), the first that fits winning."""
     img = view(page)
-    boxes = cells(page, img)
+    boxes, n = cells(page, img), family.get("cells")
+    for axis in (0, 1):
+        if not n or len(boxes or []) == n:
+            break
+        boxes = cells(page, img, lambda canvas: cv.bands(canvas, axis))
     if not boxes or len(boxes) != family.get("cells", len(boxes)):
         return None
     crops = [img.crop((x, y, x + w, y + h)) for x, y, w, h in boxes]

@@ -221,6 +221,58 @@ def test_grid_splits_a_photo_grid_on_flat_gutters():
     assert cv.grid(_canvas()) is None
 
 
+def _shifted(dx=(0, 0, 0), dy=(0, 0, 0), widths=(100, 100, 100)):
+    np = pytest.importorskip("numpy")
+    from PIL import Image
+    a = np.full((360, 480, 3), 215, "uint8")
+    for r in range(3):
+        for c in range(3):
+            x, y = 70 + c * 110 + dx[r], 10 + r * 110 + dy[c]
+            a[y:y + 100, x:x + widths[r]] = (40 * r + 20, 60 * c + 30, 90)
+    return Image.fromarray(a)
+
+
+def test_bands_split_a_grid_whose_rows_or_columns_are_shifted():
+    from hutch.vision import cv
+    rows = _shifted(dx=(0, 12, 0))
+    assert cv.grid(rows) is None
+    got = cv.bands(rows)
+    assert len(got) == 9 and got[0] == [70, 10, 100, 100] and got[3] == [82, 120, 100, 100]
+    cols = _shifted(dy=(0, 12, 0))
+    assert cv.bands(cols) is None
+    got = cv.bands(cols, axis=1)
+    assert len(got) == 9 and got[1] == [180, 22, 100, 100] and got[3] == [70, 120, 100, 100]
+
+
+def test_bands_number_cells_row_major_whichever_axis_splits_first():
+    from hutch.vision import cv
+    board = _shifted()
+    assert cv.bands(board, axis=1) == cv.bands(board) == cv.grid(board)
+
+
+def test_bands_abstain_when_a_band_is_off_size():
+    from hutch.vision import cv
+    assert cv.bands(_shifted(dx=(0, 12, 0), widths=(100, 100, 70))) is None
+
+
+def test_labels_falls_back_to_bands_only_for_a_family_with_a_cell_count(monkeypatch):
+    pytest.importorskip("numpy")
+    from PIL import Image, ImageDraw
+    from hutch.vision import skills
+    img = Image.new("RGB", (500, 470), (215, 215, 215))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, 499, 105], fill=(0, 130, 140))
+    for i in range(9):
+        x, y = 85 + (i % 3) * 112 + (12 if i // 3 == 1 else 0), 140 + (i // 3) * 108
+        d.rectangle([x, y, x + 100, y + 98], fill=(220, 30, 30) if i == 4 else (30, 30, 220))
+    page = {"prompt": "Click on the red item", "type": "area", "canvas": [0, 0, 500, 470], "image": img}
+    family = _labels_family(monkeypatch, {"a": _FakeEmbedder(), "b": _FakeEmbedder()})
+    assert skills.cells(page, img) is None and skills.solve(page) is None
+    family["cells"] = 9
+    (x, y), = skills.solve(page)["points"]
+    assert 209 <= x <= 309 and 248 <= y <= 346
+
+
 class _FakeEmbedder:
     def images(self, crops):
         import numpy as np

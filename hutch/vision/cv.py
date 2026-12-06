@@ -82,6 +82,26 @@ def grid(img, tol=10, gutter=0.9):
     return [[c[0], r[0], c[1] - c[0] + 1, r[1] - r[0] + 1] for r in rows for c in cols]
 
 
+def bands(img, axis=0, tol=10, gutter=0.9, spread=0.15):
+    """Cells ``[x, y, w, h]`` (row-major) of a photo grid whose tiles are shifted along one axis, so :func:`grid` finds no
+    gutter across the whole board: split into rows (``axis`` 0) or columns (1) on flat gutters, then each band on its
+    own. None unless every band holds the same number of cells, each within ``spread`` of the median width and height."""
+    a = np.asarray(img.convert("RGB"), int)
+    flat = np.abs(a - a[8, 8]).max(2) < tol
+    flat = flat.T if axis else flat
+    spans = lambda m: [s for s in runs(m < gutter) if s[1] - s[0] > 20]
+    found = [[(c, b) for c in spans(flat[b[0]:b[1] + 1].mean(0))] for b in spans(flat.mean(1))]
+    if len(found) < 2 or len({len(f) for f in found}) != 1 or len(found[0]) < 2:
+        return None
+    if axis:
+        found = [[(b, c) for c, b in row] for row in zip(*found)]
+    out = [[c[0], b[0], c[1] - c[0] + 1, b[1] - b[0] + 1] for row in found for c, b in row]
+    w, h = np.median([c[2] for c in out]), np.median([c[3] for c in out])
+    if any(abs(c[2] - w) > spread * w or abs(c[3] - h) > spread * h for c in out):
+        return None
+    return out
+
+
 def _ridges(lum, axis, step=4, rise=12):
     a = np.moveaxis(lum, axis, 0)
     out = np.zeros(a.shape, bool)
