@@ -467,6 +467,47 @@ async def test_a_piece_moved_by_the_answer_is_not_taken_for_a_new_page(tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("closes_after,token", [(9.5, True), (None, True), (None, False)])
+async def test_a_frame_left_blank_while_the_answer_is_checked_is_not_a_new_page(tmp_path, monkeypatch, closes_after,
+                                                                                token):
+    import time
+    import types
+
+    clock = [0.0]
+
+    def tick():
+        clock[0] += 0.5
+        return clock[0]
+
+    monkeypatch.setattr(hcaptcha, "time", types.SimpleNamespace(monotonic=tick, time=time.time))
+
+    class Checking(Challenge):
+        pressed_at, presses = None, 0
+
+        async def send(self, method, params=None):
+            was_open = self.open
+            out = await super().send(method, params)
+            if was_open and not self.open:
+                self.open, self.pressed_at, self.presses = True, clock[0], self.presses + 1
+                self.view = Image.new("RGB", self.view.size, (250, 250, 250))
+            return out
+
+        async def child_frames(self):
+            if closes_after and self.pressed_at is not None and clock[0] - self.pressed_at >= closes_after:
+                self.open = False
+            return [FRAME] if self.open else []
+
+    seen = []
+    surf = Checking(_drag_view(), "Please drag the screw to the empty joint")
+    surf.token = token
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)),
+                               _solver({"drags": [[70, 175, 250, 300]]}, seen), root=str(tmp_path))
+    assert out["pages"] == 1 and surf.presses == 1 and len(seen) == 1
+    assert out["solved"] if token else out == {**out, "solved": False, "reason": "challenge never drew"}
+    assert out["timing"][0]["settle"] <= 16
+
+
+@pytest.mark.asyncio
 async def test_a_node_that_vanishes_mid_read_is_read_again(tmp_path):
     class Flaky(Challenge):
         failed = False

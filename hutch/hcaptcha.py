@@ -435,7 +435,8 @@ async def _settled(surf, before, wait=15.0):
     can take ten seconds (a person's solve took 9.5 s from Verify to token), and the widget is not touched while it
     runs: a page read again too early is answered again, and a stray click cancels the challenge. A new page is a new
     prompt or a puzzle area unlike the one Submit was pressed on: the answer itself moves pieces and marks tiles, so
-    the page as first read would look new straight away."""
+    the page as first read would look new straight away. A blank area is the answer still being checked (the frame
+    sat white for 11 s before closing with a token on 2026-12-06) or the next page still drawing."""
     end = time.monotonic() + wait
     shown = _area(before.get("answered") or before["image"], before)
     while time.monotonic() < end:
@@ -446,6 +447,8 @@ async def _settled(surf, before, wait=15.0):
         try:
             page = await asyncio.wait_for(read(surf, frame, outer), 4)
         except Exception:
+            continue
+        if _blank(page):
             continue
         if page["prompt"] != before["prompt"] or _area(page["image"], before) != shown:
             return "next"
@@ -538,7 +541,8 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             await asyncio.sleep(0.7)
             page = await read_stable(surf, frame, outer)
         else:
-            outcome = {"solved": False, "reason": "challenge never drew"}
+            outcome = ({"solved": True} if history and await _token(surf) else
+                       {"solved": False, "reason": "challenge never drew"})
             break
         rec = {"page": page, "answer": None, "source": None, "family": None}
         served.append(rec)
