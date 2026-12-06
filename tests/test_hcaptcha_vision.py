@@ -293,8 +293,17 @@ def test_trial_family_answers_only_in_trial_mode(monkeypatch):
     family["trial"] = True
     monkeypatch.delenv("HUTCH_VISION_TRIAL", raising=False)
     assert skills.solve(_red_tiles()) is None
+    for off in ("0", "false", ""):
+        monkeypatch.setenv("HUTCH_VISION_TRIAL", off)
+        assert skills.solve(_red_tiles()) is None
     monkeypatch.setenv("HUTCH_VISION_TRIAL", "1")
     assert skills.solve(_red_tiles())["cells"] == [1, 5, 9]
+    monkeypatch.setattr(skills.vision, "route", lambda prompt: None)
+    monkeypatch.setattr(skills, "open_prompt", lambda page: {"points": [[1, 2]], "confidence": 0.0})
+    assert skills.solve(_red_tiles()) == {"points": [[1, 2]], "confidence": 0.0}
+    for off in ("0", "false"):
+        monkeypatch.setenv("HUTCH_VISION_TRIAL", off)
+        assert skills.solve(_red_tiles()) is None
 
 
 def test_pull_verifies_checksums(tmp_path, monkeypatch):

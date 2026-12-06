@@ -409,13 +409,18 @@ def answer(page):
     return handler(page, family) if handler and (not models or embed.ready(models=models)) else None
 
 
+def trial():
+    """True only when ``HUTCH_VISION_TRIAL`` is exactly "1", so "0" or "false" keep trial families out of the field."""
+    return os.environ.get("HUTCH_VISION_TRIAL") == "1"
+
+
 def solve(page):
     """A local answer the family trusts, or None for the fallback. A ``trial`` family answers only when
-    ``HUTCH_VISION_TRIAL`` is set, so a handler can be measured on our own sitekey before it reaches the field."""
+    ``HUTCH_VISION_TRIAL`` is "1", so a handler can be measured on our own sitekey before it reaches the field."""
     family = vision.route(page["prompt"])
     if not family:
-        return open_prompt(page) if os.environ.get("HUTCH_VISION_TRIAL") else None
-    if family.get("trial") and not os.environ.get("HUTCH_VISION_TRIAL"):
+        return open_prompt(page) if trial() else None
+    if family.get("trial") and not trial():
         return None
     got = answer(page)
     return got if got and got["confidence"] >= family.get("threshold", 1.0) else None
