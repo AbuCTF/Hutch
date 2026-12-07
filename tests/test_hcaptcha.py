@@ -621,6 +621,58 @@ async def test_the_old_board_shown_after_a_wrong_answer_is_not_answered_again(tm
 
 
 @pytest.mark.asyncio
+async def test_the_next_panel_opening_on_verify_is_answered_without_waiting(tmp_path, monkeypatch):
+    import time
+    import types
+
+    clock = [0.0]
+
+    def tick():
+        clock[0] += 0.5
+        return clock[0]
+
+    monkeypatch.setattr(hcaptcha, "time", types.SimpleNamespace(monotonic=tick, time=time.time))
+
+    class TwoPanels(Challenge):
+        panel, label, widths = 1, "Skip", (24, 8)
+
+        async def send(self, method, params=None):
+            params = params or {}
+            if method == "Input.dispatchMouseEvent" and params.get("type") == "mouseReleased":
+                x, y = params["x"] - OUTER["x"], params["y"] - OUTER["y"]
+                if not (380 <= x <= 480 and 400 <= y <= 440) and self.panel == 1:
+                    self.label = "Next"
+            was_open = self.open
+            out = await super().send(method, params)
+            if was_open and not self.open and self.panel == 1:
+                self.open, self.panel, self.view = True, 2, _drag_view(9)
+                self.label, self.widths = "Verify", (8, 24)
+            return out
+
+        async def frame_send(self, frame):
+            send = await super().frame_send(frame)
+
+            async def crumbs(method, params=None):
+                params = params or {}
+                if method == "DOM.getOuterHTML" and params.get("nodeId") == 3:
+                    return {"outerHTML": f"<div class='button-submit'>{self.label}</div>"}
+                if method == "DOM.querySelectorAll" and params.get("selector") == ".Crumb":
+                    return {"nodeIds": [200, 201]}
+                if method == "DOM.getAttributes" and params.get("nodeId") in (200, 201):
+                    width = self.widths[params["nodeId"] - 200]
+                    return {"attributes": ["class", "Crumb", "style", f"width: {width}px; height: 8px; left: 0px;"]}
+                return await send(method, params)
+            return crumbs
+
+    seen = []
+    surf = TwoPanels(_drag_view(), "Please drag the screw to the empty joint")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)),
+                               _solver({"drags": [[70, 175, 250, 300]]}, seen), root=str(tmp_path))
+    assert out["solved"] and out["pages"] == 2 and len(seen) == 2
+    assert out["timing"][0]["settle"] < 3, out["timing"]
+
+
+@pytest.mark.asyncio
 async def test_a_node_that_vanishes_mid_read_is_read_again(tmp_path):
     class Flaky(Challenge):
         failed = False

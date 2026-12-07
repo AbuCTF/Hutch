@@ -212,7 +212,8 @@ async def read(surf, frame, outer):
     if node := await dom.query(SUBMIT):
         page["submit"] = _rect(await dom.box(node[0]))
         page["label"] = await _button_label(dom, node[0])
-    page["crumbs"] = len(await dom.query(CRUMB, many=True))
+    crumbs = await dom.query(CRUMB, many=True)
+    page["crumbs"], page["crumb"] = len(crumbs), await _active_crumb(dom, crumbs)
     page["image"] = await _shot(surf, outer)
     page["canvas"] = page["canvas"] or _below_banner(page["image"])
     page["type"] = _kind(page)
@@ -220,6 +221,20 @@ async def read(surf, frame, outer):
         from hutch.vision import cv
         page["example"] = cv.example(page["image"])
     return page
+
+
+_WIDTH = re.compile(r"(?:^|;)\s*width:\s*([\d.]+)px")
+
+
+async def _active_crumb(dom, nodes):
+    """The 1-based index of the active breadcrumb, drawn 24 px wide against 8 px for the rest, or 0 when there are no
+    crumbs or they are mid-transition (all one width for half a second)."""
+    widths = []
+    for node in nodes:
+        attrs = _pairs((await dom.send("DOM.getAttributes", {"nodeId": node})).get("attributes", []))
+        found = _WIDTH.search(attrs.get("style", ""))
+        widths.append(float(found.group(1)) if found else 0.0)
+    return widths.index(max(widths)) + 1 if widths and max(widths) > min(widths) else 0
 
 
 async def read_stable(surf, frame, outer, tries=4):
@@ -466,10 +481,11 @@ async def _settled(surf, before, wait=15.0):
     runs: a page read again too early is answered again, and a stray click cancels the challenge. A new page is a new
     prompt or a puzzle area unlike the one Submit was pressed on: the answer itself moves pieces and marks tiles, so
     the page as first read would look new straight away. A blank area is the answer still being checked (the frame
-    sat white for 11 s before closing with a token on 2026-12-06) or the next page still drawing. A page whose button
-    still reads Next or Verify is the old board with our answer on it, since a fresh page always starts on Skip: after
-    a wrong answer hCaptcha keeps that board under "Please try again" for a few seconds before drawing a new one, and
-    answering it then drags on the new board (probe 14, 2026-12-07)."""
+    sat white for 11 s before closing with a token on 2026-12-06) or the next page still drawing. The next panel of a
+    multi-panel challenge opens on Next or Verify, and its active breadcrumb has moved on, so it is new at once. A page
+    whose crumb has not moved and whose button reads Next or Verify is the old board with our answer still on it:
+    after a wrong answer hCaptcha keeps that board under "Please try again" for a few seconds before drawing a new
+    one, which starts on Skip (probes 14 to 16, 2026-12-07)."""
     end = time.monotonic() + wait
     shown = _area(before.get("answered") or before["image"], before)
     while time.monotonic() < end:
@@ -481,7 +497,11 @@ async def _settled(surf, before, wait=15.0):
             page = await asyncio.wait_for(read(surf, frame, outer), 4)
         except Exception:
             continue
-        if _blank(page) or page["label"] in (_fsm.NEXT, _fsm.VERIFY):
+        if _blank(page):
+            continue
+        if page.get("crumb", 0) > before.get("crumb", 0):
+            return "next"
+        if page["label"] in (_fsm.NEXT, _fsm.VERIFY):
             continue
         if page["prompt"] != before["prompt"] or _area(page["image"], before) != shown:
             return "next"
