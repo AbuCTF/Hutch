@@ -474,7 +474,27 @@ async def test_a_solve_past_its_deadline_comes_back_unsolved_and_keeps_its_page(
     surf = Challenge(_drag_view(), "Please drag the screw to the empty joint")
     out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)), never, root=str(tmp_path))
     assert not out["solved"] and (out["reason"], out["phase"]) == ("deadline", "answer") and "call" not in out
+    assert (out["local"], out["fallbacks"], sum(out["fallbacks_by_family"].values())) == (0, 1, 1)
     assert len(list(tmp_path.glob("*/meta.json"))) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_space_press_cut_off_mid_way_still_lets_the_key_up():
+    sent = []
+
+    class Keys:
+        async def send(self, method, params=None):
+            sent.append(params["type"])
+            if params["type"] == "keyDown":
+                await asyncio.Event().wait()
+
+    task = asyncio.ensure_future(hcaptcha._press_space(Keys(), random.Random(1)))
+    while not sent:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert sent == ["keyDown", "keyUp"]
 
 
 @pytest.mark.asyncio

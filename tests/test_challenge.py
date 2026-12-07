@@ -199,6 +199,31 @@ async def test_pointer_arrives_over_a_path_then_presses(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("act", ["click", "drag"])
+async def test_a_press_cut_off_mid_way_still_releases_the_button(monkeypatch, act):
+    events = []
+
+    class Surf(challenge.Surface):
+        async def send(self, method, params=None):
+            kind = (params or {}).get("type")
+            events.append(kind)
+            if kind == "mousePressed":
+                await asyncio.Event().wait()
+            return {"result": {"value": [1280, 720]}}
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda *_: real_sleep(0))
+    pointer = challenge.Pointer(Surf(), random.Random(1))
+    task = asyncio.ensure_future(pointer.click(400, 300) if act == "click" else pointer.drag(400, 300, 500, 300))
+    while "mousePressed" not in events:
+        await real_sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert events[-2:] == ["mousePressed", "mouseReleased"]
+
+
+@pytest.mark.asyncio
 async def test_session_routes_events_and_honours_the_forbids_bypass_tag(tmp_path, monkeypatch):
     from hutch.session import Session
 

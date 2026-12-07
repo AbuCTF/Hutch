@@ -135,9 +135,17 @@ async def _boxes(surf):
 async def _press_space(surf, rng):
     """Activate the focused checkbox from the keyboard, the way an assistive-technology user would."""
     key = {"key": " ", "code": "Space", "windowsVirtualKeyCode": 32, "text": " "}
-    await surf.send("Input.dispatchKeyEvent", {"type": "keyDown", **key})
-    await asyncio.sleep(rng.uniform(0.06, 0.14))
-    await surf.send("Input.dispatchKeyEvent", {"type": "keyUp", **{k: v for k, v in key.items() if k != "text"}})
+    up = {"type": "keyUp", **{k: v for k, v in key.items() if k != "text"}}
+    try:
+        await surf.send("Input.dispatchKeyEvent", {"type": "keyDown", **key})
+        await asyncio.sleep(rng.uniform(0.06, 0.14))
+        await surf.send("Input.dispatchKeyEvent", up)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.wait_for(surf.send("Input.dispatchKeyEvent", up), 1)
+        except Exception:
+            pass
+        raise
 
 
 class _Hung(Exception):
@@ -591,8 +599,9 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
         if record and where.get("served"):
             _record(root, where["session"], where["served"], "unknown", page_url)
         return {"solved": False, "reason": "deadline", "phase": where["phase"], **({"call": e.args[0]} if hung else {}),
-                "via": "hcaptcha", "pages": len(where.get("history", [])), "local": 0, "fallbacks": 0,
-                "fallbacks_by_family": {}, "timing": []}
+                "via": "hcaptcha", "pages": len(where.get("history", [])), "local": where.get("local", 0),
+                "fallbacks": where.get("fallbacks", 0), "fallbacks_by_family": dict(where.get("by_family", {})),
+                "timing": list(where.get("timing", []))}
 
 
 async def _solve(surf, pointer, solver, page_url, pages, fallbacks, root, record, where):
@@ -616,7 +625,7 @@ async def _solve(surf, pointer, solver, page_url, pages, fallbacks, root, record
     served, by_family = [], {}
     pacer = _fsm.Pacer(rng=getattr(pointer, "rng", None))
     session = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
-    where.update(session=session, served=served, history=history)
+    where.update(session=session, served=served, history=history, by_family=by_family, timing=timing)
     outcome = {"solved": False, "reason": "page budget exhausted"}
     for _ in range(pages):
         where["phase"] = "find"
@@ -684,6 +693,7 @@ async def _solve(surf, pointer, solver, page_url, pages, fallbacks, root, record
                 rec["source"] = "none"
                 break
             used += 1
+            where["fallbacks"] = used
             by_family[family] = by_family.get(family, 0) + 1
             page_id = f"{_origin(page_url)}-{session}-{len(served):02d}" if record else None
             answer = await _fallback(solver, page, fam, page_url, page_id)
@@ -693,6 +703,7 @@ async def _solve(surf, pointer, solver, page_url, pages, fallbacks, root, record
                 rec["answer"], rec["source"] = {}, "llm"
                 break
         local += source == "local"
+        where["local"] = local
         rec["answer"], rec["source"] = {k: v for k, v in answer.items() if k != "confidence"}, source
         history.append((page, rec["answer"], source, family))
         step["answer"] = round(time.monotonic() - mark, 1)

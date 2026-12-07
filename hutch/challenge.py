@@ -521,13 +521,24 @@ class Pointer:
             await asyncio.sleep(dt)
         self.pos = (x, y)
 
+    async def _let_go(self, x, y):
+        """Best effort, after a press was cut off: release the button so the page is not left holding it."""
+        try:
+            await asyncio.wait_for(self._event("mouseReleased", x, y, button="left", buttons=0, clickCount=1, force=0), 1)
+        except Exception:
+            pass
+
     async def click(self, x, y, width=24.0):
         rng = self.rng
         await self.move(x, y, width)
         await asyncio.sleep(rng.uniform(0.25, 0.7))  # hover on the box before pressing
-        await self._event("mousePressed", x, y, button="left", buttons=1, clickCount=1, force=HELD)
-        await asyncio.sleep(rng.uniform(0.06, 0.14))
-        await self._event("mouseReleased", x, y, button="left", buttons=0, clickCount=1, force=0)
+        try:
+            await self._event("mousePressed", x, y, button="left", buttons=1, clickCount=1, force=HELD)
+            await asyncio.sleep(rng.uniform(0.06, 0.14))
+            await self._event("mouseReleased", x, y, button="left", buttons=0, clickCount=1, force=0)
+        except asyncio.CancelledError:
+            await self._let_go(x, y)
+            raise
 
     async def drag(self, x1, y1, x2, y2, width=30.0):
         """Pick up at ``(x1, y1)``, hold about a second so a locked piece unlocks, carry along a human path with the
@@ -535,13 +546,18 @@ class Pointer:
         rng = self.rng
         await self.move(x1, y1, width)
         await asyncio.sleep(rng.uniform(0.2, 0.5))
-        await self._event("mousePressed", x1, y1, button="left", buttons=1, clickCount=1, force=HELD)
-        await asyncio.sleep(rng.uniform(0.9, 1.3))
-        for px, py, dt in _human.path((x1, y1), (x2, y2), target_width=width, rng=rng):
-            await self._event("mouseMoved", px, py, button="left", buttons=1, force=HELD)
-            await asyncio.sleep(dt)
-        await asyncio.sleep(rng.uniform(0.1, 0.25))
-        await self._event("mouseReleased", x2, y2, button="left", buttons=0, clickCount=1, force=0)
+        try:
+            await self._event("mousePressed", x1, y1, button="left", buttons=1, clickCount=1, force=HELD)
+            await asyncio.sleep(rng.uniform(0.9, 1.3))
+            for px, py, dt in _human.path((x1, y1), (x2, y2), target_width=width, rng=rng):
+                await self._event("mouseMoved", px, py, button="left", buttons=1, force=HELD)
+                self.pos = (px, py)
+                await asyncio.sleep(dt)
+            await asyncio.sleep(rng.uniform(0.1, 0.25))
+            await self._event("mouseReleased", x2, y2, button="left", buttons=0, clickCount=1, force=0)
+        except asyncio.CancelledError:
+            await self._let_go(*self.pos)
+            raise
         self.pos = (x2, y2)
 
 
