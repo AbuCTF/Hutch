@@ -410,6 +410,8 @@ def test_live_prompt_variants_route_to_their_family():
     assert vision.route("Click on things that shine when you push a button") is None
     assert vision.route("Click the flower the bee never lands on")["animated"]
     assert vision.route("Please drag the missing spiral piece to its matching gap")["threshold"] == 0.5
+    cloth = vision.route("Tap the item that is made of cloth or fabric")
+    assert cloth["name"] == "cloth" and not cloth.get("trial")
 
 
 def _meadow(bee):
