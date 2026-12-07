@@ -406,6 +406,8 @@ def test_live_prompt_variants_route_to_their_family():
     assert vision.route("Find the vehicle with the same number of wheels as the example")["name"] == "wheels"
     assert vision.route("Find everything you take camping")["name"] == "camping"
     assert vision.route("Please drag the square to the loop that is closed")["name"] == "loop-square"
+    assert vision.route("Tap the instruments you hit to play")["name"] == "instruments"
+    assert vision.route("Click on things that shine when you push a button") is None
     assert vision.route("Click the flower the bee never lands on")["animated"]
 
 
