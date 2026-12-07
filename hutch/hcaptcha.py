@@ -375,14 +375,15 @@ def _shift(answer, dx, dy):
     return out
 
 
-async def _fallback(solver, page, fam, url):
+async def _fallback(solver, page, fam, url, page_id=None):
     """Ask the solver with only the puzzle pixels: the prompt travels as text, so the banner and footer are not
     sent. ``image`` is the work area (answers come back in its pixels and are shifted to the view), ``example``
     the reference picture upscaled, when the page has one. A drag page whose pieces and drop targets are found goes
     with them lettered and numbered and their centres in ``anchors``, so the solver can answer by id, plus the
     local handler's pick (``local``) when :func:`_raw` gives one, for the solver to check its answer against. A letter
     page also carries ``hatch``: the same area as a hatch map with the same numbered targets, where faint hatched
-    letters show solid."""
+    letters show solid. ``page_id`` names the corpus page this one is recorded as, so the solver's ledger row and
+    the page join on one key."""
     mode = {"binary": "grid", "area": "coordinates", "drag": "drag"}[page["type"]]
     family = fam["name"] if fam else None
     x, y, w, h = _work_box(page)
@@ -402,6 +403,8 @@ async def _fallback(solver, page, fam, url):
             "prompt": page["prompt"], "family": family, "cropped": True,
             "instructions": page["prompt"] or "Follow the instructions shown in the image.",
             "rows": 3 if mode == "grid" else None, "cols": 3 if mode == "grid" else None}
+    if page_id:
+        task["page_id"] = page_id
     if hint := (fam or {}).get("hint"):
         task["hint"] = hint + note
     if page["example"]:
@@ -634,7 +637,8 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
                 break
             used += 1
             by_family[family] = by_family.get(family, 0) + 1
-            answer = await _fallback(solver, page, fam, page_url)
+            page_id = f"{_origin(page_url)}-{session}-{len(served):02d}" if record else None
+            answer = await _fallback(solver, page, fam, page_url, page_id)
             if not answer:
                 outcome = {"solved": False, "reason": "solver gave no usable answer"}
                 history.append((page, {}, "llm", family))

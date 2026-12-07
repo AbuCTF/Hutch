@@ -202,6 +202,20 @@ async def test_binary_page_clicks_tiles_then_submit_and_records_the_corpus(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_each_solver_task_names_the_corpus_page_it_is_recorded_as(tmp_path):
+    tiles = [(20 + 100 * (i % 3), 130 + 100 * (i // 3), 90, 90) for i in range(9)]
+    for record in (True, False):
+        surf, seen = Challenge(_grid_view(), "Select vehicles that could be towed by this one", tiles), []
+        await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), _solver({"cells": [1, 9]}, seen),
+                             hcaptcha.LAB_URL, root=str(tmp_path), record=record)
+        if record:
+            meta = json.loads(next(tmp_path.glob("live-*/meta.json")).read_text())
+            assert seen[0]["page_id"] == meta["id"] and meta["id"].endswith("-01")
+        else:
+            assert "page_id" not in seen[0]
+
+
+@pytest.mark.asyncio
 async def test_only_our_lab_records_as_live_and_every_page_keeps_its_host(tmp_path):
     for url, origin in ((hcaptcha.LAB_URL, "live"), ("http://signup.gym.localhost:8471/join", "live"),
                         ("http://127.0.0.1:8471/join", "live"), ("https://accounts.hcaptcha.com/demo?sitekey=other", "field"),
@@ -670,6 +684,8 @@ async def test_the_next_panel_opening_on_verify_is_answered_without_waiting(tmp_
                                _solver({"drags": [[70, 175, 250, 300]]}, seen), root=str(tmp_path))
     assert out["solved"] and out["pages"] == 2 and len(seen) == 2
     assert out["timing"][0]["settle"] < 3, out["timing"]
+    ids = sorted(json.loads(meta.read_text())["id"] for meta in tmp_path.glob("*/meta.json"))
+    assert [task["page_id"] for task in seen] == ids and ids[1].endswith("-02")
 
 
 @pytest.mark.asyncio
