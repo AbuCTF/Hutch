@@ -412,6 +412,8 @@ def test_live_prompt_variants_route_to_their_family():
     assert vision.route("Please drag the missing spiral piece to its matching gap")["threshold"] == 0.5
     cloth = vision.route("Tap the item that is made of cloth or fabric")
     assert cloth["name"] == "cloth" and not cloth.get("trial")
+    coffee = vision.route("Click on the item found in a coffee shop")
+    assert coffee["name"] == "coffee-shop" and not coffee.get("trial")
 
 
 def _meadow(bee):
