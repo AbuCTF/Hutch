@@ -63,16 +63,21 @@ async def _shown(dom, node):
 
 async def read(surf, frame, outer):
     """One board: ``prompt``, ``rows``/``cols``, tile boxes and ``selected`` flags, tile ``srcs`` (to see dynamic
-    replacements), ``dynamic``, visible ``errors``, the ``verify`` box and the frame ``image``."""
+    replacements), ``dynamic``, visible ``errors``, the ``verify`` box and the frame ``image``. The grid size and the
+    tiles come from the last visible table: while one board gives way to the next, both tables sit in the frame, and
+    ``tables`` counts them."""
     dom = await _hc.dom_for(surf, frame, outer)
     page = {"prompt": "", "rows": 0, "cols": 0, "tiles": [], "selected": [], "srcs": [], "errors": [],
-            "verify": None, "dynamic": False}
+            "verify": None, "dynamic": False, "tables": 0}
     if node := await dom.query(DESC):
         page["prompt"] = " ".join(_TAGS.sub(" ", await dom.html(node[0])).split())
-    if node := await dom.query(TABLE):
-        if size := re.search(r"rc-imageselect-table-(\d)(\d)", await dom.html(node[0])):
+    tables = [node for node in await dom.query(TABLE, many=True) if await _shown(dom, node)]
+    page["tables"], tiles = len(tables), []
+    if tables:
+        if size := re.search(r"rc-imageselect-table-(\d)(\d)", await dom.html(tables[-1])):
             page["rows"], page["cols"] = int(size.group(1)), int(size.group(2))
-    for node in await dom.query(TILE, many=True):
+        tiles = (await dom.send("DOM.querySelectorAll", {"nodeId": tables[-1], "selector": TILE})).get("nodeIds") or []
+    for node in tiles:
         html = await dom.html(node)
         page["tiles"].append(_hc._rect(await dom.box(node)))
         page["selected"].append("rc-imageselect-tileselected" in html)
@@ -204,7 +209,9 @@ async def _replaced(surf, frame, outer, page, cells, wait=8.0):
 
 async def _settled(surf, before, wait=12.0):
     """After Verify: ``gone`` (frame closed), ``next`` (a new board), ``error`` (a banner on the same board) or
-    ``same``."""
+    ``same``. A new board counts only once it stands alone and whole: one table holding rows times cols tiles. Taken
+    any sooner, a 4x4 that followed a 4x4 was read as 32 tiles and its answer numbered past 16 (practice 3,
+    2026-12-07)."""
     end = time.monotonic() + wait
     while time.monotonic() < end:
         await asyncio.sleep(0.7)
@@ -216,7 +223,9 @@ async def _settled(surf, before, wait=12.0):
         except Exception:
             continue
         if page["prompt"] != before["prompt"] or page["srcs"] != before["srcs"]:
-            return "next", frame, outer, page
+            if page["tables"] == 1 and len(page["tiles"]) == page["rows"] * page["cols"]:
+                return "next", frame, outer, page
+            continue
         if page["errors"]:
             return "error", frame, outer, page
     return "same", None, None, None

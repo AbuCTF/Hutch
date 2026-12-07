@@ -95,6 +95,8 @@ class Board(challenge.Surface):
             if method == "DOM.querySelector":
                 return {"nodeId": nodes.get(sel, 0)}
             if method == "DOM.querySelectorAll":
+                if sel == recaptcha.TABLE:
+                    return {"nodeIds": [3]}
                 return {"nodeIds": list(range(100, 109)) if sel == recaptcha.TILE else []}
             if method == "DOM.getOuterHTML":
                 if node == 2:
@@ -114,7 +116,7 @@ class Board(challenge.Surface):
                         raise RuntimeError("not rendered")
                     x, y, w, h = (10, 500, 200, 20)
                 else:
-                    x, y, w, h = VERIFY if node == 4 else TILES[node - 100]
+                    x, y, w, h = VERIFY if node == 4 else (10, 120, 382, 382) if node == 3 else TILES[node - 100]
                 return {"model": {"content": [x, y, x + w, y, x + w, y + h, x, y + h]}}
             return {}
         return send
@@ -184,6 +186,64 @@ async def test_an_answer_off_the_grid_clicks_nothing():
     out = await recaptcha.solve(board, challenge.Pointer(board, random.Random(4)), _solver({"cells": [10]}, []),
                                 record=False)
     assert not out["solved"] and out["reason"] == "answer out of range" and not board.events
+
+
+class Swap(Board):
+    """After the first Verify, a 4x4 board replaces the 3x3. For two reads both tables sit in the frame while the new
+    one draws (no tiles, then 8); from the third read the 3x3 is gone and the 4x4 holds all 16 tiles."""
+
+    QUAD = [(10 + 96 * (i % 4), 120 + 96 * (i // 4), 94, 94) for i in range(16)]
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.reads = None
+
+    def _release(self, x, y):
+        if self._hit(x, y) == "verify" and self.reads is None:
+            self.prompt, self.reads = "Select all squares with fire hydrants If there are none, click skip", 0
+        elif self._hit(x, y) == "verify":
+            self.open, self.token = False, True
+        elif self.reads is None:
+            super()._release(x, y)
+
+    async def frame_send(self, frame):
+        send = await super().frame_send(frame)
+
+        async def swap(method, params=None):
+            params = params or {}
+            sel, node = params.get("selector", ""), params.get("nodeId")
+            if self.reads is None:
+                return await send(method, params)
+            if method == "DOM.querySelector" and sel == recaptcha.DESC:
+                self.reads += 1
+            both, new = self.reads <= 2, list(range(200, 200 + {1: 0, 2: 8}.get(self.reads, 16)))
+            if method == "DOM.querySelector" and sel == recaptcha.TABLE:
+                return {"nodeId": 3 if both else 30}
+            if method == "DOM.querySelectorAll" and sel == recaptcha.TABLE:
+                return {"nodeIds": [3, 30] if both else [30]}
+            if method == "DOM.querySelectorAll" and sel == recaptcha.TILE:
+                return {"nodeIds": new if node == 30 else (list(range(100, 109)) if both else []) + new}
+            if method == "DOM.getOuterHTML" and node == 30:
+                return {"outerHTML": "<table class='rc-imageselect-table-44'></table>"}
+            if method == "DOM.getOuterHTML" and node in range(200, 216):
+                return {"outerHTML": f'<td class="rc-imageselect-tile"><img src="h/{node}"></td>'}
+            if method == "DOM.getBoxModel" and (node == 30 or node in range(200, 216)):
+                x, y, w, h = (10, 120, 382, 382) if node == 30 else self.QUAD[node - 200]
+                return {"model": {"content": [x, y, x + w, y, x + w, y + h, x, y + h]}}
+            return await send(method, params)
+        return swap
+
+
+@pytest.mark.asyncio
+async def test_the_next_board_is_read_alone_and_whole_with_its_own_grid_size(tmp_path):
+    board, seen = Swap("Select all images with buses", {1, 5}), []
+    out = await recaptcha.solve(board, challenge.Pointer(board, random.Random(5)),
+                                _solver([{"cells": [1, 5]}, {"cells": []}], seen), "http://127.0.0.1:8471/practice",
+                                root=str(tmp_path))
+    assert out["solved"] and len(seen) == 2
+    assert (seen[1]["rows"], seen[1]["cols"]) == (4, 4)
+    metas = sorted((json.loads(p.read_text()) for p in tmp_path.glob("live-*/meta.json")), key=lambda m: m["step"])
+    assert [(m["rows"], m["cols"], len(m["tiles"])) for m in metas] == [(3, 3, 9), (4, 4, 16)]
 
 
 @pytest.mark.asyncio
