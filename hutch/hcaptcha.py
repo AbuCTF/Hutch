@@ -344,8 +344,9 @@ _GATED = {"letter"}
 
 def _raw(page):
     """The local handler's answer as the pick a solver's answer is checked against, or None. A family with a threshold
-    sends its answer only at or above it: below, two candidates nearly tie (on spiral gold, 11 of 45 such picks were
-    wrong, 3 of 69 above; Vision-4, 2026-12-07). A handler in ``_GATED`` sends whatever it answers, because it answers
+    sends its answer only at or above it: below, two candidates nearly tie (spiral: on 125 gold pages every wrong local
+    pick is a wrong spiral, 3 at a cut of 0.3 and 1 at 0.5, so the cut is 0.5; Vision-4's cut replay, 2026-12-07). A
+    handler in ``_GATED`` sends whatever it answers, because it answers
     only when both towers agree (letter: the same A-E letter and the same target, always with confidence 0). Any other
     family sends nothing. A page without a pick goes to the solver unchecked."""
     try:

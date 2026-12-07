@@ -870,7 +870,8 @@ async def test_a_letter_page_whose_towers_split_sends_the_solver_no_local_pick(m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompt,confidence,family,sent", [
     ("Please drag the missing spiral piece to its matching gap", 0.05, None, False),
-    ("Please drag the missing spiral piece to its matching gap", 0.35, None, True),
+    ("Please drag the missing spiral piece to its matching gap", 0.45, None, False),
+    ("Please drag the missing spiral piece to its matching gap", 0.55, None, True),
     ("Place the correct shape in the empty cell", 0.29, None, False),
     ("Place the correct shape in the empty cell", 0.3, None, True),
     ("Drag the new thing to its place", 0.9, {"name": "new", "type": "drag", "handler": "spiral"}, False),
