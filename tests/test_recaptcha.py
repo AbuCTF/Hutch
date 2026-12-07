@@ -247,6 +247,19 @@ async def test_the_next_board_is_read_alone_and_whole_with_its_own_grid_size(tmp
 
 
 @pytest.mark.asyncio
+async def test_a_lone_table_with_no_size_and_no_tiles_is_not_taken_as_the_next_board(monkeypatch):
+    async def find(surf):
+        return BFRAME, OUTER
+
+    async def read(surf, frame, outer):
+        return {"prompt": "b", "srcs": [], "errors": [], "tables": 1, "rows": 0, "cols": 0, "tiles": []}
+
+    monkeypatch.setattr(recaptcha, "find", find)
+    monkeypatch.setattr(recaptcha, "read", read)
+    assert (await recaptcha._settled(None, {"prompt": "a", "srcs": ["x"]}, wait=0.05))[0] == "same"
+
+
+@pytest.mark.asyncio
 async def test_a_site_page_records_as_field_with_its_host(tmp_path):
     board = Board("Select all images with buses", {2})
     await recaptcha.solve(board, challenge.Pointer(board, random.Random(5)), _solver({"cells": [2]}, []),

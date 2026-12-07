@@ -32,6 +32,7 @@ _warned_no_vision = False
 FRAME = re.compile(r"hcaptcha\.com/captcha/v\d+/.*frame=challenge")
 CHECKBOX_FRAME = re.compile(r"hcaptcha\.com/captcha/v\d+/.*frame=checkbox")
 CHECKBOX = "#checkbox"
+DEADLINE, CALL = 180.0, 10.0
 LAB_SITEKEY = "cdf2245e-2014-4030-b622-7d0c8b70aade"
 LAB_URL = f"https://accounts.hcaptcha.com/demo?sitekey={LAB_SITEKEY}"
 PROMPT, TILE, CANVAS, SUBMIT, CRUMB = ".prompt-text", "div.task", "canvas", ".button-submit", ".Crumb"
@@ -139,10 +140,23 @@ async def _press_space(surf, rng):
     await surf.send("Input.dispatchKeyEvent", {"type": "keyUp", **{k: v for k, v in key.items() if k != "text"}})
 
 
-async def open_challenge(surf, pointer, wait=10.0, tries=2, trace=None):
+class _Hung(Exception):
+    """A browser call on the checkbox path that did not come back within ``CALL`` seconds; carries its name."""
+
+
+async def _within(call, aw):
+    try:
+        return await asyncio.wait_for(aw, CALL)
+    except asyncio.TimeoutError:
+        raise _Hung(call) from None
+
+
+async def open_challenge(surf, pointer, wait=10.0, tries=2, trace=None, started=None):
     """Click the visible hCaptcha checkbox like a person and wait for its challenge frame; None if none opens.
-    The checkbox is clicked again once when nothing opened; what it looked like each time goes to ``trace``."""
-    for frame in await frames(surf):
+    The checkbox is clicked again once when nothing opened; what it looked like each time goes to ``trace``, with
+    ``t`` in seconds since ``started``. Each browser call here is bounded by ``CALL``."""
+    started = started or time.monotonic()
+    for frame in await _within("frames", frames(surf)):
         if not CHECKBOX_FRAME.search(frame.get("url", "")):
             continue
         for attempt in range(tries):
@@ -157,21 +171,22 @@ async def open_challenge(surf, pointer, wait=10.0, tries=2, trace=None):
                 break
             if trace is not None:
                 trace.append({"try": attempt, "path": "keyboard" if attempt else "pointer", "outer": _rect(outer), "found": bool(node),
-                              "checked": dict(zip(attrs[::2], attrs[1::2])).get("aria-checked")})
+                              "checked": dict(zip(attrs[::2], attrs[1::2])).get("aria-checked"),
+                              "t": round(time.monotonic() - started, 1)})
             if outer["width"] < 50 or outer["y"] < 0:
                 break
             x, y = _human.target_point({"x": outer["x"] + inner["x"], "y": outer["y"] + inner["y"],
                                         "width": inner["width"], "height": inner["height"]}, rng=pointer.rng)
-            await surf.send("Page.bringToFront")
+            await _within("front", surf.send("Page.bringToFront"))
             await asyncio.sleep(pointer.rng.uniform(0.8, 1.8))
             if attempt:
-                await _press_space(surf, pointer.rng)
+                await _within("keyboard", _press_space(surf, pointer.rng))
             else:
-                await pointer.click(x, y, min(inner["width"], inner["height"]))
+                await _within("click", pointer.click(x, y, min(inner["width"], inner["height"])))
             end = time.monotonic() + wait
             while time.monotonic() < end:
                 await asyncio.sleep(0.5)
-                found = await find(surf)
+                found = await _within("find", find(surf))
                 if found[0] is not None:
                     return found
         return None
@@ -560,7 +575,30 @@ def _record(root, session, served, outcome, page_url=""):
 
 
 async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, root=corpus.ROOT, record=True):
-    """Clear the open hCaptcha challenge. Returns ``{"solved", "pages", "local", "fallbacks", ...}``."""
+    """Clear the open hCaptcha challenge. Returns ``{"solved", "pages", "local", "fallbacks", ...}``. A solve that
+    runs past ``DEADLINE``, or a browser call on the checkbox path that hangs past ``CALL``, comes back unsolved with
+    reason ``deadline``, the ``phase`` it was in and, for a hung call, its name, keeping the pages it read. 180 s is
+    above the slowest of 185 probe widgets (105 s) and past a challenge's 1 to 2 minute life; probe 19 run 1, the
+    186th, hung 9 minutes on the checkbox path (2026-12-07)."""
+    where = {"phase": "find", "started": time.monotonic()}
+    try:
+        return await asyncio.wait_for(_solve(surf, pointer, solver, page_url, pages, fallbacks, root, record, where),
+                                      DEADLINE)
+    except (asyncio.TimeoutError, _Hung) as e:
+        hung = isinstance(e, _Hung)
+        if not hung and time.monotonic() - where["started"] < DEADLINE:
+            raise
+        if record and where.get("served"):
+            _record(root, where["session"], where["served"], "unknown", page_url)
+        return {"solved": False, "reason": "deadline", "phase": where["phase"], **({"call": e.args[0]} if hung else {}),
+                "via": "hcaptcha", "pages": len(where.get("history", [])), "local": 0, "fallbacks": 0,
+                "fallbacks_by_family": {}, "timing": []}
+
+
+async def _solve(surf, pointer, solver, page_url, pages, fallbacks, root, record, where):
+    def at():
+        return round(time.monotonic() - where["started"], 1)
+
     try:
         import numpy  # noqa: F401
         import PIL  # noqa: F401
@@ -578,29 +616,38 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
     served, by_family = [], {}
     pacer = _fsm.Pacer(rng=getattr(pointer, "rng", None))
     session = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    where.update(session=session, served=served, history=history)
     outcome = {"solved": False, "reason": "page budget exhausted"}
     for _ in range(pages):
-        frame, outer = await find(surf)
+        where["phase"] = "find"
+        frame, outer = await _within("find", find(surf))
         if frame is None and not history:
-            frame, outer = (await open_challenge(surf, pointer, trace=trace)) or (None, None)
+            where["phase"] = "open"
+            frame, outer = (await open_challenge(surf, pointer, trace=trace, started=where["started"])) or (None, None)
         if frame is None:
             outcome = {"solved": bool(history), "reason": "no challenge on screen"}
             if not history:
-                token = await _token(surf)
+                where["phase"] = "no-challenge"
+                token = await _within("token", _token(surf))
+                steps = {"token": at()}
                 if token:
                     outcome = {"solved": True, "reason": "passed passively"}
                 elif trace:
                     outcome["checkbox"] = trace
                     outcome["token"] = token
-                    outcome["frames"] = [(f["url"][-40:], _rect(b)) for f, b in await _boxes(surf)]
+                    outcome["frames"] = [(f["url"][-40:], _rect(b)) for f, b in await _within("frames", _boxes(surf))]
+                    steps["frames"] = at()
                     if record:
                         x, y, w, h = trace[0]["outer"]
                         pad = {"x": max(x - 20, 0), "y": max(y - 20, 0), "width": w + 40, "height": h + 40}
                         os.makedirs(root, exist_ok=True)
-                        _shot_png = await _shot(surf, pad)
+                        _shot_png = await _within("screenshot", _shot(surf, pad))
                         _shot_png.save(os.path.join(root, f"diag-{session}.png"))
                         outcome["diag"] = f"diag-{session}.png"
+                        steps["diag"] = at()
+                    outcome["steps"] = steps
             break
+        where["phase"] = "read"
         mark = time.monotonic()
         try:
             page = await read_stable(surf, frame, outer)
@@ -623,6 +670,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
         rec["family"] = family
         if fam and fam.get("animated"):
             page["frames"] = await burst(surf, outer)
+        where["phase"] = "answer"
         answer = _local(page)
         source = "local"
         step = {"read": round(time.monotonic() - mark, 1)}
@@ -648,6 +696,7 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
         rec["answer"], rec["source"] = {k: v for k, v in answer.items() if k != "confidence"}, source
         history.append((page, rec["answer"], source, family))
         step["answer"] = round(time.monotonic() - mark, 1)
+        where["phase"] = "act"
         mark = time.monotonic()
         pressed = await _act(surf, pointer, outer, frame, page, answer, pacer)
         step["act"] = round(time.monotonic() - mark, 1)
@@ -655,11 +704,13 @@ async def solve(surf, pointer, solver, page_url="", *, pages=6, fallbacks=6, roo
             outcome = {"solved": False, "reason": "answer did not register; button stayed Skip"}
             timing.append(step)
             break
+        where["phase"] = "settle"
         mark = time.monotonic()
         state = await _settled(surf, page)
         step["settle"] = round(time.monotonic() - mark, 1)
         timing.append(step)
         if state == "gone":
+            where["phase"] = "close"
             token = await _token_after_close(surf)
             outcome = ({"solved": True} if token is not False else
                         {"solved": False, "reason": "challenge closed without a token"})

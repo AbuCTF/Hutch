@@ -209,7 +209,7 @@ async def _replaced(surf, frame, outer, page, cells, wait=8.0):
 
 async def _settled(surf, before, wait=12.0):
     """After Verify: ``gone`` (frame closed), ``next`` (a new board), ``error`` (a banner on the same board) or
-    ``same``. A new board counts only once it stands alone and whole: one table holding rows times cols tiles. Taken
+    ``same``. A new board counts only once it stands alone and whole: one sized table holding rows times cols tiles. Taken
     any sooner, a 4x4 that followed a 4x4 was read as 32 tiles and its answer numbered past 16 (practice 3,
     2026-12-07)."""
     end = time.monotonic() + wait
@@ -223,7 +223,7 @@ async def _settled(surf, before, wait=12.0):
         except Exception:
             continue
         if page["prompt"] != before["prompt"] or page["srcs"] != before["srcs"]:
-            if page["tables"] == 1 and len(page["tiles"]) == page["rows"] * page["cols"]:
+            if page["tables"] == 1 and page["rows"] * page["cols"] == len(page["tiles"]) > 0:
                 return "next", frame, outer, page
             continue
         if page["errors"]:

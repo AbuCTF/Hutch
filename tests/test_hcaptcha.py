@@ -438,6 +438,43 @@ async def test_a_checkbox_that_opens_nothing_is_clicked_twice_and_reported(tmp_p
     assert len(out["checkbox"]) == 2 and out["checkbox"][0]["outer"] == [100, 50, 500, 470]
     assert len([e for e in surf.events if e["type"] == "mousePressed"]) == 1
     assert [c["path"] for c in out["checkbox"]] == ["pointer", "keyboard"]
+    assert all(isinstance(c["t"], float) for c in out["checkbox"]) and set(out["steps"]) == {"token", "frames", "diag"}
+
+
+@pytest.mark.asyncio
+async def test_a_checkbox_click_that_never_returns_ends_the_solve_naming_the_call(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setattr(hcaptcha, "CALL", 0.2)
+
+    class Stuck(Challenge):
+        async def child_frames(self):
+            return [{"id": "cb", "url": "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=checkbox", "key": 2}]
+
+        async def send(self, method, params=None):
+            if method == "Input.dispatchMouseEvent":
+                await asyncio.Event().wait()
+            return await super().send(method, params)
+
+    surf = Stuck(_drag_view(), "x")
+    surf.token = False
+    started = time.monotonic()
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(1)), None, root=str(tmp_path))
+    assert not out["solved"] and (out["reason"], out["phase"], out["call"]) == ("deadline", "open", "click")
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.asyncio
+async def test_a_solve_past_its_deadline_comes_back_unsolved_and_keeps_its_page(tmp_path, monkeypatch):
+    monkeypatch.setattr(hcaptcha, "DEADLINE", 0.5)
+
+    async def never(task):
+        await asyncio.Event().wait()
+
+    surf = Challenge(_drag_view(), "Please drag the screw to the empty joint")
+    out = await hcaptcha.solve(surf, challenge.Pointer(surf, random.Random(3)), never, root=str(tmp_path))
+    assert not out["solved"] and (out["reason"], out["phase"]) == ("deadline", "answer") and "call" not in out
+    assert len(list(tmp_path.glob("*/meta.json"))) == 1
 
 
 @pytest.mark.asyncio
