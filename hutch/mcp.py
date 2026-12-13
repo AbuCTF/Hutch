@@ -304,6 +304,13 @@ def create_mcp_server():
                             "default": False,
                             "description": "Ignore TLS errors (create only)",
                         },
+                        "chrome_args": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Extra Chrome flags for this profile (create only), e.g. software WebGL under WSLg: "
+                                           "--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist. "
+                                           "They change the profile's fingerprint; keep them off real-target profiles.",
+                        },
                         "caido": {
                             "type": "boolean",
                             "default": False,
@@ -1053,6 +1060,8 @@ def create_mcp_server():
 
         if action == "press":
             key = arguments.get("value", "Enter")
+            if not selector:
+                return await session.keyboard_press(key)
             return await session.press(selector, key)
 
         if action == "select":
@@ -1181,6 +1190,7 @@ def create_mcp_server():
                     nav_timeout=arguments.get("nav_timeout"),
                     effects=arguments.get("effects", "standard"),
                     auto_clear=arguments.get("auto_clear", False),
+                    chrome_args=arguments.get("chrome_args"),
                 )
                 return [TextContent(type="text", text=_json(_session_info(s)))]
 

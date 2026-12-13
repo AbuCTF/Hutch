@@ -663,8 +663,9 @@ class Session:
                  proxy=None, headless=False, ignore_https_errors=False, tags=None,
                  capture=True, browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
                  block_private=False, driver="patchright", humanize=False, nav_timeout=None, restore=False,
-                 observe_responses=None, effects="standard", auto_clear=False):
+                 observe_responses=None, effects="standard", auto_clear=False, chrome_args=None):
         self.name = name
+        self.chrome_args = _browser.check_extra_args(chrome_args)
         # how long goto() waits for a page to load before it gives up (milliseconds); sticks to the profile
         self.nav_timeout = int(nav_timeout or DEFAULT_NAV_TIMEOUT)
         # move, click, type and scroll with a person's timing instead of teleporting; sticks to the profile
@@ -787,6 +788,7 @@ class Session:
             "observe_responses": self.observe_responses,
             "effects": self.effects,
             "auto_clear": self.auto_clear,
+            "chrome_args": self.chrome_args,
         }
         with open(os.path.join(self.profile_dir, _META_FILE), "w") as f:
             json.dump(meta, f, indent=2)
@@ -823,6 +825,7 @@ class Session:
             observe_responses=meta.get("observe_responses"),
             effects=meta.get("effects", "standard"),
             auto_clear=meta.get("auto_clear", False),
+            chrome_args=meta.get("chrome_args"),
         )
         s._created_at = meta.get("created_at", time.time())
         s.state = SessionState.HIBERNATED
@@ -909,6 +912,8 @@ class Session:
         elif self._net_proxy:
             kw["proxy"] = self._net_proxy.url
             kw["strict_proxy"] = True  # loopback through it too
+        if self.chrome_args:
+            kw["extra"] = tuple(self.chrome_args)
         return kw
 
     async def _spawn(self, playwright):

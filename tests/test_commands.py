@@ -123,3 +123,23 @@ async def test_mcp_cuts_a_big_page_state_and_saves_content_whole(tmp_path):
                                                         "expression": "document.querySelectorAll('p').length"})
         assert json.loads((tmp_path / "n.json").read_text()) == 3000
         await client.call_tool("hutch_sessions", {"action": "close", "name": "big"})
+
+
+@pytest.mark.asyncio
+async def test_mcp_press_without_selector_uses_the_keyboard(tmp_path):
+    pytest.importorskip("mcp")
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    params = StdioServerParameters(command=sys.executable, args=["-m", "hutch.mcp"],
+                                   env={**os.environ, "HUTCH_BASE_DIR": str(tmp_path / "profiles")})
+    page = "<script>document.addEventListener('keydown', e => document.title = 'key ' + e.key)</script>"
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as client:
+        await client.initialize()
+        await client.call_tool("hutch_sessions", {"action": "create", "name": "kb", "headless": True})
+        await client.call_tool("hutch_call", {"session": "kb", "command": "set_content", "args": {"html": page}})
+        res = await client.call_tool("hutch_interact", {"session": "kb", "action": "press", "value": "Escape"})
+        assert "error" not in res.content[0].text.lower()[:200], res.content[0].text[:300]
+        res = await client.call_tool("hutch_evaluate", {"session": "kb", "expression": "document.title"})
+        assert "key Escape" in res.content[0].text
+        await client.call_tool("hutch_sessions", {"action": "close", "name": "kb"})

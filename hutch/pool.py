@@ -91,7 +91,7 @@ class Pool:
                      launch=True, tags=None, caido=False, browser=None, endpoint=None,
                      strict_proxy=True, require_proxy=False, block_private=False, driver="patchright",
                      humanize=False, nav_timeout=None, restore=False, observe_responses=None,
-                     effects="standard", auto_clear=False):
+                     effects="standard", auto_clear=False, chrome_args=None):
         if name in self._sessions:
             raise ValueError(f"session '{name}' already exists")
 
@@ -121,6 +121,7 @@ class Pool:
             observe_responses=observe_responses,
             effects=effects,
             auto_clear=auto_clear,
+            chrome_args=chrome_args,
         )
 
         if launch:

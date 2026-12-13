@@ -64,3 +64,13 @@ def test_old_profiles_load_without_their_persona(tmp_path):
 def test_proxy_credentials_are_refused(tmp_path):
     with pytest.raises(ValueError):
         Session("a", str(tmp_path / "a"), proxy=ProxyConfig(server="http://h:1", username="u", password="p"))
+
+
+def test_chrome_args_stick_to_the_profile(tmp_path):
+    flags = ["--use-angle=swiftshader", "--ignore-gpu-blocklist"]
+    Session("w", str(tmp_path / "w"), chrome_args=flags)
+    s = Session.from_profile_dir(str(tmp_path / "w"))
+    assert s.chrome_args == flags and s.spawn_options()["extra"] == tuple(flags)
+    assert "extra" not in Session("p", str(tmp_path / "p")).spawn_options()
+    with pytest.raises(ValueError):
+        Session("x", str(tmp_path / "x"), chrome_args=["--proxy-server=http://h:1"])

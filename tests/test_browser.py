@@ -209,3 +209,14 @@ def test_forget_tabs_empties_sessions_but_keeps_cookies_storage_and_logins(tmp_p
     browser.forget_tabs(str(tmp_path))
     assert not [n for n in cleared if (tmp_path / n).exists()]       # every tab/session file gone
     assert all((tmp_path / n).exists() for n in kept)               # cookies, storage and logins survive
+
+
+def test_extra_chrome_args_are_checked():
+    flags = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]
+    assert browser.check_extra_args(flags) == flags
+    assert browser.check_extra_args(None) == []
+    for bad in ("use-angle=swiftshader", "--proxy-server=http://x:1", "--user-data-dir=/tmp/x",
+                "--remote-debugging-port=9", "--host-resolver-rules=MAP * 1.2.3.4"):
+        with pytest.raises(ValueError):
+            browser.check_extra_args([bad])
+    assert browser.build_args("/p", url="about:blank", extra=flags)[-4:-1] == flags

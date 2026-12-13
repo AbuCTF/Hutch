@@ -458,6 +458,21 @@ def build_args(user_data_dir, *, headless=False, debug=True, restore=True, url=N
     return args
 
 
+_OWNED_FLAGS = ("--user-data-dir", "--remote-debugging", "--proxy", "--headless", "--host-resolver-rules",
+                "--remote-allow-origins")
+
+
+def check_extra_args(args):
+    """Extra Chrome flags a profile asked for, refusing the ones Hutch sets itself (profile, debugging, proxy)."""
+    args = [a for a in (args or []) if a]
+    for a in args:
+        if not isinstance(a, str) or not a.startswith("--"):
+            raise ValueError(f"chrome flag {a!r} must start with --")
+        if a.split("=", 1)[0].startswith(_OWNED_FLAGS):
+            raise ValueError(f"chrome flag {a.split('=', 1)[0]} is set by Hutch and cannot be overridden")
+    return args
+
+
 def _pdeathsig():
     # owned headless browsers die with their owner instead of idling in the background
     try:
