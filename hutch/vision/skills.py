@@ -428,14 +428,14 @@ def _baskets(still, scale=2):
 def _period(crops, lo=12, hi=45):
     small = [np.asarray(Image.fromarray(c.astype(np.uint8)).convert("L").resize((60, 56)), float) for c in crops]
     lags = range(lo, min(hi, len(crops) - 8))
-    return min(lags, key=lambda lag: np.mean([np.abs(small[t] - small[t + lag]).mean()
+    best = min(lags, key=lambda lag: np.mean([np.abs(small[t] - small[t + lag]).mean()
                                                for t in range(len(crops) - lag)]), default=None)
+    return best if best and best < lags[-1] and len(crops) >= 1.5 * best else None
 
 
 def eggs(page, family, ring=45, pad=4, link=30, tol=30):
-    """Animated 'the basket that receives the most eggs': lanes cross, so each mover is counted where it enters the
-    ring around a basket, not by where it was thrown from. Decoys are the movers whose colour differs from the
-    largest group. Counted over every window one loop long; the confidence is the share of windows that agree."""
+    """Animated 'the basket that receives the most eggs': each mover counts where it enters a basket's ring, since
+    lanes cross; decoys are hits outside the largest colour group; confidence is the share of one-loop windows that agree."""
     burst = frames(page)
     if not burst:
         return None
