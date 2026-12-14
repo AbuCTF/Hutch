@@ -453,7 +453,7 @@ def test_eggs_counts_where_each_egg_lands_not_where_it_was_thrown():
     assert skills.eggs({**page, "frames": page["frames"][:1] * 60}, {}) is None
     assert skills.eggs({**page, "frames": None}, {}) is None
     egg = vision.route("Count only eggs. Click the basket that gets the most")
-    assert egg["name"] == "egg-basket" and egg["trial"] and egg["burst"] == [60, 0.02] and not egg["trail"]
+    assert egg["name"] == "egg-basket" and not egg.get("trial") and egg["burst"] == [60, 0.02] and not egg["trail"]
 
 def test_untouched_flower_is_the_one_the_bee_never_visits():
     import pytest
