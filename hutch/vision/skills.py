@@ -404,8 +404,78 @@ def letter(page, family, pieces=5):
     return {"drags": [drag], "confidence": 0.0}
 
 
+def _movers(a, still, floor=22, scale=2, min_area=80):
+    diff = np.abs(a - still).max(2) > floor
+    grown = Image.fromarray((diff[::scale, ::scale] * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(5))
+    out = []
+    for x0, y0, x1, y1, _ in cv.components(np.asarray(grown) > 0):
+        x0, y0, x1, y1 = x0 * scale, y0 * scale, x1 * scale, y1 * scale
+        hit = diff[y0:y1, x0:x1]
+        if (x1 - x0) * (y1 - y0) >= min_area and hit.sum() >= min_area // 4:
+            out.append(((x0 + x1) / 2, (y0 + y1) / 2, a[y0:y1, x0:x1][hit].mean(0)))
+    return out
+
+
+def _baskets(still, scale=2):
+    r, g, b = still[..., 0], still[..., 1], still[..., 2]
+    mask = (r > 120) & (r < 210) & (g > 80) & (g < 160) & (b > 30) & (b < 120) & (r - b > 55)
+    grown = Image.fromarray((mask[::scale, ::scale] * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(5))
+    found = sorted(cv.components(np.asarray(grown) > 0), key=lambda c: -c[4])
+    return [[x0 * scale, y0 * scale, (x1 - x0) * scale, (y1 - y0) * scale]
+            for x0, y0, x1, y1, area in found if area >= found[0][4] * 0.4] if found else []
+
+
+def _period(crops, lo=12, hi=45):
+    small = [np.asarray(Image.fromarray(c.astype(np.uint8)).convert("L").resize((60, 56)), float) for c in crops]
+    lags = range(lo, min(hi, len(crops) - 8))
+    return min(lags, key=lambda lag: np.mean([np.abs(small[t] - small[t + lag]).mean()
+                                               for t in range(len(crops) - lag)]), default=None)
+
+
+def eggs(page, family, ring=45, pad=4, link=30, tol=30):
+    """Animated 'the basket that receives the most eggs': lanes cross, so each mover is counted where it enters the
+    ring around a basket, not by where it was thrown from. Decoys are the movers whose colour differs from the
+    largest group. Counted over every window one loop long; the confidence is the share of windows that agree."""
+    burst = frames(page)
+    if not burst:
+        return None
+    x, y, w, h = page["canvas"]
+    crops = [np.asarray(f.convert("RGB").crop((x, y, x + w, y + h)), int) for f in burst]
+    still = np.median(np.stack(crops), axis=0)
+    boxes, loop = _baskets(still), _period(crops)
+    if len(boxes) < 2 or not loop:
+        return None
+    hits, prev = [], [[] for _ in boxes]
+    for t, a in enumerate(crops):
+        found = _movers(a, still)
+        for k, (bx, by, bw, bh) in enumerate(boxes):
+            near = lambda mx, my, m: bx - m <= mx <= bx + bw + m and by - m <= my <= by + bh + m
+            here = [(mx, my, c) for mx, my, c in found if near(mx, my, ring) and not near(mx, my, pad)]
+            hits += [(k, t, c) for mx, my, c in here if all(np.hypot(mx - px, my - py) >= link for px, py, _ in prev[k])]
+            prev[k] = here
+    groups = []
+    for i, (_, _, c) in enumerate(hits):
+        for grp in groups:
+            if np.abs(hits[grp[0]][2] - c).max() < tol:
+                grp.append(i)
+                break
+        else:
+            groups.append([i])
+    real = [hits[i] for i in max(groups, key=len)] if groups else []
+    picks = []
+    for start in range(len(crops) - loop + 1):
+        tally = [sum(1 for k, t, _ in real if k == n and start <= t < start + loop) for n in range(len(boxes))]
+        top = sorted(tally)
+        picks.append(tally.index(top[-1]) if top[-1] > top[-2] else None)
+    best = max(set(picks), key=picks.count)
+    if best is None:
+        return None
+    bx, by, bw, bh = boxes[best]
+    return {"points": [[x + bx + bw / 2, y + by + bh / 2]], "confidence": picks.count(best) / len(picks)}
+
+
 HANDLERS = {"labels": labels, "untouched": untouched, "pattern": pattern, "spiral": spiral, "spot": spot,
-            "kinds": kinds, "letter": letter}
+            "kinds": kinds, "letter": letter, "eggs": eggs}
 
 
 def answer(page):

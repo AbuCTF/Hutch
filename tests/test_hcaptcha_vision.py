@@ -427,6 +427,34 @@ def _meadow(bee):
     return Image.fromarray(a)
 
 
+def _yard(t, loop=24):
+    from PIL import Image
+    import numpy as np
+    a = np.full((400, 500, 3), (246, 245, 238), "uint8")
+    for y in (60, 260):
+        a[y:y + 62, 60:116] = (160, 110, 60)
+    lanes = [((420, 120), (88, 291)), ((420, 300), (88, 291)), ((420, 120), (88, 291)), ((420, 300), (88, 91))]
+    for n, ((sx, sy), (ex, ey)) in enumerate(lanes + [((420, 300), (88, 91))]):
+        s = (t % loop - 3 * n) / 14
+        if 0 <= s <= 1:
+            x, y = round(sx + (ex - sx) * s), round(sy + (ey - sy) * s)
+            a[y - 13:y + 13, x - 10:x + 10] = (240, 128, 32) if n == 4 else (240, 208, 176)
+    return Image.fromarray(a)
+
+
+def test_eggs_counts_where_each_egg_lands_not_where_it_was_thrown():
+    import pytest
+    pytest.importorskip("numpy")
+    from hutch.vision import skills
+    page = {"frames": [_yard(t) for t in range(60)], "canvas": [0, 0, 500, 400],
+            "prompt": "Click the basket that receives the most eggs"}
+    got = skills.eggs(page, {})
+    assert got and got["confidence"] >= 0.8 and 60 <= got["points"][0][0] <= 116 and 260 <= got["points"][0][1] <= 322
+    assert skills.eggs({**page, "frames": page["frames"][:1] * 60}, {}) is None
+    assert skills.eggs({**page, "frames": None}, {}) is None
+    egg = vision.route("Count only eggs. Click the basket that gets the most")
+    assert egg["name"] == "egg-basket" and egg["trial"] and egg["burst"] == [60, 0.02] and not egg["trail"]
+
 def test_untouched_flower_is_the_one_the_bee_never_visits():
     import pytest
     pytest.importorskip("numpy")

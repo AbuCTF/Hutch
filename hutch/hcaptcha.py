@@ -413,7 +413,7 @@ async def _fallback(solver, page, fam, url, page_id=None):
     x, y, w, h = _work_box(page)
     shown = page["image"].crop((x, y, x + w, y + h))
     note, marks, board = "", None, None
-    if page.get("frames"):
+    if page.get("frames") and (fam or {}).get("trail", True):
         from hutch.vision import cv
         shown = cv.trail([f.crop((x, y, x + w, y + h)) for f in page["frames"]])[0]
         note = " Red rings mark every spot where something moved to over a few seconds (the bee's visits)."
@@ -679,7 +679,7 @@ async def _solve(surf, pointer, solver, page_url, pages, fallbacks, root, record
         family = fam["name"] if fam else None
         rec["family"] = family
         if fam and fam.get("animated"):
-            page["frames"] = await burst(surf, outer)
+            page["frames"] = await burst(surf, outer, *fam.get("burst", ()))
         where["phase"] = "answer"
         answer = _local(page)
         source = "local"
