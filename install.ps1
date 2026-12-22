@@ -2,16 +2,14 @@
 #
 #   irm https://hutch.abu.rocks/ps1 | iex
 #
-# The program goes into ~\.hutch, with a Python of its own, and the commands hutch and hutch-mcp into
-# ~\.local\bin. No administrator rights are needed. A new version is tried beside the current one before it
-# takes over, so a failed update changes nothing. `hutch setup` runs at the end and asks before it touches
-# anything else: Chrome, your PATH, your agents.
+# The program goes into ~\.hutch, with a Python of its own. No administrator rights are needed. A new version is
+# tried beside the current one before it takes over, so a failed update changes nothing. `hutch setup` runs at
+# the end and asks before it touches anything else: Chrome, your PATH, your agents.
 #
 #   $env:HUTCH_REF = 'v0.47.20'    this version, or a branch such as master (default: the latest release)
 #   $env:HUTCH_YES = '1'           answer yes to every question
 #   $env:HUTCH_NO_CHROME = '1'     don't offer to install Chrome
 #   $env:HUTCH_HOME                folder for the program (default ~\.hutch)
-#   $env:HUTCH_BIN                 folder for the commands (default ~\.local\bin)
 #   $env:HUTCH_EXTRAS              optional parts: all (default), none, or a list such as mcp,patchright
 #   $env:HUTCH_SRC                 install this file or address instead of a release
 #   $env:HUTCH_RELEASES            fetch releases from here instead of GitHub
@@ -35,12 +33,17 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
     }
     $releases = Setting 'HUTCH_RELEASES' "$repo/releases"
     $root = [IO.Path]::GetFullPath((Setting 'HUTCH_HOME' (Join-Path $HOME '.hutch')))
-    $bin = [IO.Path]::GetFullPath((Setting 'HUTCH_BIN' (Join-Path $HOME '.local\bin')))
     $extras = Setting 'HUTCH_EXTRAS' 'all'
     $ref = Setting 'HUTCH_REF' ''
-    $uvSettings = 'UV_SYSTEM_CERTS', 'UV_NO_PROGRESS', 'UV_PYTHON_INSTALL_DIR', 'UV_CACHE_DIR', 'UV_PYTHON_PREFERENCE'
+    $changed = 'HUTCH_HOME', 'UV_SYSTEM_CERTS', 'UV_NO_PROGRESS', 'UV_PYTHON_INSTALL_DIR', 'UV_CACHE_DIR', 'UV_PYTHON_PREFERENCE'
     $theirs = @{}
-    foreach ($name in $uvSettings) { $theirs[$name] = [Environment]::GetEnvironmentVariable($name) }
+    foreach ($name in $changed) { $theirs[$name] = [Environment]::GetEnvironmentVariable($name) }
+    function Restore-Settings {
+        foreach ($name in $changed) {
+            if ($null -eq $theirs[$name]) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+            else { Set-Item "Env:$name" $theirs[$name] }
+        }
+    }
     $yes = $env:HUTCH_YES -eq '1'
     $updating = $env:HUTCH_UPDATE -eq '1'
     $venv = Join-Path $root 'venv'
@@ -58,6 +61,12 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
         $e = New-Object System.Exception $text
         if ($hint) { $e.Data['hint'] = $hint }
         throw $e
+    }
+    function Sha256($file) {
+        # Get-FileHash is missing in a Windows PowerShell that was started from PowerShell 7
+        $stream = [IO.File]::OpenRead($file)
+        try { -join ([Security.Cryptography.SHA256]::Create().ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) }
+        finally { $stream.Dispose() }
     }
     function Fetch($url, $file) { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file -TimeoutSec 600 }
     function Quoted($value) {
@@ -117,15 +126,15 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
 
     # ---------------------------------------------------------------- uninstall
     if ($env:HUTCH_UNINSTALL -eq '1' -or $Action -eq 'uninstall') {
-        $env:HUTCH_HOME = $root; $env:HUTCH_BIN = $bin
+        $env:HUTCH_HOME = $root
         if (Test-Path (Join-Path $venv 'Lib\site-packages\hutch\install.py')) {
             $arguments = @('uninstall') + $(if ($yes) { '--yes' })
-            & (Join-Path $venv 'Scripts\hutch.exe') @arguments
+            try { & (Join-Path $venv 'Scripts\hutch.exe') @arguments } finally { Restore-Settings }
             $hutch.code = $LASTEXITCODE
             return
         }
-        foreach ($name in 'hutch.cmd', 'hutch-mcp.cmd', 'hutch.exe', 'hutch-mcp.exe') {
-            Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $bin $name)
+        foreach ($name in 'hutch.cmd', 'hutch-mcp.cmd') {
+            Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $HOME ".local\bin\$name")
         }
         if (Test-Path $venv) { cmd /c rmdir /s /q $venv }
         foreach ($name in 'versions', 'uv', 'python', 'logs') {
@@ -186,7 +195,6 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
                 Write-Host 'Your profiles and sign-ins stay.'
             } else {
                 Write-Host "$what goes into $(Short $root), about 700 MB."
-                Write-Host "Its commands, hutch and hutch-mcp, go into $(Short $bin)."
                 Write-Host "It needs no administrator rights. Setup asks before it changes anything else."
             }
             Write-Host ''
@@ -196,7 +204,7 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
             }
         }
 
-        New-Item -ItemType Directory -Force (Join-Path $root 'versions'), (Join-Path $root 'logs'), $bin | Out-Null
+        New-Item -ItemType Directory -Force (Join-Path $root 'versions'), (Join-Path $root 'logs') | Out-Null
         Set-Content -Encoding UTF8 $log ''
         $claim = Join-Path $root '.installing'
         if (Test-Path $claim) {
@@ -221,7 +229,7 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
                 try { Fetch $url "$tmp\uv.zip"; Fetch "$url.sha256" "$tmp\uv.sha256" } catch {
                     Stop-Install "uv, which installs Python packages, can't be downloaded: $($_.Exception.Message)" 'Check that this computer reaches github.com, then try again.'
                 }
-                if ((Get-FileHash "$tmp\uv.zip").Hash -ne ((Get-Content "$tmp\uv.sha256") -split '\s+')[0]) { Stop-Checksum $url }
+                if ((Sha256 "$tmp\uv.zip") -ne ((Get-Content "$tmp\uv.sha256") -split '\s+')[0]) { Stop-Checksum $url }
                 Add-Type -AssemblyName System.IO.Compression.FileSystem
                 [IO.Compression.ZipFile]::ExtractToDirectory("$tmp\uv.zip", "$tmp\uv")
                 New-Item -ItemType Directory -Force (Join-Path $root 'uv') | Out-Null
@@ -246,7 +254,7 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
             try { Fetch $source "$tmp\$wheel" } catch {
                 Stop-Install "Hutch $version can't be downloaded: $($_.Exception.Message)" 'Check that this computer reaches github.com, then try again.'
             }
-            if ((Get-FileHash "$tmp\$wheel").Hash -ne $expected) { Stop-Checksum $source }
+            if ((Sha256 "$tmp\$wheel") -ne $expected) { Stop-Checksum $source }
             $source = ([Uri]"$tmp\$wheel").AbsoluteUri
         }
         if (-not (Work "Downloading Hutch $version" $uv @('pip', 'install', '--python', $python, "$package @ $source"))) {
@@ -260,8 +268,8 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
         # ------------------------------------------------------------ hand over
         if (Test-Path (Join-Path $dir 'Lib\site-packages\hutch\install.py')) {
             # from here on Hutch does the work: it tries the new version, switches to it, and removes it if it fails
-            $env:HUTCH_HOME = $root; $env:HUTCH_BIN = $bin
-            $arguments = @('-m', 'hutch.install', 'finish', '--extras', $extras, '--source', $source)
+            $env:HUTCH_HOME = $root
+            $arguments = @('-I', '-m', 'hutch.install', 'finish', '--extras', $extras, '--source', $source)
             if ($ref) { $arguments += '--ref', $ref }
             & $python @arguments
             $hutch.code = $LASTEXITCODE
@@ -275,14 +283,15 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
             if ((Get-Item -Force $venv).Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir $venv }
             else { Move-Item $venv (Join-Path $root 'versions\before') }
         }
+        New-Item -ItemType Directory -Force "$dir\bin" | Out-Null
+        foreach ($command in 'hutch', 'hutch-mcp') { Copy-Item "$dir\Scripts\$command.exe" "$dir\bin" }
         New-Item -ItemType Junction -Path $venv -Target $dir | Out-Null
-        foreach ($command in 'hutch', 'hutch-mcp') { Copy-Item -Force "$dir\Scripts\$command.exe" $bin }
         $dir = $null
         Good "Hutch $now is installed"
         Write-Host "`nThis version has no hutch setup and no hutch update."
         Write-Host 'To connect it to an agent: hutch mcp install --help'
         Write-Host 'To return to the newest version: irm https://hutch.abu.rocks/ps1 | iex'
-        if (($env:Path -split ';') -notcontains $bin) { Write-Host "Add $bin to your PATH to use the hutch command." }
+        if (($env:Path -split ';') -notcontains "$venv\bin") { Write-Host "Add $venv\bin to your PATH to use the hutch command." }
     } catch {
         Write-Host ''
         Write-Host 'hutch:' -ForegroundColor Red -NoNewline
@@ -290,10 +299,7 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
         if ($_.Exception.Data['hint']) { Write-Host "       $($_.Exception.Data['hint'])" }
         $hutch.code = 1
     } finally {
-        foreach ($name in $uvSettings) {
-            if ($null -eq $theirs[$name]) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
-            else { Set-Item "Env:$name" $theirs[$name] }
-        }
+        Restore-Settings
         foreach ($path in $dir, $lock, $tmp) {
             # a program that has just ended, or a virus scanner, can hold its files a moment longer
             for ($n = 0; $path -and $n -lt 4 -and (Test-Path $path); $n++) {

@@ -1090,7 +1090,9 @@ def build_parser():
     c.add_argument("agents", nargs="*", metavar="agent", help=", ".join(clients.AGENTS))
     c.add_argument("--all", action="store_true", help="every agent found on this computer")
     c.add_argument("--check", action="store_true", help="only see whether the connections work")
-    c.add_argument("--few-tools", "--lean", action="store_true", help="offer 3 tools instead of the full list; costs the agent far fewer tokens")
+    c.add_argument("--few-tools", "--lean", action="store_true", default=None,
+                   help="offer 3 tools instead of the full list; costs the agent far fewer tokens")
+    c.add_argument("--all-tools", dest="few_tools", action="store_false", default=None, help="offer the full list again")
     c.add_argument("--project", nargs="?", const=".", metavar="FOLDER",
                    help="connect everyone who works on this repository, cloud sessions included")
     c.add_argument("--print", action="store_true", dest="show", help="print the settings for any other agent")
@@ -1131,7 +1133,7 @@ def build_parser():
     mi.add_argument("--client", action="append", metavar="AGENT", help="agent to connect, repeatable")
     mi.add_argument("--all", action="store_true", help="every agent found")
     mi.add_argument("--list", action="store_true", help="print the agents found, one a line")
-    mi.add_argument("--lean", action="store_true", help="offer 3 tools instead of the full list")
+    mi.add_argument("--lean", action="store_true", default=None, help="offer 3 tools instead of the full list")
     mi.add_argument("--dry-run", action="store_true", help="say what would change, change nothing")
     mi.set_defaults(func=_lazy("clients", "cmd_mcp_install"))
 

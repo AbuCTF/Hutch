@@ -5,6 +5,7 @@ this is safe to run again. A settings file Hutch can't rewrite without losing so
 left alone, and the person gets the lines to paste.
 """
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -63,8 +64,23 @@ class Server:
     no_screen: bool = False  # the agent starts it without the variables a window needs
 
 
-def _server(few_tools=False):
-    return Server(mcp_command(), env={"HUTCH_TOOLS": "lean"} if few_tools else {})
+FEW_TOOLS = False  # what a new connection offers when nobody says; --few-tools and --all-tools do
+
+
+def _tools_env(few_tools, present=None):
+    """The choice that was made, or else the one the present entry holds, or else FEW_TOOLS."""
+    if few_tools is None:
+        few_tools = FEW_TOOLS if present is None else present.get("HUTCH_TOOLS") == "lean"
+    return {"HUTCH_TOOLS": "lean"} if few_tools else {}
+
+
+def _server(few_tools=None, agent=None):
+    present = None
+    if agent and few_tools is None:
+        with contextlib.suppress(ui.Fail):
+            entry = agent.read()
+            present = entry.env if entry else None
+    return Server(mcp_command(), env=_tools_env(few_tools, present))
 
 
 # ------------------------------------------------------------------ settings files
@@ -444,10 +460,10 @@ def _agent(name):
     return AGENTS[alias]
 
 
-def install(client, *, dry_run=False, few_tools=False):
+def install(client, *, dry_run=False, few_tools=None):
     """Connect one agent. Returns a line that says what changed."""
     agent = _agent(client)
-    where = agent.write(_server(few_tools), dry_run)
+    where = agent.write(_server(few_tools, agent), dry_run)
     return f"{agent.label}: {'would change' if dry_run else 'changed'} {ui.listing(where)}"
 
 
@@ -627,13 +643,14 @@ def _say_after(todo):
         ui.say("\n" + "\n".join(f"{line}." for line in todo))
 
 
-def connect(names, *, few_tools=False, dry_run=False):
+def connect(names, *, few_tools=None, dry_run=False):
     """Connect these agents, then start the server once. Returns what is left for the person to do. Raises when
     one could not be connected or nothing answers."""
-    server, failed, done = _server(few_tools), [], []
+    failed, done = [], []
     wide = max(len(AGENTS[n].label) for n in names)
     for name in names:
         agent = AGENTS[name]
+        server = _server(few_tools, agent)
         try:
             where = agent.write(server, dry_run)
         except ui.Fail as e:
@@ -764,7 +781,7 @@ End a step in `=> "text"` to wait until that text shows.
 """
 
 
-def connect_project(folder, *, few_tools=False, dry_run=False):
+def connect_project(folder, *, few_tools=None, dry_run=False):
     root = os.path.abspath(folder)
     if not os.path.isdir(root):
         raise ui.Fail(f"there is no folder {folder}")
@@ -772,7 +789,9 @@ def connect_project(folder, *, few_tools=False, dry_run=False):
     data, text = _load_json(config)
     if not isinstance(data.get("mcpServers"), dict):
         data["mcpServers"] = {}
-    data["mcpServers"][NAME] = {"command": "hutch-mcp", **({"env": {"HUTCH_TOOLS": "lean"}} if few_tools else {})}
+    present = data["mcpServers"].get(NAME)
+    env = _tools_env(few_tools, present.get("env") or {} if isinstance(present, dict) else None)
+    data["mcpServers"][NAME] = {"command": "hutch-mcp", **({"env": env} if env else {})}
     skill = os.path.join(root, ".claude", "skills", "hutch", "SKILL.md")
     for path, content, purpose in (
             (config, _dump_json(data, text), "starts Hutch's server for this repository"),

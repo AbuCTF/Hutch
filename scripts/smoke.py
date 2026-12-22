@@ -27,6 +27,8 @@ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     work = pathlib.Path(tempfile.mkdtemp(prefix="hutch-smoke-"))
     base = work / "profiles"
     page = work / "page.html"

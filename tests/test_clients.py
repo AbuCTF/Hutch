@@ -277,3 +277,19 @@ def test_project_mode_adds_to_the_repository_and_keeps_its_other_servers(tmp_pat
     clients.connect_project(str(tmp_path), few_tools=True)
     out = capsys.readouterr().out
     assert out.count("Unchanged:") == 2 and "Wrote" not in out
+
+
+def test_the_choice_of_tools_stays_until_somebody_changes_it(home):
+    path = home / ".cursor" / "mcp.json"
+    path.parent.mkdir()
+
+    def lean():
+        return json.loads(path.read_text())["mcpServers"]["hutch"].get("env", {}).get("HUTCH_TOOLS") == "lean"
+    clients.install("cursor")
+    assert lean() == clients.FEW_TOOLS
+    clients.install("cursor", few_tools=True)
+    clients.install("cursor")
+    assert lean()
+    clients.install("cursor", few_tools=False)
+    clients.install("cursor")
+    assert not lean()

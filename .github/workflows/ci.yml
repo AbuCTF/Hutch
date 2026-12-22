@@ -103,3 +103,26 @@ jobs:
         continue-on-error: true
       - name: End-to-end smoke (create, launch, screenshot, destroy)
         run: python scripts/smoke.py
+
+  installer:
+    name: installer (${{ matrix.os }}${{ matrix.shell && ', ' }}${{ matrix.shell }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+          - os: windows-latest
+            shell: powershell
+          - os: windows-latest
+            shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build
+      - name: Install, use, update, go back, uninstall
+        run: python scripts/try_installer.py ${{ matrix.shell }}

@@ -292,14 +292,14 @@ install_package() {
 
 take_over() {
     new="$dir"
-    if ! "$new/bin/python" -c 'import hutch.install' 2>/dev/null; then
+    if ! "$new/bin/python" -I -c 'import hutch.install' 2>/dev/null; then
         take_over_old
         return
     fi
     HUTCH_HOME="$home" HUTCH_BIN="$bin"
     export HUTCH_HOME HUTCH_BIN
     # from here on Hutch does the work: it tries the new version, switches to it and removes it when it fails
-    set -- "$new/bin/python" -m hutch.install finish --ref "$ref" --source "$source" --extras "$extras"
+    set -- "$new/bin/python" -I -m hutch.install finish --ref "$ref" --source "$source" --extras "$extras"
     dir=""
     if [ "$tty" = 1 ]; then "$@" </dev/tty; else "$@" </dev/null; fi || exit $?
 }
@@ -323,7 +323,7 @@ take_over_old() {
 }
 
 uninstall() {
-    if [ -x "$home/venv/bin/python" ] && "$home/venv/bin/python" -c 'import hutch.install' 2>/dev/null; then
+    if [ -x "$home/venv/bin/python" ] && "$home/venv/bin/python" -I -c 'import hutch.install' 2>/dev/null; then
         HUTCH_HOME="$home" HUTCH_BIN="$bin"
         export HUTCH_HOME HUTCH_BIN
         set -- "$home/venv/bin/hutch" uninstall

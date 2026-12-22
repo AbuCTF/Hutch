@@ -81,6 +81,10 @@ def _save_receipt(**changes):
 
 
 def bin_dir():
+    """The folder on the PATH. Windows won't replace or rename a program that runs, so there each version has a
+    folder with the commands and the PATH goes through ~/.hutch/venv: switching versions touches no file."""
+    if _WINDOWS:
+        return os.path.join(_current(), "bin")
     return os.path.abspath(os.path.expanduser(
         os.environ.get("HUTCH_BIN") or _receipt().get("bin") or os.path.join("~", ".local", "bin")))
 
@@ -99,7 +103,7 @@ def _version_of(folder):
     if known:
         return known
     try:
-        out = subprocess.run([_python(folder), "-m", "hutch", "--version"], capture_output=True, text=True,
+        out = subprocess.run([_python(folder), "-I", "-m", "hutch", "--version"], capture_output=True, text=True,
                              timeout=60, stdin=subprocess.DEVNULL).stdout
         return out.split()[1]
     except (OSError, IndexError, subprocess.TimeoutExpired):
@@ -196,7 +200,7 @@ def _prune(*keep):
     for name in os.listdir(_versions()):
         folder = os.path.join(_versions(), name)
         if os.path.realpath(folder) not in kept:
-            shutil.rmtree(folder, ignore_errors=True)
+            _remove_version(folder)
     pythons = os.path.join(home(), "python")
     used = [_base_python(folder) for folder in kept]
     if not all(used):
@@ -206,6 +210,17 @@ def _prune(*keep):
         if name.startswith("cpython-") and not any(p == folder or p.startswith(folder + os.sep) for p in used):
             _drop_link(os.path.join(pythons, name))
             shutil.rmtree(folder, ignore_errors=True)
+
+
+def _remove_version(folder):
+    if _WINDOWS:
+        # renaming fails while a program in it runs, and then all of it stays, not just what is locked
+        try:
+            os.rename(folder, folder + ".old")
+        except OSError:
+            return
+        folder += ".old"
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 def _base_python(folder):
@@ -235,8 +250,6 @@ def _is_ours(path):
     if os.path.islink(path):
         target = os.path.join(os.path.dirname(path), os.readlink(path))
         return os.path.abspath(target).startswith(home() + os.sep)
-    if path.endswith(".exe"):
-        return os.path.basename(path) in _receipt().get("commands", ())
     with contextlib.suppress(OSError):
         with open(path, encoding="utf-8", errors="replace") as f:
             return home().lower() in f.read(4096).lower()
@@ -245,51 +258,34 @@ def _is_ours(path):
 
 def _link_commands(folder):
     """Put hutch and hutch-mcp into the bin folder. Returns the names somebody else's program already has."""
+    if _WINDOWS:
+        os.makedirs(os.path.join(folder, "bin"), exist_ok=True)
+        for name in _COMMANDS:
+            shutil.copyfile(os.path.join(folder, _SCRIPTS, name + ".exe"), os.path.join(folder, "bin", name + ".exe"))
+        for place in _commands():
+            _unlink(place)
+        return []
     where, taken = bin_dir(), []
     os.makedirs(where, exist_ok=True)
     for name in _COMMANDS:
-        place = os.path.join(where, name + _EXE)
+        place = os.path.join(where, name)
         if os.path.lexists(place) and not _is_ours(place):
             if not ui.ask(f"{ui.path(place)} belongs to another program. Replace it?", default=False):
                 taken.append(place)
                 continue
-        if _WINDOWS:
-            _place_exe(os.path.join(folder, _SCRIPTS, name + ".exe"), place)
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(where, name + ".cmd"))  # what earlier installers put here
-        else:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(place + ".new")
-            os.symlink(os.path.join(_current(), _SCRIPTS, name), place + ".new")
-            os.replace(place + ".new", place)
-    _save_receipt(bin=where, commands=[n + _EXE for n in _COMMANDS if os.path.join(where, n + _EXE) not in taken])
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(place + ".new")
+        os.symlink(os.path.join(_current(), _SCRIPTS, name), place + ".new")
+        os.replace(place + ".new", place)
+    _save_receipt(bin=where)
     return taken
 
 
-def _place_exe(source, place):
-    """Copy a program over one that may be running: Windows allows renaming that one, not replacing it."""
-    folder = os.path.dirname(place)
-    for old in os.listdir(folder):
-        if old.startswith(".hutch-old-"):
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(folder, old))
-    if os.path.exists(place):
-        try:
-            os.replace(place, os.path.join(folder, f".hutch-old-{os.getpid()}-{os.path.basename(place)}"))
-        except OSError:
-            raise Fail(f"{ui.path(place)} is in use, so it can't be replaced",
-                       "close the agents and terminals that run it, then try again") from None
-    shutil.copyfile(source, place)
-
-
-def _remove_commands():
-    gone = []
-    for name in _COMMANDS:
-        for ending in (_EXE, ".cmd") if _WINDOWS else ("",):
-            place = os.path.join(bin_dir(), name + ending)
-            if os.path.lexists(place) and _is_ours(place):
-                gone.append(place)
-    return gone
+def _commands():
+    """The commands outside ~/.hutch. On Windows only earlier installers made some."""
+    folder, ending = (os.path.expanduser(os.path.join("~", ".local", "bin")), ".cmd") if _WINDOWS else (bin_dir(), "")
+    places = [os.path.join(folder, name + ending) for name in _COMMANDS]
+    return [p for p in places if os.path.lexists(p) and _is_ours(p)]
 
 
 # ------------------------------------------------------------------ PATH
@@ -298,14 +294,27 @@ def _on_path(folder):
     return any(entry and _same(entry, folder) for entry in os.environ.get("PATH", "").split(os.pathsep))
 
 
+def on_path_in_new_terminals():
+    """Whether Hutch is on the PATH that the next terminal gets; this one may be older."""
+    if _WINDOWS:
+        return any(_same(os.path.expandvars(p), bin_dir()) for p in _windows_path()[0])
+    file = _shell_file()
+    with contextlib.suppress(OSError), open(file or "", encoding="utf-8", errors="replace") as f:
+        return _PATH_NOTE in f.read()
+    return False
+
+
 def _shell_file():
     """The file this person's shell reads, or None for a shell Hutch doesn't know."""
     user, shell = os.path.expanduser("~"), os.path.basename(os.environ.get("SHELL") or "")
     if shell == "zsh":
         return os.path.join(os.environ.get("ZDOTDIR") or user, ".zshrc")
     if shell == "bash":
-        # on a Mac every terminal opens a login shell, which doesn't read .bashrc
-        return os.path.join(user, ".bash_profile" if sys.platform == "darwin" else ".bashrc")
+        if sys.platform != "darwin":
+            return os.path.join(user, ".bashrc")
+        # on a Mac every terminal opens a login shell, which reads the first of these and no other
+        logins = [os.path.join(user, n) for n in (".bash_profile", ".bash_login", ".profile")]
+        return next(filter(os.path.exists, logins), logins[0])
     if shell == "fish":
         return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(user, ".config"), "fish", "conf.d", "hutch.fish")
     if shell in ("sh", "dash", "ksh"):
@@ -366,19 +375,26 @@ def _take_off_path(place):
         f.write(text)
 
 
+def _windows_path():
+    """(entries, registry type) of the person's own PATH."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+        try:
+            value, kind = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            value, kind = "", winreg.REG_EXPAND_SZ
+    return [p for p in value.split(";") if p], kind
+
+
 def _edit_windows_path(change):
     """Edit the person's own PATH in the registry, keeping its type: rewriting it expanded would freeze every
     %VARIABLE% in it. Then tell the programs that are open."""
     import ctypes
     import winreg
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
-        try:
-            value, kind = winreg.QueryValueEx(key, "Path")
-        except FileNotFoundError:
-            value, kind = "", winreg.REG_EXPAND_SZ
-        parts = [p for p in value.split(";") if p]
-        fresh = change(parts)
-        if fresh != parts:
+    parts, kind = _windows_path()
+    fresh = change(parts)
+    if fresh != parts:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_WRITE) as key:
             winreg.SetValueEx(key, "Path", 0, kind, ";".join(fresh))
     with contextlib.suppress(Exception):
         ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, 0, "Environment", 2, 5000, None)
@@ -404,7 +420,7 @@ def _chrome_ways():
     google = "https://dl.google.com/linux/direct/google-chrome-stable_current_"
     arm = browser.platform_summary()["machine"].lower() in ("aarch64", "arm64")
     if _WINDOWS:
-        ways = [[["powershell", "-NoProfile", "-Command", "exit 0"], [sys.executable, "-m", "playwright", "install", "chrome"]]]
+        ways = [[["powershell", "-NoProfile", "-Command", "exit 0"], [sys.executable, "-I", "-m", "playwright", "install", "chrome"]]]
         if shutil.which("winget"):
             ways.insert(0, [["winget", "install", "--exact", "--id", "Google.Chrome", "--source", "winget", "--silent",
                              "--accept-source-agreements", "--accept-package-agreements"]])
@@ -412,7 +428,7 @@ def _chrome_ways():
     if sys.platform == "darwin":
         if shutil.which("brew"):
             return "with Homebrew", [[["brew", "install", "--cask", "google-chrome"]]]
-        return "from Google", [[[sys.executable, "-m", "playwright", "install", "chrome"]]]
+        return "from Google", [[[sys.executable, "-I", "-m", "playwright", "install", "chrome"]]]
     asks = "it needs your password" if _sudo() else "from Google"
     if shutil.which("apt-get"):
         file = os.path.join(tempfile.gettempdir(), f"google-chrome-{os.getpid()}.deb")
@@ -459,7 +475,7 @@ def _setup_browser(offer):
         if not ui.ask("    Get Chromium, the open source version, to use until then? About 180 MB.", unattended=True):
             return False
         with contextlib.suppress(Fail), ui.progress("Downloading Chromium"):
-            if _run_logged([sys.executable, "-m", "playwright", "install", "chromium", "--no-shell"]):
+            if _run_logged([sys.executable, "-I", "-m", "playwright", "install", "chromium", "--no-shell"]):
                 raise Fail("the download failed") from None
     try:
         browser.find_executable("chromium")
@@ -555,7 +571,7 @@ def _setup_path(todo):
     if not here:
         ui.note(f"  {ui.mark('warn', sys.stderr)} {ui.path(where)} is not on your PATH, and Hutch doesn't know this shell")
         todo.append(by_hand)
-    elif os.path.exists(file or "") and _PATH_NOTE in open(file, encoding="utf-8", errors="replace").read():
+    elif on_path_in_new_terminals():
         ui.note(f"  {ui.mark('ok', sys.stderr)} The hutch command is on your PATH in new terminals")
     elif ui.ask(f"  {ui.mark('warn', sys.stderr)} {ui.path(where)} holds the hutch command and is not on your PATH.\n    Add it {here}?"):
         _add_to_path(where)
@@ -740,9 +756,12 @@ def _run_installer(ref):
         text = _fetch(source)
     except OSError as e:
         raise Fail(f"can't download the installer: {e}", "check that this computer reaches github.com") from None
-    env = {**os.environ, "HUTCH_UPDATE": "1", "HUTCH_REF": ref, "HUTCH_HOME": home(), "HUTCH_BIN": bin_dir()}
+    env = {**os.environ, "HUTCH_UPDATE": "1", "HUTCH_REF": ref, "HUTCH_HOME": home()}
+    if not _WINDOWS:
+        env["HUTCH_BIN"] = bin_dir()
     env.setdefault("HUTCH_EXTRAS", _facts(sys.prefix).get("extras") or "all")
     env.pop("HUTCH_SRC", None)
+    env.pop("PSModulePath", None)  # PowerShell 7 leaves its own modules there, which Windows PowerShell can't load
     if ui.assume_yes:
         env["HUTCH_YES"] = "1"
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -790,7 +809,7 @@ def cmd_uninstall(args):
                     "checkout": "remove it by deleting the checkout"}.get(how, f"remove it with: {sys.executable} -m pip uninstall hutch"))
     program = [p for p in (_versions(), _current(), *(os.path.join(home(), n) for n in ("python", "uv", "logs", "install.json")),
                            os.path.expanduser("~/.cache/hutch")) if os.path.lexists(p)]
-    commands = _remove_commands()
+    commands = _commands()
     paths = _path_places()
     agents = [r for r in clients.states() if r["connected"] and _belongs_here(r.get("command"))]
     data = _data()
@@ -798,7 +817,7 @@ def cmd_uninstall(args):
     ui.out("This removes:")
     rows = [("the program", f"{ui.path(home())}, {ui.size(_size(program))}")]
     if commands:
-        rows.append(("the commands", f"{ui.listing(os.path.splitext(os.path.basename(c))[0] for c in commands)} in {ui.path(bin_dir())}"))
+        rows.append(("the commands", f"{ui.listing(os.path.splitext(os.path.basename(c))[0] for c in commands)} in {ui.path(os.path.dirname(commands[0]))}"))
     if paths:
         rows.append(("the PATH entry", ui.listing("your user settings" if p == "registry" else ui.path(p) for p in paths)))
     if agents:
@@ -829,8 +848,6 @@ def cmd_uninstall(args):
         _close_browsers()
         for _what, path in data:
             shutil.rmtree(path, ignore_errors=True) if os.path.isdir(path) else _unlink(path)
-    if _WINDOWS and os.path.isdir(bin_dir()):
-        commands += [os.path.join(bin_dir(), n) for n in os.listdir(bin_dir()) if n.startswith(".hutch-old-")]
     left = _delete_program([*commands, *program])
     ui.say()
     with contextlib.suppress(OSError):

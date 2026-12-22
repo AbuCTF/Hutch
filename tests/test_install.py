@@ -99,7 +99,17 @@ def test_commands_are_linked_but_another_program_of_that_name_stays(home, monkey
     assert (where / "hutch-mcp").read_text() == "1.0"
     install._switch(str(_version(home, "1.1")))
     assert (where / "hutch-mcp").read_text() == "1.1"
-    assert install._remove_commands() == [str(where / "hutch-mcp")]
+    assert install._commands() == [str(where / "hutch-mcp")]
+
+
+@posix
+def test_on_a_mac_bash_keeps_the_login_file_it_reads(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert install._shell_file() == str(tmp_path / ".bash_profile")
+    (tmp_path / ".profile").write_text("export EDITOR=vi\n")  # a new .bash_profile would hide this one
+    assert install._shell_file() == str(tmp_path / ".profile")
 
 
 @posix
@@ -186,6 +196,9 @@ def machine(tmp_path):
     releases = tmp_path / "releases"
     user = tmp_path / "user"
     user.mkdir()
+    started_in = tmp_path / "a checkout"  # its folder of the same name must not be what gets installed
+    (started_in / "hutch").mkdir(parents=True)
+    (started_in / "hutch" / "__init__.py").write_text("raise SystemExit('imported the folder it was started in')")
 
     def release(number, *, damaged=False):
         folder = releases / "download" / f"v{number}"
@@ -201,7 +214,7 @@ def machine(tmp_path):
         (latest / "download").symlink_to(folder)
 
     def run(*command, **env):
-        return subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, env={
+        return subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, cwd=started_in, env={
             "HOME": str(user), "PATH": f"{user}/.local/bin:{tools}:/usr/bin:/bin", "LANG": "C.UTF-8", "SHELL": "/bin/bash",
             "HUTCH_RELEASES": releases.as_uri(), "HUTCH_NO_CHROME": "1",
             "PLAYWRIGHT_BROWSERS_PATH": os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""), **env})

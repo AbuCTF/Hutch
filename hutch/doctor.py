@@ -72,7 +72,9 @@ def _program():
            "checkout": "from a checkout", "pip": "installed with pip"}[install.method()]
     yield _row("Program", "Version", "ok", f"{__version__}, {how}, in {ui.path(os.path.abspath(sys.prefix))}")
     found, own = shutil.which("hutch"), os.path.join(os.path.dirname(sys.executable), "hutch" + install._EXE)
-    if not found:
+    if not found and install.method() == "installer" and install.on_path_in_new_terminals():
+        yield _row("Program", "Command", "ok", "hutch, in new terminals")
+    elif not found:
         yield _row("Program", "Command", "warn", "hutch is not on your PATH", "hutch setup adds it")
     elif install.method() == "installer" and os.name != "nt" and not install._same(found, own):
         yield _row("Program", "Command", "warn", f"typing hutch starts {ui.path(found)}, another program or version",
