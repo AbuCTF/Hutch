@@ -135,6 +135,7 @@ async def test_runs_on_a_shared_browser_reuse_the_agent_tab_and_watch_only_it(ba
 @pytest.mark.asyncio
 async def test_tabs_close_shuts_the_listed_tabs_only(base, monkeypatch, capsys):
     import argparse
+    import asyncio
 
     from hutch import cli
 
@@ -148,6 +149,10 @@ async def test_tabs_close_shuts_the_listed_tabs_only(base, monkeypatch, capsys):
         assert sorted(order) == listed
         args.close = [order.index("spare"), order.index("mail")]
         await cli.cmd_tabs(None, args)
+        for _ in range(50):  # chrome answers closeTarget before the tab is gone
+            if len(await _page_urls(info)) == 2:
+                break
+            await asyncio.sleep(0.05)
         assert await _page_urls(info) == ["about:blank", "docs"]
         args.close = [9]
         with pytest.raises(SystemExit, match="no tab 9"):

@@ -143,5 +143,4 @@ async def test_intercept_covers_popups_from_their_first_request(pool):
         await (await info.value).wait_for_load_state()
         assert "/secret-after-clear" in hits
     finally:
-        server.close()
-        await server.wait_closed()
+        server.close()  # wait_closed() would wait for a connection chrome opened ahead and never used

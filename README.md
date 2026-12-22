@@ -98,6 +98,8 @@ curl -fsSL hutch.abu.rocks | sh
 Windows, in PowerShell: `irm hutch.abu.rocks/ps1 | iex`. The installer finds your Python (or uv), installs
 hutch into its own virtualenv, finds or offers Chrome, runs doctor, and offers to wire hutch into any agent
 clients it finds. Re-run to upgrade in place. Remove with `curl -fsSL hutch.abu.rocks | HUTCH_UNINSTALL=1 sh`.
+Go back to a release with its tag: `curl -fsSL hutch.abu.rocks | HUTCH_REF=v0.47.20 sh`, in PowerShell
+`$env:HUTCH_REF='v0.47.20'; irm hutch.abu.rocks/ps1 | iex`.
 Plain package install instead: `uv tool install "hutch[all] @ git+https://github.com/AbuCTF/Hutch"`.
 
 ```bash
