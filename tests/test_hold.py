@@ -285,6 +285,32 @@ async def test_a_cancelled_step_takes_its_load_with_it(held, site, step, wait):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answered", [False, True])
+async def test_a_click_stopped_right_after_its_press_takes_its_load_with_it(held, site, monkeypatch, answered):
+    session, _ = held
+    asked = Waiting()
+    await session.hold_loads(asked)
+    press, pressed = session._click, asyncio.Event()
+
+    async def slow(*args, **kwargs):
+        await press(*args, **kwargs)
+        if answered:
+            await _until(lambda: asked)
+        pressed.set()
+        await asyncio.sleep(5)
+    monkeypatch.setattr(session, "_click", slow)
+    going = asyncio.ensure_future(session.click("a"))
+    await pressed.wait()
+    going.cancel()
+    await asyncio.wait({going})
+    await asyncio.sleep(0.5)
+    assert going.cancelled() and not site.seen and len(getattr(asked, "gone", [])) == len(asked)
+    monkeypatch.undo()
+    await session.hold_loads(Asked())
+    assert (await session.do('click "Two"'))["ok"] and site.seen == ["GET /two"]
+
+
+@pytest.mark.asyncio
 async def test_questions_do_not_wait_for_each_other(held, site):
     session, asked = held
     other = await session._context.new_page()
