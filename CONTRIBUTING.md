@@ -6,7 +6,7 @@ Bug reports and pull requests are welcome.
 
 ```bash
 git clone https://github.com/AbuCTF/Hutch.git && cd Hutch
-uv venv && uv pip install -e ".[all,dev]"     # or ./setup.sh, which uses pip
+./setup.sh     # a virtual environment in .venv with every extra, and Chrome if there is none
 .venv/bin/hutch doctor
 .venv/bin/python -m pytest -q
 ```

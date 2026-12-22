@@ -33,7 +33,7 @@ def test_models_command_runs_and_degrades_without_the_extra():
                        env={**os.environ, "PYTHONPATH": root}, capture_output=True, text=True, timeout=30)
     out = r.stdout + r.stderr
     assert "Traceback" not in out  # never crashes
-    assert any(s in out for s in ("vision extra", "ready", "not pulled"))  # extra present -> status, else install hint
+    assert any(s in out for s in ("vision extra", "ready", "not downloaded"))  # extra present -> status, else install hint
 
 
 def test_enabled_respects_the_opt_in_env(monkeypatch):

@@ -4,7 +4,7 @@ import os
 import shutil
 import time
 
-from . import browser
+from . import browser, ui
 
 CACHE_DIRS = {
     "Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "GrShaderCache",
@@ -67,7 +67,7 @@ def plan(base_dir, artifacts_dir, *, days=30, caches=False):
 
 
 def remove(items):
-    for _kind, path, _size_ in items:
+    for _kind, path, _size in items:
         try:
             if os.path.isdir(path) and not os.path.islink(path):
                 shutil.rmtree(path)
@@ -84,7 +84,7 @@ def remove(items):
             parent = os.path.dirname(parent)
 
 
-def run(base_dir, artifacts_dir, *, days=30, caches=False, dry_run=False):
+def run(base_dir, artifacts_dir, *, days=30, caches=False, dry_run=False, as_json=False):
     items = plan(base_dir, artifacts_dir, days=days, caches=caches)
     if not dry_run:
         remove(items)
@@ -93,8 +93,12 @@ def run(base_dir, artifacts_dir, *, days=30, caches=False, dry_run=False):
         n, b = kinds.get(kind, (0, 0))
         kinds[kind] = (n + 1, b + size)
     total = sum(b for _n, b in kinds.values())
-    verb = "would free" if dry_run else "freed"
-    print(f"hutch gc: {len(items)} items, {total / 1048576:.1f} MB {verb}")
-    for kind, (n, b) in kinds.items():
-        print(f"  {kind:<12} {n:>5}  {b / 1048576:8.1f} MB")
+    if as_json:
+        ui.data({"dry_run": dry_run, "bytes": total, "items": [{"kind": k, "path": p, "bytes": b} for k, p, b in items]})
+        return items
+    if not items:
+        ui.say("Nothing to clean." + ("" if caches else " With --caches it also empties the caches of closed profiles."))
+        return items
+    ui.table(("WHAT", "FILES", "SIZE"), [(kind, n, ui.size(b)) for kind, (n, b) in kinds.items()])
+    ui.say(f"\n{'This would free' if dry_run else 'Freed'} {ui.size(total)}.")
     return items

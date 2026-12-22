@@ -89,50 +89,45 @@ different dates and machines. They are not merged.
 
 ## Quickstart
 
-Five minutes from nothing to an agent driving your real Chrome. Needs Python 3.10+ and Google Chrome.
+One command installs Hutch, and it needs nothing beforehand: not Python, not administrator rights.
 
 ```bash
-curl -fsSL hutch.abu.rocks | sh
+curl -fsSL https://hutch.abu.rocks | sh
 ```
 
-Windows, in PowerShell: `irm hutch.abu.rocks/ps1 | iex`. The installer finds your Python (or uv), installs
-hutch into its own virtualenv, finds or offers Chrome, runs doctor, and offers to wire hutch into any agent
-clients it finds. Re-run to upgrade in place. Remove with `curl -fsSL hutch.abu.rocks | HUTCH_UNINSTALL=1 sh`.
-Go back to a release with its tag: `curl -fsSL hutch.abu.rocks | HUTCH_REF=v0.47.20 sh`, in PowerShell
-`$env:HUTCH_REF='v0.47.20'; irm hutch.abu.rocks/ps1 | iex`.
-Plain package install instead: `uv tool install "hutch[all] @ git+https://github.com/AbuCTF/Hutch"`.
+On Windows, in PowerShell:
+
+```powershell
+irm https://hutch.abu.rocks/ps1 | iex
+```
+
+It says what goes where, then asks before each thing it changes outside `~/.hutch`: installing Chrome if there is
+none, your PATH, and the settings of the agents it finds (Claude Code, Codex, Cursor, VS Code, Claude Desktop,
+Gemini CLI, Copilot CLI, OpenCode). `hutch setup` asks the same questions again at any time.
 
 ```bash
-hutch doctor
+hutch open work https://example.com   # a window with a profile of its own, which stays signed in
+hutch connect                         # add Hutch to your agents, and start the server once to see that it answers
+hutch doctor                          # check everything; each problem comes with the command that fixes it
 ```
 
-```
-hutch doctor: linux x86_64
-  ok    playwright       1.62.0
-  --    chromium         bundled build not installed, only needed for --browser chromium
-  ok    fonts            674
-  ok    display          available
-  ok    load             7.49 over 4 cores (1.87/core)
-  ok    chrome           /opt/google/chrome/chrome 158.0.8127.88 (default)
-  --    brave            not installed
-  --    edge             not installed
-  --    profiles         0 in ~/.hutch/profiles
+Then give your agent a task: "Use hutch to open news.ycombinator.com and give me the top three titles." It works in a
+tab of its own. Your tabs and sign-ins stay untouched.
 
-all good
-```
+**Updating and going back.** `hutch update` installs the new version beside the current one and tries it first, so a
+failed update changes nothing. `hutch update --back` returns to the version before. `hutch update 0.47.20` takes that
+release, and so does the installer: `curl -fsSL https://hutch.abu.rocks | HUTCH_REF=v0.47.20 sh`, or in PowerShell
+`$env:HUTCH_REF='v0.47.20'; irm https://hutch.abu.rocks/ps1 | iex`.
 
-A `FAIL` line prints the one command that fixes it. A box with no screen shows `display  none, headless
-only`, which is fine; hutch runs headless.
+**Removing.** `hutch uninstall` takes Hutch out of your agents, your PATH and `~/.hutch`. Profiles, sign-ins and
+secrets stay, unless you add `--profiles`.
 
-```bash
-hutch create demo
-hutch screenshot demo shot.png --url https://example.com
-hutch mcp install --client claude      # or codex, cursor, vscode, claude-desktop
-```
+**Without questions.** `HUTCH_YES=1` answers yes to all of them; with no terminal the installer changes nothing outside
+its own folders. The top of [install.sh](install.sh) lists the other settings. As a plain Python package:
+`uv tool install "hutch[all] @ git+https://github.com/AbuCTF/Hutch"`.
 
-Then hand your agent a task: "Use hutch to open news.ycombinator.com and give me the top three titles."
-It drives your Chrome through hutch's MCP tools, in a tab of its own, and answers. Your own tabs and logins
-stay untouched.
+**Cloud sessions.** `hutch connect --project .` adds Hutch to a repository's own settings and writes a short guide for
+agents, so a session that starts from that repository can install Hutch by itself and use it from the shell.
 
 From Python:
 
@@ -222,10 +217,20 @@ sign-outs and password or email changes. Links off-origin are answered 204 and l
 **CLI.**
 
 ```
-hutch browse <name> [url]    open a persistent browser
-hutch call <name> <cmd> ...  run any session command (hutch call help); --tab N|agent picks the tab
-hutch ps / stop / clone / profile export|import / tabs / attach / doctor / selftest / gc
+hutch open <profile> [url]       open a browser, on a new profile if the name is new
+hutch login <profile> [url]      sign in yourself, in a window without automation
+hutch list, close, copy, delete  your profiles
+hutch export, import             move a profile to another computer, sign-ins included
+hutch do <profile> '<steps>'     several steps, then what changed
+hutch call <profile> <cmd> ...   any session command (hutch call help); --tab N|agent picks the tab
+hutch connect, disconnect        agents
+hutch setup, doctor, update      this computer
 ```
+
+`hutch help all` lists every command, `hutch help <command>` explains one. Results go to stdout and everything else to
+stderr. `--json` prints JSON where a command has data to give, `--quiet` leaves only results and errors, `--yes` answers
+the questions. The exit code is 0 when it worked, 1 when it failed and 2 for a command written wrong. The earlier
+names (`browse`, `ps`, `stop`, `clone`, `destroy`, `mcp install`) still work.
 
 ## License
 

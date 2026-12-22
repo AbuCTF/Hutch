@@ -138,4 +138,4 @@ def test_gc_plans_and_removes_without_touching_running_profiles(tmp_path, monkey
     assert (base / "stopped" / "Default" / "Cookies").read_text() == "keep"
     assert (base / "stopped" / "downloads" / "new.bin").exists()
     assert (arts / "s" / "notes.json").exists() and not (arts / "s" / "screenshots").exists()
-    assert "freed" in capsys.readouterr().out
+    assert "Freed" in capsys.readouterr().out

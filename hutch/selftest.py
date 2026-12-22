@@ -2,7 +2,7 @@
 
     hutch selftest [--json out.json] [--echo https://tls.peet.ws/api/all]
 
-Prints a table and, with --json, writes every reading. Each row says what a real Chrome should show; a row
+Prints a line for each as it finishes and, with --json, writes every reading. Each row says what a real Chrome should show; a row
 that fails points at something a site can see. Run it on a quiet machine: Cloudflare's challenge times out
 on an overloaded one and reports "older computer".
 """
@@ -16,6 +16,7 @@ import tempfile
 import time
 
 from . import driver as _driver
+from . import ui
 from .pool import Pool
 
 
@@ -148,6 +149,16 @@ async def echo(page, url):
             "userAgent": data.get("user_agent")}
 
 
+def _detail(value):
+    shown = [f"{k} {v if isinstance(v, (str, int, float)) else json.dumps(v, default=str)}"
+             for k, v in value.items() if k != "pass" and v not in (None, [], {}, "")]
+    return ui.paint(ui.clip(", ".join(shown), 110), "dim")
+
+
+def _show(name, value):
+    ui.out(f"  {ui.mark('ok' if value['pass'] else 'fail')} {name.ljust(25)} {_detail(value)}".rstrip())
+
+
 async def main(args):
     base = tempfile.mkdtemp(prefix="hutch-selftest-")
     pool = Pool(base_dir=base, max_sessions=1)
@@ -172,11 +183,13 @@ async def main(args):
         report["basics"]["native"] = verdict["native"]
         report["basics"]["native_reasons"] = verdict["reasons"]
         report["basics"]["pass"] = report["basics"]["webdriver"] is False and verdict["native"]
+        _show("basics", report["basics"])
         for name, run in checks:
             try:
                 report[name] = await run()
             except Exception as exc:
                 report[name] = {"pass": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+            _show(name, report[name])
         for url in args.echo:
             try:
                 report.setdefault("echo", {})[url] = await echo(page, url)
@@ -186,13 +199,10 @@ async def main(args):
         await pool.stop()
         shutil.rmtree(base, ignore_errors=True)
     report["seconds"] = round(time.time() - report["started"], 1)
-    rows = [(k, v) for k, v in report.items() if isinstance(v, dict) and "pass" in v]
-    for name, value in rows:
-        detail = {k: v for k, v in value.items() if k != "pass"}
-        print(f"{'PASS' if value['pass'] else 'FAIL'}  {name:26} {json.dumps(detail, default=str)[:150]}")
+    rows = [v for v in report.values() if isinstance(v, dict) and "pass" in v]
     for url, value in report.get("echo", {}).items():
-        print(f"ECHO  {url:26} {json.dumps(value)[:150]}")
-    print(f"{sum(v['pass'] for _, v in rows)}/{len(rows)} passed in {report['seconds']}s")
+        ui.out(f"  {ui.mark('none')} {url}  {_detail(value)}")
+    ui.out(f"\n{sum(v['pass'] for v in rows)} of {len(rows)} passed in {report['seconds']} s.")
     if args.json:
         with open(args.json, "w") as f:
             json.dump(report, f, indent=1, default=str)

@@ -144,19 +144,21 @@ async def test_tabs_close_shuts_the_listed_tabs_only(base, monkeypatch, capsys):
     try:
         listed = await _page_urls(info)
         args = argparse.Namespace(name="shared", base_dir=base, close=None)
-        await cli.cmd_tabs(None, args)
-        order = [line.split()[-1].rsplit("/", 1)[-1] for line in capsys.readouterr().out.splitlines()]
+        await cli.cmd_tabs(args)
+        header, *lines = capsys.readouterr().out.splitlines()
+        assert header.split() == ["TAB", "TITLE", "ADDRESS"]
+        order = [line.split()[-1].rsplit("/", 1)[-1] for line in lines]
         assert sorted(order) == listed
         args.close = [order.index("spare"), order.index("mail")]
-        await cli.cmd_tabs(None, args)
+        await cli.cmd_tabs(args)
         for _ in range(50):  # chrome answers closeTarget before the tab is gone
             if len(await _page_urls(info)) == 2:
                 break
             await asyncio.sleep(0.05)
         assert await _page_urls(info) == ["about:blank", "docs"]
         args.close = [9]
-        with pytest.raises(SystemExit, match="no tab 9"):
-            await cli.cmd_tabs(None, args)
+        with pytest.raises(cli.Fail, match="no tab 9"):
+            await cli.cmd_tabs(args)
     finally:
         app.server.shutdown()
 
@@ -181,15 +183,16 @@ async def test_hutch_call_tab_drives_the_tab_an_agent_holds(base, monkeypatch, c
             agent = await pool.get("shared", launch=True)
             await agent.goto(f"{app.base}/work")
             capsys.readouterr()
-            await cli.cmd_tabs(None, argparse.Namespace(name="shared", base_dir=base, close=None))
-            listing = capsys.readouterr().out.splitlines()
-            assert [line for line in listing if "(agent: shared, pid" in line] == [
+            await cli.cmd_tabs(argparse.Namespace(name="shared", base_dir=base, close=None))
+            header, *listing = capsys.readouterr().out.splitlines()
+            assert "USED BY" in header
+            assert [line for line in listing if "agent, process " in line] == [
                 line for line in listing if "/work" in line]
             await call("goto", f"{app.base}/moved", tab="agent")
             assert await _page_urls(info) == ["about:blank", "mail", "moved"]
             mail = next(i for i, line in enumerate(listing) if "/mail" in line)
             assert "mail" in await call("evaluate", "document.title", tab=str(mail))
-        with pytest.raises(SystemExit, match="no agent holds a tab"):
+        with pytest.raises(cli.Fail, match="no agent holds a tab"):
             await call("evaluate", "1", tab="agent")
     finally:
         app.server.shutdown()

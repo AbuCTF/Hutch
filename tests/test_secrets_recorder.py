@@ -85,7 +85,7 @@ def test_cli_secret_commands(tmp_path):
     env = {**os.environ, "HUTCH_SECRETS": str(tmp_path / "v.json")}
     run = lambda *a, input=None: subprocess.run([sys.executable, "-m", "hutch.cli", *a], input=input,
                                                 capture_output=True, text=True, env=env, timeout=30)
-    assert run("secret", "set", "gh", "--domain", "github.com", input="tok\n").stdout == "saved: gh\n"
+    assert run("secret", "set", "gh", "--domain", "github.com", input="tok\n").stdout.startswith("Saved gh.")
     assert "gh" in run("secret", "list").stdout and "github.com" in run("secret", "list").stdout
     assert "tok" not in run("secret", "list").stdout
     assert run("secret", "rm", "gh").returncode == 0

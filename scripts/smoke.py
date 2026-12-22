@@ -36,7 +36,7 @@ def main():
     def hutch(*args, check=True):
         cmd = ["hutch", "--base-dir", str(base), *args]
         print("$", " ".join(cmd), flush=True)
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.stdout:
             print(proc.stdout, end="", flush=True)
         if proc.stderr:
@@ -58,7 +58,7 @@ def main():
             raise SystemExit(f"smoke: screenshot suspiciously small ({len(data)} bytes)")
         print(f"SMOKE OK: {len(data)} byte PNG", flush=True)
     finally:
-        hutch("destroy", "smoke", check=False)
+        hutch("delete", "smoke", "--yes", check=False)
         shutil.rmtree(work, ignore_errors=True)
 
 
