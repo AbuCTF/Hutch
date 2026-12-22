@@ -3,7 +3,6 @@
 import asyncio
 import http.server
 import io
-import sys
 import threading
 import time
 
@@ -132,18 +131,64 @@ async def test_a_phone_has_no_scrollbars(shown):
     session, view, viewer = shown
     widths = "[innerWidth, document.documentElement.clientWidth]"
     with_bars = await _in_page(session, widths)
-    # on Windows and macOS a window does not get as narrow as a phone: 400 was asked for there and never came
-    narrow = 400 if sys.platform.startswith("linux") else 600
-    await view.resize(narrow, 700, 2, bars=False)
-    await until(lambda: viewer.pictures[-1]["width"] == narrow)
-    assert await _in_page(session, widths) == [narrow, narrow]
+    await view.resize(400, 700, 2, bars=False)
+    await until(lambda: viewer.pictures[-1]["width"] == 400)
+    assert await _in_page(session, widths) == [400, 400]
     await session.new_page()  # the next tab it shows is a phone's too
     await session.goto("data:text/html,<title>Next</title><div style='height:3000px'>")
     await until(lambda: viewer.pictures[-1]["title"] == "Next")
-    assert await _in_page(session, widths) == [narrow, narrow]
+    assert await _in_page(session, widths) == [400, 400]
     await view.resize(1000, 600, bars=True)
     await until(lambda: viewer.pictures[-1]["width"] == 1000)
     assert (await _in_page(session, widths))[1] == 1000 - (with_bars[0] - with_bars[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.windowless
+async def test_scrollbars_go_from_a_page_that_is_there_already(shown):
+    """Chrome only leaves them out when it lays a page out, and nothing makes it do that when the size stays."""
+    session, view, viewer = shown
+    widths = "[innerWidth, document.documentElement.clientWidth]"
+    await view.stop()
+    assert (await _in_page(session, widths))[0] == 1000
+    view = await session.watch(viewer.frame, bars=False)
+    assert await _in_page(session, widths) == [1000, 1000]
+    async with view._turn:  # as on a slow machine: the view turns to the new tab when its page has come
+        await session.new_page()
+        await session.goto("data:text/html,<title>Late</title><div style='height:3000px'>")
+    await until(lambda: viewer.pictures[-1]["title"] == "Late")
+    assert await _in_page(session, widths) == [1000, 1000]
+
+
+@pytest.mark.asyncio
+@pytest.mark.windowless
+async def test_a_page_gets_narrower_than_its_window_can(shown, monkeypatch):
+    """On Windows and macOS a window stops at a least width. Here one stops at 500 everywhere."""
+    session, view, viewer = shown
+    size = "[innerWidth, document.documentElement.clientWidth, innerHeight, devicePixelRatio]"
+    send = view._wire.send
+
+    async def stops(method, params=None, *args, **more):
+        if method == "Browser.setContentsSize":
+            params = {**params, "width": max(500, params["width"])}
+        return await send(method, params, *args, **more)
+    monkeypatch.setattr(view._wire, "send", stops)
+    await view.resize(400, 700, 2, bars=False)
+    await until(lambda: (viewer.pictures[-1]["width"], viewer.pictures[-1]["height"], viewer.pictures[-1]["scale"]) == (400, 700, 2))
+    assert await _in_page(session, size) == [400, 400, 700, 2]
+    await _in_page(session, "seen.length = 0")
+    await view.send({"type": "down", "x": 380, "y": 300, "button": "left"})
+    await view.send({"type": "up", "x": 380, "y": 300, "button": "left"})
+    await session._active_page().mouse.click(390, 310)
+    assert await _in_page(session, "seen.filter(s => s[0] == 'mousedown').map(s => [s[1], s[2]])") == [[380, 300], [390, 310]]
+    assert (await session.screenshot())[16:24] == (400).to_bytes(4, "big") + (700).to_bytes(4, "big")
+    await session.new_page()
+    await session.goto("data:text/html,<title>Next</title><div style='height:3000px'>")
+    await until(lambda: viewer.pictures[-1]["title"] == "Next" and viewer.pictures[-1]["width"] == 400)
+    assert await _in_page(session, size) == [400, 400, 700, 2]
+    await view.resize(900, 600)
+    await until(lambda: viewer.pictures[-1]["width"] == 900)
+    assert await _in_page(session, size) == [900, 900, 600, 1]
 
 
 @pytest.mark.asyncio

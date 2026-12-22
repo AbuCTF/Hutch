@@ -26,6 +26,7 @@ _MISSED = 0.1     # s without a picture after such a wait, before a new one is a
 _LOOK = 0.1       # s between looks at which tab the session drives
 _ASK = 0.7        # s between questions about a title; Chrome does not report those by itself
 _POINTER = 0.03   # s that send() waits for the look of the pointer, before it gives the last one it knew
+_RESIZED = 0.5    # s a window gets to take a new size
 _PATIENCE = 0.3   # s for a question to the page
 _MODIFIERS = {"alt": 1, "ctrl": 2, "meta": 4, "shift": 8}
 _BUTTONS = {"none": 0, "left": 1, "right": 2, "middle": 4, "back": 8, "forward": 16}
@@ -103,6 +104,9 @@ class View:
         self._page = None       # the driver's page that is shown
         self._target = self._on = None   # its id at Chrome, and the DevTools session on it
         self._casting = False
+        self._hidden = False    # the shown tab is without scrollbars
+        self._narrowed = False  # and Chrome was told to lay it out at another size than its window's
+        self._least = 0         # a width below this is one the window does not get to
         self._paused = False
         self._stopped = False
         self._waiting = []      # pictures Chrome sent that nobody has looked at: (data, metadata, its number)
@@ -172,10 +176,12 @@ class View:
             self._asked = self._checked(width, height, scale)
             if bars is not None:
                 self._bars = bool(bars)
-            await self._fit()
-            if self._casting:  # a page that rests often sends no picture of its new size
-                await self._cast(False)
-                await self._cast(True)
+            casting = self._casting  # a page that rests often sends no picture of its new size, so the stream starts anew
+            await self._cast(False)
+            try:
+                await self._fit()
+            finally:
+                await self._cast(casting)
 
     async def _quietly(self, work):
         try:
@@ -223,6 +229,7 @@ class View:
                 try:
                     self._on = (await self._wire.send(
                         "Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+                    self._hidden = self._narrowed = False  # Chrome forgets both with the session they were set on
                     await self._wire.post("Page.enable", session=self._on)
                     await self._fit()
                     await self._cast(not self._paused)
@@ -236,11 +243,35 @@ class View:
         width, height, scale = self._asked
         if self._on is None or not self._s.headless:
             return
+        if width is not None:
+            await self._size(width, height, scale)
+        if self._hidden == self._bars:
+            with contextlib.suppress(RuntimeError):
+                await self._show_bars(width, height)
+
+    async def _show_bars(self, width, height):
         send = self._wire.send
-        with contextlib.suppress(RuntimeError):
-            await send("Emulation.setScrollbarsHidden", {"hidden": not self._bars}, self._on)
-        if width is None:
-            return
+        await send("Emulation.setScrollbarsHidden", {"hidden": not self._bars}, self._on)
+        self._hidden = not self._bars
+        # a page that is there already keeps its bars until it is laid out anew, which another width makes it do
+        wide = (await send("Page.getLayoutMetrics", session=self._on))["cssLayoutViewport"]["clientWidth"]
+        await self._lay_out(max(1, wide - 1), 0)
+        if self._narrowed:
+            await self._lay_out(width, height)
+        else:
+            await send("Emulation.clearDeviceMetricsOverride", session=self._on)
+
+    async def _lay_out(self, width, height):
+        """Lays the page out at a size that need not be its window's. The scale stays the screen's."""
+        await self._wire.send("Emulation.setDeviceMetricsOverride",
+                              {"width": width, "height": height, "deviceScaleFactor": 0, "mobile": False}, self._on)
+
+    async def _size(self, width, height, scale):
+        """Gives the window that size, or the page alone where the window can't have it."""
+        send = self._wire.send
+        if self._narrowed:
+            await send("Emulation.clearDeviceMetricsOverride", session=self._on)
+            self._narrowed = False
         try:
             screen = next(s for s in (await send("Emulation.getScreenInfos", session=self._on))["screenInfos"] if s["isPrimary"])
             wide, high = max(screen["width"], width), max(screen["height"], height)
@@ -250,8 +281,20 @@ class View:
             window = (await send("Browser.getWindowForTarget", session=self._on))["windowId"]
             await send("Browser.setContentsSize", {"windowId": window, "width": width, "height": height})
         except (RuntimeError, StopIteration):  # a Chrome that has no such screens
-            await send("Emulation.setDeviceMetricsOverride",
-                       {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}, self._on)
+            await self._lay_out(width, height)
+            self._narrowed = True
+            return
+        got, deadline = None, time.monotonic() + _RESIZED
+        while width >= self._least and time.monotonic() < deadline:
+            got = await self._in_page("() => innerWidth")
+            if got == width:
+                return
+            await asyncio.sleep(0.02)
+        if got is not None and got > width:  # on Windows and macOS a window has a least width, above a phone's
+            self._least = got
+        if width < self._least:
+            await self._lay_out(width, height)
+            self._narrowed = True
 
     async def _cast(self, on):
         if self._on is None or on == self._casting:
