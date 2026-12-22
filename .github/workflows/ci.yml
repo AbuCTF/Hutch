@@ -114,7 +114,9 @@ jobs:
         if: runner.os != 'Linux'
         run: |
           python -m pip install -e ".[all,dev]"
-          python -m pytest -q tests/test_private.py tests/test_mcp.py tests/test_steps.py tests/test_approval.py tests/test_hold.py tests/test_refs.py tests/test_browser.py tests/test_await_human.py
+          python -m pytest -v --tb=short --durations=10 -o faulthandler_timeout=90 tests/test_private.py tests/test_mcp.py tests/test_steps.py tests/test_approval.py tests/test_hold.py tests/test_watch.py tests/test_refs.py tests/test_browser.py tests/test_await_human.py
+        env:
+          PYTHONUNBUFFERED: "1"
 
   installer:
     if: inputs.only != 'smoke'
