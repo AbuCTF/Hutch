@@ -190,6 +190,11 @@ A program that drives Hutch can be asked before each step: `session.do(steps, be
 would be sent with, and stops when the answer is not True, or when the page changed in the meantime.
 `session.answer_dialogs(callback)` does the same for a site's own dialogs.
 
+`session.hold_loads(callback)` asks before any page loads, in every tab and whoever started it: a link, a form, each hop
+of a redirect, a new tab, a download, an address the person typed. Chrome waits with the request until the callback
+answers. Only `True` lets it go; a refused load leaves the page as it is and the agent reads the reason. Chrome's
+"Preload pages" is off meanwhile, because a site could otherwise have pages fetched ahead without a question.
+
 `HUTCH_TOOLS=lean` in the server's environment offers only `hutch_do`, `hutch_screenshot` and `hutch_call`, which
 reach everything the full list does for about a tenth of its tokens, and opens the session on first use:
 `claude mcp add hutch -e HUTCH_TOOLS=lean -- hutch-mcp`. `bench/web` measures both against browser-use.

@@ -10,6 +10,7 @@ The first line that cannot be done as written ends the run, and the answer says 
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import json
 import os
@@ -542,7 +543,7 @@ class Run:
         tab = self.s._require_page()
         await self.ask(step)
         self.whole = True
-        await tab.reload(wait_until="load", timeout=self.s.nav_timeout)
+        await self.s._navigate(functools.partial(tab.reload, wait_until="load"))
         return _LOADED
 
     async def _look(self, step):
@@ -595,28 +596,18 @@ class Run:
 
     async def _doubleclick(self, step):
         ref = await self._ref(step, "click")
-        await self._through_dialogs(self.s._require_page().dblclick(self.s._at(ref), timeout=5000))
+        await self.s._carried_out(self.s._require_page().dblclick(self.s._at(ref), timeout=5000))
         return _CLICKED
 
     async def _rightclick(self, step):
         ref = await self._ref(step)
-        await self._through_dialogs(self.s._require_page().click(self.s._at(ref), button="right", timeout=5000))
+        await self.s._carried_out(self.s._require_page().click(self.s._at(ref), button="right", timeout=5000))
         return _CLICKED
 
     async def _hover(self, step):
         ref = await self._ref(step)
-        await self._through_dialogs(self.s._require_page().hover(self.s._at(ref), timeout=5000))
+        await self.s._carried_out(self.s._require_page().hover(self.s._at(ref), timeout=5000))
         return _CLICKED
-
-    async def _through_dialogs(self, action):
-        """Awaits an action of Playwright's. One that opened a dialog can run out of time while somebody answers it,
-        and has then been carried out: trying it again would do it twice."""
-        held = self.s._held[0]
-        try:
-            return await action
-        except Exception:
-            if self.s._held[0] == held and not self.s._held[1]:
-                raise
 
     async def _type(self, step):
         text, enter = step.args
@@ -694,16 +685,16 @@ class Run:
 
     async def _pick(self, tab, ref, option):
         try:
-            await self._through_dialogs(tab.select_option(self.s._at(ref), label=option, timeout=1500))
+            await self.s._carried_out(tab.select_option(self.s._at(ref), label=option, timeout=1500))
         except Exception:
             try:
-                await self._through_dialogs(tab.select_option(self.s._at(ref), option, timeout=500))
+                await self.s._carried_out(tab.select_option(self.s._at(ref), option, timeout=500))
             except Exception:
                 names = await self.s._on(tab, self.s._at(ref), "e => [...e.options].map(o => o.label.trim())")
                 same = [n for n in names if n.casefold() == option.casefold()]
                 if len(same) != 1:
                     raise StepError(f'the list has no "{option}", only: {" | ".join(names[:40])}') from None
-                await self._through_dialogs(tab.select_option(self.s._at(ref), label=same[0], timeout=1500))
+                await self.s._carried_out(tab.select_option(self.s._at(ref), label=same[0], timeout=1500))
         self._page = None
         return _CLICKED
 
@@ -908,12 +899,12 @@ def _reason(exc):
     return (cover or (lines[0] if lines else type(exc).__name__))[:300]
 
 
-async def _within(run, work, deadline):
-    """Awaits ``work`` until the run's clock passes ``deadline``; the clock stands still while a caller decides."""
+async def within(now, work, deadline):
+    """Awaits ``work`` until the clock ``now()`` passes ``deadline``. A session's stands still while a caller decides."""
     task = asyncio.ensure_future(work)
     try:
         while not task.done():
-            left = deadline - run.now()
+            left = deadline - now()
             if left <= 0:
                 raise asyncio.TimeoutError
             await asyncio.wait({task}, timeout=max(0.05, left))
@@ -930,7 +921,7 @@ async def _steps(session, r, steps):
     for i, step in enumerate(steps):
         seq = session.events.last
         try:
-            await _within(r, r.step(step, i == len(steps) - 1), max(deadline, r.now() + 1.0))
+            await within(r.now, r.step(step, i == len(steps) - 1), max(deadline, r.now() + 1.0))
         except Exception as exc:
             if step.verb not in _READS:
                 r.acted, r._page = True, None
@@ -944,6 +935,17 @@ async def _steps(session, r, steps):
             error = (f"line {i + 1} opened a {refused[-1]['kind']} dialog, which was dismissed"
                      + (" by whoever answers for this session" if refused[-1].get("by") == "caller"
                         else ". To accept it, write the line dialog accept before that step"))
+            break
+        await session._loads_over()
+        if session.events.since(seq, {"hold_lost"}):
+            error = f"line {i + 1}: the connection that asks before a page loads was lost, so nothing more was done"
+            break
+        if session._context is None:
+            error = f"line {i + 1}: the browser was closed"
+            break
+        closed = [e for e in session.events.since(seq, {"load_refused"}) if e["agent"]]
+        if closed:
+            error = f"line {i + 1} would have opened {closed[-1]['url'][:200]}, which was refused: {closed[-1]['reason']}"
             break
     return done, error
 

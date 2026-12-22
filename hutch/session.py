@@ -21,6 +21,7 @@ from . import browser as _browser
 from . import challenge as _challenge
 from . import devtools as _devtools
 from . import driver as _driver
+from . import hold as _hold
 from . import human as _human
 from . import config as _config
 from . import reader as _reader
@@ -818,6 +819,14 @@ class Session:
         self._target_jobs = weakref.WeakKeyDictionary()
         self._watched = weakref.WeakSet()
         self._seen = weakref.WeakKeyDictionary()
+        self._load_rule = None    # (callback, frames) of hold_loads
+        self._load_hold = None
+        self._unheld = False      # the hold broke: nothing may load until it is back
+        self._loads = 0           # loads of the active tab that somebody is deciding about
+        self._loads_decided = asyncio.Event()
+        self._load_askers = set()
+        self._load_drop = 0.0     # until when a load is refused because the step that caused it was stopped
+        self._ws = None           # the browser's DevTools address
         self._read_at = weakref.WeakKeyDictionary()  # page: when hutch_do last read it, by the page's own clock
         self._documents = weakref.WeakKeyDictionary()  # page: {the driver's name of a document: the page's own}
         self._brisk = False
@@ -1007,7 +1016,7 @@ class Session:
     async def _spawn(self, playwright):
         # --restore-last-session stays on: it is what keeps session cookies (logins) across a relaunch;
         # the tabs it would reopen are forgotten first unless the profile asked for them
-        if not self.restore:
+        if not self.restore or self._load_rule:  # tabs would load before anyone can be asked about them
             await asyncio.to_thread(_browser.forget_tabs, self.profile_dir)
         kw = await asyncio.to_thread(self.spawn_options, restore=True)
         # headed browsers outlive their launcher; headless ones die with it
@@ -1016,6 +1025,9 @@ class Session:
         await self._connect(playwright, info, owned=True)
 
     async def _connect(self, playwright, info, *, owned):
+        self._ws = info["ws"]
+        if self._load_rule:
+            await self._start_load_hold()
         self._browser = await playwright.chromium.connect_over_cdp(info["ws"], no_defaults=True)
         self._context = self._browser.contexts[0]
         self._owned = owned
@@ -1093,6 +1105,9 @@ class Session:
             return
         _log.info("session '%s': browser gone, hibernating", self.name)
         self._stop_watchdog()
+        hold, self._load_hold, self._unheld = self._load_hold, None, False
+        if hold:
+            asyncio.ensure_future(hold.stop())
         hook = self._response_hook
         self._response_hook = None
         if self.context:
@@ -1516,8 +1531,8 @@ class Session:
         of ``do``."""
         if callback is not None and not callable(callback):
             raise ValueError("callback must be an async function, or None")
-        self._dialog_answerer = (callback, timeout) if callback else None
-        if callback:
+        self._dialog_answerer = (callback, timeout) if callback is not None else None
+        if self._dialog_answerer:
             await asyncio.gather(*(self._watch_dialog_frames(p) for p in self._pages
                                    if not p.is_closed() and self._is_agent_page(p)))
 
@@ -1550,6 +1565,152 @@ class Session:
                 answer = None
         info["by"] = "caller"
         return answer is not None and answer is not False, answer if isinstance(answer, str) else None
+
+    async def hold_loads(self, callback, *, frames=False):
+        """Have ``callback`` decide about every page load in this browser before it leaves; None stops that.
+
+        It is awaited with {url, method, tab, target, top, new, opener, redirected_from}, for every hop of a redirect
+        again, whoever started the load, in every tab. Only True loads. Anything else, an exception too, refuses, and a
+        text is given to the agent as the reason. A refused load leaves the page as it was, and closes a new tab that
+        has shown nothing. ``target`` and ``opener`` are Chrome's ids of tabs, for tabs not listed yet too; ``new``
+        is a tab that has shown nothing. The callback is cancelled when its load no longer matters: the tab closed,
+        another load took its place, or it was stopped. So is a load whose ``goto`` or ``do`` was cancelled, which then
+        does not happen. Loads of frames inside a page (``top`` False) are asked about only with
+        ``frames``. Time spent deciding counts towards no limit; until then the page itself can't be read.
+
+        Not asked: back and forward to a page Chrome kept in memory, about:blank, data: and blob: pages. Chrome's
+        setting "Preload pages" is off while this holds, since pages fetched ahead can't be asked about. If the
+        connection that holds the loads breaks, the browser is ended, and one that Hutch only joined refuses every
+        action until the hold is back."""
+        if callback is not None and not callable(callback):
+            raise ValueError("callback must be an async function, or None")
+        before, self._load_hold = self._load_hold, None
+        self._load_rule = (callback, frames) if callback is not None else None
+        if self._load_rule and self._browser:
+            await self._start_load_hold()
+            if before:  # the first one keeps knowing what the setting was
+                self._load_hold._ahead, before._ahead = before._ahead, None
+        self._unheld = False
+        if before:
+            await before.stop()
+
+    async def _start_load_hold(self):
+        callback, frames = self._load_rule
+        self._load_hold = await _hold.LoadHold(
+            self._ws, functools.partial(self._ask_about_load, callback), frames=frames, lost=self._on_hold_lost,
+            aside=self._settings_tab).start()
+
+    async def _settings_tab(self, close):
+        """Closes the tab the hold needed for a moment, once the driver has seen it, so that nothing drives it."""
+        page = None
+        for _ in range(50 if self._browser else 0):
+            page = next((p for p in self._pages if p.url.startswith(_hold.SETTINGS)), None)
+            if page:
+                break
+            await asyncio.sleep(0.02)
+        await close()
+        for _ in range(50 if page else 0):
+            if page.is_closed():
+                break
+            await asyncio.sleep(0.02)
+
+    async def _ask_about_load(self, callback, load):
+        page, opener = (self._page_for_target(load[k]) if load[k] else None for k in ("target", "opener"))
+        active = self._active_page()
+        mine = active is not None and active in (page, opener)
+        load = {**load, "tab": self._tab(page) if page else None, "url": self.redact(load["url"]),
+                "redirected_from": self.redact(load["redirected_from"]) if load["redirected_from"] else None}
+        if mine and time.monotonic() < self._load_drop:
+            self.events.emit("load_refused", tab=load["tab"], url=load["url"], agent=True,
+                             reason="the step that opened it was stopped")
+            return False
+        try:
+            with self.held() if mine else contextlib.nullcontext():
+                self._loads += mine
+                self._loads_decided.clear()
+                asker = asyncio.current_task()
+                if mine:
+                    self._load_askers.add(asker)
+                try:
+                    answer = await callback(load)
+                finally:
+                    self._load_askers.discard(asker)
+                    self._loads -= mine
+                    if not self._loads:
+                        self._loads_decided.set()
+            if answer is True:
+                return True
+            reason = answer.strip() if isinstance(answer, str) and answer.strip() else "whoever decides about loads said no"
+        except Exception as exc:
+            _log.warning("session '%s': deciding about a load failed (%s)", self.name, exc)
+            reason = f"nobody could be asked ({type(exc).__name__})"
+        self.events.emit("load_refused", tab=load["tab"], url=load["url"], reason=reason, agent=mine)
+        return False
+
+    @contextlib.contextmanager
+    def _with_its_loads(self):
+        """What happens in here takes the loads it caused with it when it is cancelled."""
+        self._load_drop = 0.0
+        try:
+            yield
+        except asyncio.CancelledError:
+            if self._load_rule:
+                self._load_drop = time.monotonic() + 1.0  # one may be on its way to us
+                for asker in list(self._load_askers):
+                    asker.cancel()
+            raise
+
+    def _on_hold_lost(self):
+        if self._closing or not self._load_rule or self._browser is None:
+            return
+        _log.error("session '%s': the connection that holds page loads ended", self.name)
+        self._load_hold, self._unheld = None, True
+        self.events.emit("hold_lost", ended=not self.endpoint)
+        self._unheld_job = asyncio.ensure_future(self._after_hold_lost())
+
+    async def _after_hold_lost(self):
+        if not self.endpoint:
+            if self._pid:
+                await _browser._end(self._pid)
+            return
+        for pause in (0, 0.5, 2, 5):
+            await asyncio.sleep(pause)
+            if self._closing or not self._load_rule or self._load_hold:
+                return
+            with contextlib.suppress(Exception):
+                await self._start_load_hold()
+                self._unheld = False
+                return
+
+    async def _loads_over(self):
+        """Waits until nothing the active tab wants to load, in itself or in a tab it opens, waits for a decision."""
+        if self._load_hold:
+            tab = self._target_ids.get(self._active_page())
+            while self._load_hold and self._load_hold.opening(tab):
+                await asyncio.sleep(0.02)
+        while self._loads:
+            await self._loads_decided.wait()
+
+    async def _past_loads(self, read):
+        """What ``read()`` returns, asked again if a load that waits for a decision kept Chrome from answering."""
+        while True:
+            await self._loads_over()
+            held = self._held[0]
+            try:
+                return await read()
+            except _driver.ERRORS + _driver.TIMEOUTS:
+                if self._held[0] == held and not self._held[1]:
+                    raise
+
+    async def _carried_out(self, action):
+        """Awaits an action of the driver's. One that opened a dialog or a page can run out of time while somebody
+        decides about it, and has then been carried out: trying it again would do it twice."""
+        held = self._held[0]
+        try:
+            return await action
+        except Exception:
+            if self._held[0] == held and not self._held[1]:
+                raise
 
     @contextlib.contextmanager
     def held(self):
@@ -1960,6 +2121,10 @@ class Session:
 
     async def _effect_result(self, before, *, wait_after="networkidle", timeout=_DOM_QUIET_MAX,
                              timeout_note=False):
+        with self._with_its_loads():
+            return await self._effect_outcome(before, wait_after, timeout, timeout_note)
+
+    async def _effect_outcome(self, before, wait_after, timeout, timeout_note):
         settle_page = before["page"] if not before["page"].is_closed() else self._active_page()
         host = urllib.parse.urlsplit(settle_page.url).hostname
         careful = (timeout_note or os.environ.get("HUTCH_SETTLE") == "full" or wait_after not in ("networkidle", None)
@@ -2249,12 +2414,32 @@ class Session:
                 self._claim(page)
         return page
 
+    async def _navigate(self, go, timeout=None):
+        """Awaits ``go(timeout=...)``, a navigation of the driver's. Its limit stands still while somebody decides
+        about the load, and a refused one says so."""
+        seen, limit = self.events.last, timeout or self.nav_timeout
+        try:
+            if not self._load_rule:
+                return await go(timeout=limit)
+            try:
+                with self._with_its_loads():
+                    return await _steps.within(self._clock, go(timeout=0), self._clock() + limit / 1000)
+            except asyncio.TimeoutError:
+                raise TimeoutError(f"not loaded within {limit / 1000:g} s") from None
+        except _driver.TIMEOUTS:
+            raise
+        except _driver.ERRORS:
+            refused = self.events.since(seen, {"load_refused"})
+            if refused:
+                raise _hold.LoadRefused(refused[-1]["url"], refused[-1]["reason"]) from None
+            raise
+
     async def _load(self, page, url, wait_until="load", timeout=None, retries=1):
         self._last_activity = time.time()
         self._last_url = url
         for attempt in range(max(0, retries) + 1):
             try:
-                await page.goto(url, wait_until=_loaded(wait_until), timeout=timeout or self.nav_timeout)
+                await self._navigate(functools.partial(page.goto, url, wait_until=_loaded(wait_until)), timeout)
                 break
             except _driver.TIMEOUTS as exc:
                 if attempt >= retries:
@@ -2283,7 +2468,8 @@ class Session:
         """Run steps written one a line (click "Save" => "Saved") and return how far they got and what changed.
         See hutch/steps.py for the language, and its Run.ask for ``before``, which is awaited right before every step
         that acts and may refuse it. ``raw`` and ``retype`` are fill's, for the ``type`` steps."""
-        return await _steps.run(self, steps, before=before, raw=raw, retype=retype)
+        with self._with_its_loads():
+            return await _steps.run(self, steps, before=before, raw=raw, retype=retype)
 
     async def view(self, target=None):
         """The active tab, or the part of it under a ref, as short text: {url, title, text, whole}."""
@@ -2342,11 +2528,11 @@ class Session:
         except Exception:
             return False
 
-    @staticmethod
-    async def _handle(root, ref):
+    async def _handle(self, root, ref):
         """The element of a ref or selector. Patchright's other lookups first read the whole document for closed
         shadow roots, 70 ms on a page of 600 rows; this one takes 6. A ref is there or gone, so it hardly waits."""
-        return await root.wait_for_selector(ref, state="attached", timeout=300 if ref.startswith("aria-ref=") else 5000)
+        return await self._past_loads(lambda: root.wait_for_selector(
+            ref, state="attached", timeout=300 if ref.startswith("aria-ref=") else 5000))
 
     async def _on(self, root, ref, script, arg=None):
         """Runs ``script`` on the element of a ref or selector."""
@@ -2584,7 +2770,7 @@ class Session:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
         before = await self._effect_start("press", page, selector)
-        await page.press(self._at(selector), key)
+        await self._carried_out(page.press(self._at(selector), key))
         return await self._effect_result(before)
 
     @_retry_on_disconnect
@@ -2596,7 +2782,7 @@ class Session:
         self._last_activity = time.time()
         self._guard_action_host(page)
         before = await self._effect_start("select", page, selector)
-        await page.select_option(self._at(selector), value)
+        await self._carried_out(page.select_option(self._at(selector), value))
         return await self._effect_result(before)
 
     async def request(self, url=None, *, method=None, headers=None, body=None, seq=None, follow=True,
@@ -2962,8 +3148,8 @@ class Session:
         return await self._name_unnamed(page, _snapshot.interactive(snap)) if interactive else snap
 
     async def _aria(self, page, target=None, **kwargs):
-        named = await self._remember_masked(page)
-        snap = await (target or page).aria_snapshot(mode="ai", **kwargs)
+        named = await self._past_loads(lambda: self._remember_masked(page))
+        snap = await self._past_loads(lambda: (target or page).aria_snapshot(mode="ai", **kwargs))
         if self.driver == "patchright":  # the other driver keeps its refs where the next program can't see them
             snap = await self._name_documents(page, snap, named)
         return self.redact(snap)
@@ -3123,7 +3309,7 @@ class Session:
     async def _through_history(self, page, move, wait_until="load"):
         """Goes one page back or forward. Chrome may show that page as it was left instead of loading it, and then no
         load event ever comes, so this asks the document how far it is."""
-        await getattr(page, move)(wait_until="commit", timeout=self.nav_timeout)
+        await self._navigate(functools.partial(getattr(page, move), wait_until="commit"))
         enough = {"commit": 0, "domcontentloaded": 1}.get(wait_until, 2)
         if enough:
             await page.wait_for_function(
@@ -3152,7 +3338,7 @@ class Session:
     async def reload(self, *, wait_until="load"):
         page = self._require_page()
         before = await self._effect_start("reload", page)
-        await page.reload(wait_until=_loaded(wait_until))
+        await self._navigate(functools.partial(page.reload, wait_until=_loaded(wait_until)))
         limit = _QUIET_MAX if wait_until == "networkidle" else _DOM_QUIET_MAX
         return await self._effect_result(
             before, timeout=limit, timeout_note=wait_until == "networkidle")
@@ -3170,14 +3356,14 @@ class Session:
     async def dblclick(self, selector, *, wait_after="networkidle", timeout=5000):
         page = self._require_page()
         before = await self._effect_start("dblclick", page, selector)
-        await page.dblclick(self._at(selector))
+        await self._carried_out(page.dblclick(self._at(selector)))
         return await self._effect_result(before, wait_after=wait_after, timeout=timeout)
 
     @_retry_on_disconnect
     async def right_click(self, selector):
         page = self._require_page()
         before = await self._effect_start("right_click", page, selector)
-        await page.click(self._at(selector), button="right")
+        await self._carried_out(page.click(self._at(selector), button="right"))
         return await self._effect_result(before)
 
     @_retry_on_disconnect
@@ -3237,14 +3423,14 @@ class Session:
     async def uncheck(self, selector):
         page = self._require_page()
         before = await self._effect_start("uncheck", page, selector)
-        await page.uncheck(self._at(selector))
+        await self._carried_out(page.uncheck(self._at(selector)))
         return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def set_checked(self, selector, checked):
         page = self._require_page()
         before = await self._effect_start("check" if checked else "uncheck", page, selector)
-        await page.set_checked(self._at(selector), checked)
+        await self._carried_out(page.set_checked(self._at(selector), checked))
         return await self._effect_result(before)
 
     @_retry_on_disconnect
@@ -3280,7 +3466,7 @@ class Session:
     async def tap(self, selector):
         page = self._require_page()
         before = await self._effect_start("tap", page, selector)
-        await page.tap(self._at(selector))
+        await self._carried_out(page.tap(self._at(selector)))
         return await self._effect_result(before)
 
     @_retry_on_disconnect
@@ -4478,6 +4664,9 @@ class Session:
                 "— resolve the challenge and call resume()")
         if self.state == SessionState.HIBERNATED:
             raise RuntimeError(f"session '{self.name}' is hibernated — relaunch first")
+        if self._unheld:
+            raise RuntimeError(f"session '{self.name}' lost the connection that asks before a page loads, so it does "
+                               "nothing until that is back")
 
     async def intercept(self, pattern, handler):
         """Route matching requests of every tab, including popups from their first request."""
@@ -4761,6 +4950,9 @@ class Session:
             self._websockets = deque(maxlen=_WS_CONN_CAP)
             self._file_chooser = None
             self._browser_cdp = None
+            hold, self._load_hold, self._unheld = self._load_hold, None, False
+            if hold:
+                await hold.stop()
             self._agent_pages = weakref.WeakSet()
             self._target_ids = weakref.WeakKeyDictionary()
             self._target_jobs = weakref.WeakKeyDictionary()
