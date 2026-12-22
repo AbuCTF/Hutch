@@ -15,6 +15,8 @@ import os
 import re
 import time
 
+from . import browser
+
 REQUEST_FILE = "hutch_handoff.json"
 RESUME_FILE = "hutch_resume"
 
@@ -147,22 +149,10 @@ def live_request(profile_dir):
     if not info:
         return None
     pid = info.get("pid")
-    if isinstance(pid, int) and pid > 0 and not _pid_alive(pid):
+    if isinstance(pid, int) and pid > 0 and not browser._pid_alive(pid):
         clear_request(profile_dir)
         return None
     return info
-
-
-def _pid_alive(pid):
-    if pid == os.getpid():
-        return True
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except (PermissionError, OSError):
-        return True  # exists but not ours, or a platform without signal 0: assume alive
-    return True
 
 
 def clear_request(profile_dir):

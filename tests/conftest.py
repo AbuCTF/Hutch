@@ -61,6 +61,8 @@ def _browsers():
 
 
 def reap():
+    if not sys.platform.startswith("linux"):
+        return {}
     for sig in (signal.SIGTERM, signal.SIGKILL):
         groups = set(_browsers().values())
         if not groups:

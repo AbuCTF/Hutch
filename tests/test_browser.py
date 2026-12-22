@@ -1,6 +1,7 @@
 import http.server
 import os
 import re
+import sys
 import threading
 
 import pytest
@@ -156,14 +157,17 @@ def test_chrome_never_resolves_to_a_test_build(tmp_path, monkeypatch):
     fake.write_text("#!/bin/sh\n")
     fake.chmod(0o755)
     monkeypatch.setenv("HUTCH_CHROME", str(fake))
-    monkeypatch.setitem(browser._CANDIDATES["chrome"], "linux", [])
+    monkeypatch.setitem(browser._CANDIDATES["chrome"], sys.platform, [])
     with pytest.raises(browser.BrowserError, match="not stock Google Chrome"):
         browser.find_executable("chrome")
 
 
 def test_the_everyday_profile_is_never_launched(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    main = tmp_path / ".config" / "google-chrome"
+    for home in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(home, str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    main = tmp_path / {"win32": "Local/Google/Chrome/User Data", "darwin": "Library/Application Support/Google/Chrome"}.get(
+        sys.platform, ".config/google-chrome")
     assert browser.main_profile(main) == "chrome"
     assert browser.main_profile(main / "Default") == "chrome"
     assert browser.main_profile(tmp_path / ".hutch" / "profiles" / "x") is None
