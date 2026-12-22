@@ -14,6 +14,8 @@ from hutch import clients
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("APPDATA", str(tmp_path / "AppData" / "Roaming"))
+    for name in ("XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "LOCALAPPDATA"):
+        monkeypatch.delenv(name, raising=False)  # or the tests would write to the settings of whoever runs them
     monkeypatch.setattr(clients.shutil, "which", lambda _c: None)  # nothing on PATH by default
     return tmp_path
 
@@ -223,7 +225,6 @@ def test_codex_hands_over_the_screen_and_an_entry_without_it_is_called_outdated(
 @pytest.mark.parametrize("before, keys", [({}, ("mcp",)), ({"mcp": {"servers": {}}}, ("mcp", "servers"))])
 def test_opencode_is_written_the_way_its_version_reads_it(home, monkeypatch, before, keys):
     monkeypatch.delattr(clients.AGENTS["opencode"], "_two", raising=False)
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     cfg = home / ".config" / "opencode" / "opencode.json"
     cfg.parent.mkdir(parents=True)
     cfg.write_text(json.dumps(before))
