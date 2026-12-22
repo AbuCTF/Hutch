@@ -185,6 +185,11 @@ of one name, and says what covers a control. The first line that cannot be done 
 text a person would read, with a ref on what can be used; a long list loses its middle, `find "words"` searches it and
 `look 40-200` prints it. From Python it is `await session.do(steps)`, from a shell `hutch call <name> do '<steps>'`.
 
+A program that drives Hutch can be asked before each step: `session.do(steps, before=callback)` awaits
+`callback(step, element)` right before the step acts, with the element's role, name, link, frame and the button a form
+would be sent with, and stops when the answer is not True, or when the page changed in the meantime.
+`session.answer_dialogs(callback)` does the same for a site's own dialogs.
+
 `HUTCH_TOOLS=lean` in the server's environment offers only `hutch_do`, `hutch_screenshot` and `hutch_call`, which
 reach everything the full list does for about a tenth of its tokens, and opens the session on first use:
 `claude mcp add hutch -e HUTCH_TOOLS=lean -- hutch-mcp`. `bench/web` measures both against browser-use.

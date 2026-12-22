@@ -10,6 +10,7 @@ The first line that cannot be done as written ends the run, and the answer says 
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import re
@@ -58,6 +59,58 @@ _COVER_JS = r"""e => {
 }"""
 
 
+# What a step is about to use. ``values`` are the texts typed into fields that its name could have been made from.
+# ``sends``: this step presses Enter or the space bar on it, or clicks it.
+_FACTS_JS = r"""(e, [does, editing]) => {
+    const up = n => n.assignedSlot || n.parentNode || n.host;
+    const near = (n, css) => { for (; n && n !== document; n = up(n)) if (n.matches && n.matches(css)) return n; return null; };
+    const text = n => (n.getAttribute('aria-label') || n.value || n.innerText || n.title || n.alt || '').replace(/\s+/g, ' ').trim();
+    const sends = n => n && !n.disabled && n.form && (n.tagName === 'BUTTON' ? n.type === 'submit'
+        : n.tagName === 'INPUT' && (n.type === 'submit' || n.type === 'image'));
+    const input = 'input:not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=checkbox]):not([type=radio])';
+    const fields = [], seen = new Set();
+    const collect = n => { if (!n || seen.has(n)) return; seen.add(n);
+        if (n.matches && (n.matches(input) || n.matches('textarea'))) fields.push(n.value);
+        else if (n.isContentEditable) fields.push(n.innerText);
+        if (n.shadowRoot) collect(n.shadowRoot);
+        for (const kid of n.children || []) collect(kid); };
+    collect(e);
+    const refs = (e.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => e.getRootNode().getElementById?.(id));
+    for (const label of [...(e.labels || []), near(e, 'label'), ...refs]) collect(label);
+    let button = null;
+    const pressed = near(e, 'button, input');
+    const labelled = near(e, 'label')?.control;
+    if (does === 'click' || does === 'space') button = sends(pressed) ? pressed : sends(labelled) ? labelled : null;
+    if (does === 'enter') {
+        if (sends(pressed)) button = pressed;
+        else if (e.tagName === 'INPUT' && e.form && !['button', 'reset', 'file', 'color'].includes(e.type)) {
+            const first = [...e.getRootNode().querySelectorAll('button, input')].find(n => n.form === e.form
+                && (n.type === 'submit' || n.type === 'image'));
+            button = first ? (first.disabled ? null : first) : '';
+        }
+    }
+    return {tag: e.tagName.toLowerCase(), type: (e.type || '').toString().toLowerCase(), link: near(e, 'a[href]')?.href || null,
+        editable: e.isContentEditable || (!e.readOnly && !e.disabled && (e.matches(input) || e.tagName === 'TEXTAREA')),
+        form_button: button === '' ? '' : button ? text(button) || 'unnamed button' : null, values: fields.filter(Boolean)};
+}"""
+# What a click on the middle of an element would press instead of it: a control of its own inside it.
+_INSIDE_JS = r"""e => {
+    const r = e.getBoundingClientRect();
+    let top = e.getRootNode().elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    while (top && top.shadowRoot && top !== e) { const deeper = top.shadowRoot.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        if (!deeper || deeper === top) break; top = deeper; }
+    if (!top || !e.contains(top)) return '';
+    for (; top && top !== e; top = top.parentNode || top.host)
+        if (top.matches && top.matches('a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=menuitem], [role=checkbox], [role=switch]'))
+            return (top.getAttribute('aria-label') || top.innerText || top.tagName).replace(/\s+/g, ' ').trim().slice(0, 60);
+    return '';
+}"""
+_ACTIVE_JS = """() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
+    return e === document.body || e === document.documentElement ? null : e; }"""
+_FOCUSED_JS = "e => e.getRootNode().activeElement === e || (e.isContentEditable && document.activeElement?.contains(e))"
+_CLICKS = {"click": "click", "doubleclick": "click", "check": "click", "uncheck": "click"}
+
+
 class StepError(Exception):
     """Written for the agent: why a step was not done."""
 
@@ -73,6 +126,18 @@ class Target:
 class Step:
     def __init__(self, line, verb, target=None, args=(), to=None, expect=None):
         self.line, self.verb, self.target, self.args, self.to, self.expect = line, verb, target, list(args), to, expect
+        self.index = 0
+
+    def told(self):
+        """The step for whoever approves it: without the text it types, which can be a password."""
+        line, args = self.line, list(self.args)
+        if self.verb == "type":
+            line, args = f'type {self.target} "…"' + (" enter" if self.args[1] else ""), []
+        elif self.verb == "dialog" and self.args[1] is not None:
+            line, args = 'dialog accept "…"', self.args[:1]
+        return {"index": self.index, "line": line, "verb": self.verb, "args": args,
+                "types": self.verb == "type" or (self.verb == "dialog" and self.args[1] is not None),
+                "enter": self.verb == "type" and self.args[1], "expect": self.expect}
 
 
 def _tokens(line):
@@ -239,8 +304,11 @@ def _parse(line):
 
 
 class Run:
-    def __init__(self, session):
+    def __init__(self, session, before=None, raw=False, retype=True):
         self.s = session
+        self.before = before
+        self.raw, self.retype = raw, retype
+        self.now = session._clock     # stands still while a caller decides
         self.said = []        # what reading steps found, and notes
         self.acted = False    # whether the page may differ from what was last shown
         self.dismissals = 0   # dialogs that the steps want dismissed
@@ -266,7 +334,7 @@ class Run:
 
     async def resolve(self, target, wait=FIND_WAIT):
         """The node a target means. Waits for one that is not there yet."""
-        deadline = time.monotonic() + (0 if target.name is None else wait)
+        deadline = self.now() + (0 if target.name is None else wait)
         fresh = False
         while True:
             page = await self.page(fresh)
@@ -288,7 +356,7 @@ class Run:
                 shown = "\n".join("  " + reader.describe(n) for n in found[:8])
                 more = f"\n  … {len(found) - 8} more" if len(found) > 8 else ""
                 raise StepError(f"{len(found)} elements match {target}, use a ref:\n{shown}{more}")
-            if time.monotonic() >= deadline:
+            if self.now() >= deadline:
                 near, count = reader.find(page, target.name, 5)
                 raise StepError(f"nothing to use is called {target}"
                                 + (f"; the page has this text:\n{near}" if count else ""))
@@ -329,33 +397,134 @@ class Run:
             if tab is not None:
                 await self.s._quick_settle(tab, "networkidle", before, stirred, idle)
 
-    async def _ref(self, target):
+    async def _ref(self, step, does="", target=None):
+        """The ref a step may act on, once ``before`` agreed."""
         self.s._guard_action_host(self.s._require_page())
-        return (await self.resolve(target)).ref
+        node = await self.resolve(target or step.target)
+        await self.ask(step, node, does=does)
+        return node.ref
+
+    async def ask(self, step, node=None, to=None, does="", focused=None):
+        """Has the caller's ``before(step, element)`` agree to a step, right before it acts. Does nothing without one.
+
+        step: {index, line, verb, args, types, enter, expect, url, tab, to}. ``args`` and ``line`` leave out a typed text;
+        ``url`` is the page's address; ``to`` is where a drag ends.
+        element, or None when the step uses none: {ref, role, name, tag, type, link, editable, frame_url, form_button}.
+        ``name`` never holds what is typed into a field. ``form_button`` is the button this step sends a form with, ""
+        for a form without one, None when it sends none. A list the page draws itself is asked about twice, for the
+        control and for the option.
+
+        True goes on. False, a text (the reason), an exception or a cancelled callback ends the run with nothing done
+        for the line, and so does a page address or an element that is no longer as it was shown."""
+        if self.before is None:
+            return
+        tab = self.s._require_page() if node or focused else self.s._active_page()
+        told = step.told()
+        element = await self._facts(tab, node, does, focused)
+        goal = await self._facts(tab, to, "") if to else None
+        told.update(url=tab.url if tab else "", tab=self.s._tab(tab) if tab else None, to=goal)
+        with self.s.held():
+            answer = asyncio.ensure_future(self._answer(told, element))
+            try:
+                await asyncio.wait({answer})
+            finally:
+                answer.cancel()
+        if answer.cancelled() or answer.exception():
+            why = "it was cancelled" if answer.cancelled() else type(answer.exception()).__name__
+            raise StepError(f"nobody approved it ({why})")
+        if answer.result() is not True:
+            raise StepError("it was not approved" + (f": {answer.result()}" if isinstance(answer.result(), str) else ""))
+        if node is None and focused is None:
+            same = tab is self.s._active_page() and (tab.url if tab else "") == told["url"]
+        else:
+            same = not tab.is_closed() and tab is self.s._active_page() and tab.url == told["url"]
+            for known, was, how in ((node, element, does), (to, goal, "")):
+                if same and known is not None:
+                    try:
+                        again = await self._again(known)
+                        same = again is not None and await self._facts(tab, again, how) == was
+                    except StepError:
+                        same = False
+            if same and focused is not None:
+                same = await self._facts(tab, None, does, await self._focus()) == element
+        if not same:
+            raise StepError("the page changed while it was being approved")
+
+    async def _answer(self, told, element):
+        answer = self.before(told, element)
+        return await answer if inspect.isawaitable(answer) else answer
+
+    async def _again(self, node):
+        """The same element in a fresh look at the page. Chrome's tree gives a renamed element a new ref."""
+        page = await self.page(fresh=True)
+        found = next((n for n in reader.controls(page) if n.ref == node.ref), None)
+        if found is None and node.role == "element" and not await self.s.missing_refs([node.ref]):
+            return node
+        return found
+
+    async def _facts(self, tab, node, does, focused=None):
+        if node is None and focused is None:
+            return None
+        handle = focused or await tab.wait_for_selector(f"aria-ref={node.ref}", state="attached", timeout=5000)
+        try:
+            facts = await handle.evaluate(_FACTS_JS, [does, True])
+            frame = await handle.owner_frame()
+            if node is None:
+                role, name = await handle.evaluate("""e => [e.getAttribute('role') || '', (e.getAttribute('aria-label')
+                    || [...(e.labels || [])].map(l => l.innerText).join(' ')
+                    || (e.matches('button, a, summary') ? e.innerText : '') || e.title || '').replace(/\\s+/g, ' ').trim()]""")
+            else:
+                field = facts["editable"] or node.role in ("textbox", "searchbox", "combobox", "spinbutton")
+                role, name = node.role, node.name if field and node.role != "generic" else "" if field else reader.label(node)
+        finally:
+            if focused is None:
+                with contextlib.suppress(Exception):
+                    await handle.dispose()
+        for value in facts.pop("values"):
+            value = " ".join(value.split())
+            if value:
+                name = name.replace(value, "…")
+                if facts["form_button"]:
+                    facts["form_button"] = facts["form_button"].replace(value, "…")
+        return self.s.redact({"ref": node.ref if node else None, "role": role, "name": name, **facts,
+                              "frame_url": frame.url if frame else tab.url})
+
+    async def _focus(self):
+        """The element a key goes to, through frames and shadow roots, or None."""
+        frame = self.s._require_page().main_frame
+        while True:
+            handle = (await frame.evaluate_handle(_ACTIVE_JS)).as_element()
+            inner = await handle.content_frame() if handle else None
+            if inner is None:
+                return handle
+            frame = inner
 
     async def _open(self, step):
         url = step.args[0]
         if "://" not in url and not url.startswith(("about:", "data:")):
             url = ("http://" if re.match(r"(localhost|127\.|\[::1\])", url) else "https://") + url
+        step.args = [url]
+        await self.ask(step)
         self.whole = True
         tab = await self.s._goto_tab()
         await self.s._load(tab, url)
         return _LOADED
 
-    async def _history(self, move):
+    async def _history(self, step, move):
         tab = self.s._require_page()
+        await self.ask(step)
         self.whole = True
         await getattr(tab, move)(wait_until="load", timeout=self.s.nav_timeout)
         return _LOADED
 
     async def _back(self, step):
-        return await self._history("go_back")
+        return await self._history(step, "go_back")
 
     async def _forward(self, step):
-        return await self._history("go_forward")
+        return await self._history(step, "go_forward")
 
     async def _reload(self, step):
-        return await self._history("reload")
+        return await self._history(step, "reload")
 
     async def _look(self, step):
         page = await self.page(fresh=True)
@@ -373,43 +542,67 @@ class Run:
         self.said.append(found if count else f'"{step.args[0]}" is not on the page now')
 
     async def _click(self, step):
-        ref = await self._ref(step.target)
         tab = self.s._require_page()
-        clickable = await self._uncovered(tab, ref)
+        self.s._guard_action_host(tab)
+        node = await self.resolve(step.target)
         self.s._file_chooser = None
-        await self.s._click(tab, ref, clickable)
+        await self._press_it(step, tab, node)
         return _CLICKED
+
+    async def _press_it(self, step, tab, node):
+        """Clicks an element that lies free, once ``before`` agreed to just that."""
+        clickable = await self._uncovered(tab, node.ref)
+        if self.before is not None:
+            await self.ask(step, node, does="click")
+            clickable = await self._uncovered(tab, node.ref)
+            inside = await tab.eval_on_selector(f"aria-ref={node.ref}", _INSIDE_JS)
+            if inside:
+                raise StepError(f"a click on it would press {json.dumps(inside, ensure_ascii=False)} inside it; name that instead")
+        await self.s._click(tab, node.ref, clickable)
 
     async def _uncovered(self, tab, ref):
         """Waits a moment for what lies over an element to pass, then says what it is. Returns whether the element
         itself can be clicked, and not only a control it stands behind."""
-        deadline = time.monotonic() + 1.5
+        deadline = self.now() + 1.5
         while await self.s._clickable(tab, f"aria-ref={ref}"):
             if (await self.s._click_point(tab, f"aria-ref={ref}")).get("hit"):
                 return True
             cover = await tab.eval_on_selector(f"aria-ref={ref}", _COVER_JS)
             if not cover:
                 return True
-            if time.monotonic() > deadline:
+            if self.now() > deadline:
                 raise StepError(f"it is covered by {cover}")
             await asyncio.sleep(0.15)
         return False
 
     async def _doubleclick(self, step):
-        await self.s._require_page().dblclick(f"aria-ref={await self._ref(step.target)}", timeout=5000)
+        ref = await self._ref(step, "click")
+        await self._through_dialogs(self.s._require_page().dblclick(f"aria-ref={ref}", timeout=5000))
         return _CLICKED
 
     async def _rightclick(self, step):
-        await self.s._require_page().click(f"aria-ref={await self._ref(step.target)}", button="right", timeout=5000)
+        ref = await self._ref(step)
+        await self._through_dialogs(self.s._require_page().click(f"aria-ref={ref}", button="right", timeout=5000))
         return _CLICKED
 
     async def _hover(self, step):
-        await self.s._require_page().hover(f"aria-ref={await self._ref(step.target)}", timeout=5000)
+        ref = await self._ref(step)
+        await self._through_dialogs(self.s._require_page().hover(f"aria-ref={ref}", timeout=5000))
         return _CLICKED
+
+    async def _through_dialogs(self, action):
+        """Awaits an action of Playwright's. One that opened a dialog can run out of time while somebody answers it,
+        and has then been carried out: trying it again would do it twice."""
+        held = self.s._held[0]
+        try:
+            return await action
+        except Exception:
+            if self.s._held[0] == held and not self.s._held[1]:
+                raise
 
     async def _type(self, step):
         text, enter = step.args
-        ref = await self._ref(step.target)
+        ref = await self._ref(step, "enter" if enter else "")
         tab = self.s._require_page()
         kind = await tab.eval_on_selector(f"aria-ref={ref}", _KIND_JS)
         if kind["tag"] == "SELECT":
@@ -424,10 +617,20 @@ class Run:
                            "month": "2027-03", "week": "2027-W09"}[kind["type"]]
                 raise StepError(f"this field takes a value written like {example}") from None
         else:
-            length = await self.s._fill(tab, ref, text, pause=0)
-            self._typed.append((tab, ref, text, length, time.monotonic()))
+            if not self.retype:
+                held = await self.s._fill_once(tab, ref, text, raw=self.raw)
+                if held != "given":
+                    if enter:
+                        raise StepError(f"the field is {held} after typing, so Enter was not pressed")
+                    self.said.append(f"note: {step.target} is {held} after typing; the page may have taken the text")
+            else:
+                length = await self.s._fill(tab, ref, text, pause=0, raw=self.raw)
+                self._typed.append((tab, ref, text, length, time.monotonic()))
+                if self.before is not None:
+                    await self._keep_typed()  # within the step that was agreed to
         if enter:
             await self._keep_typed()
+            await self._still_focused(tab, ref)
             await tab.keyboard.press("Enter")
             self._page = None
             return _CLICKED
@@ -442,47 +645,56 @@ class Run:
         await asyncio.sleep(max(0.0, 0.15 - (time.monotonic() - typed[-1][4])))
         for tab, ref, text, length, _ in typed:
             if not tab.is_closed() and not await self.s._took_value(tab, f"aria-ref={ref}", length):
-                await self.s._fill(tab, ref, text)
+                await self.s._fill(tab, ref, text, raw=self.raw)
+
+    async def _still_focused(self, tab, ref):
+        """A key goes wherever the page put the focus, so with ``before`` it must be where it was agreed to."""
+        if self.before is None or await tab.eval_on_selector(f"aria-ref={ref}", _FOCUSED_JS):
+            return
+        raise StepError("the page moved the focus to something else, so the key was not pressed")
 
     async def _select(self, step):
-        ref = await self._ref(step.target)
         tab = self.s._require_page()
+        self.s._guard_action_host(tab)
+        node = await self.resolve(step.target)
         option = step.args[0]
-        if (await tab.eval_on_selector(f"aria-ref={ref}", _KIND_JS))["tag"] == "SELECT":
-            return await self._pick(tab, ref, option)
-        await self._uncovered(tab, ref)
-        await self.s._click(tab, ref)
-        deadline = time.monotonic() + FIND_WAIT
+        if (await tab.eval_on_selector(f"aria-ref={node.ref}", _KIND_JS))["tag"] == "SELECT":
+            await self.ask(step, node)
+            return await self._pick(tab, node.ref, option)
+        await self._press_it(step, tab, node)
+        deadline = self.now() + FIND_WAIT
         while True:
             page = await self.page(fresh=True)
             found = [n for role in ("option", "menuitem", "menuitemradio", "treeitem", "clickable")
                      for n in reader.match(page, option, role)]
             if found:
-                await self.s._click(tab, found[0].ref)
+                await self._press_it(step, tab, found[0])
                 return _CLICKED
-            if time.monotonic() > deadline:
+            if self.now() > deadline:
                 raise StepError(f'the list has no "{option}"')
             await asyncio.sleep(0.12)
 
     async def _pick(self, tab, ref, option):
         try:
-            await tab.select_option(f"aria-ref={ref}", label=option, timeout=1500)
+            await self._through_dialogs(tab.select_option(f"aria-ref={ref}", label=option, timeout=1500))
         except Exception:
             try:
-                await tab.select_option(f"aria-ref={ref}", option, timeout=500)
+                await self._through_dialogs(tab.select_option(f"aria-ref={ref}", option, timeout=500))
             except Exception:
                 names = await tab.eval_on_selector(f"aria-ref={ref}", "e => [...e.options].map(o => o.label.trim())")
                 same = [n for n in names if n.casefold() == option.casefold()]
                 if len(same) != 1:
                     raise StepError(f'the list has no "{option}", only: {" | ".join(names[:40])}') from None
-                await tab.select_option(f"aria-ref={ref}", label=same[0], timeout=1500)
+                await self._through_dialogs(tab.select_option(f"aria-ref={ref}", label=same[0], timeout=1500))
         self._page = None
         return _CLICKED
 
     async def _check(self, step, want=True):
-        ref = await self._ref(step.target)
         tab = self.s._require_page()
+        self.s._guard_action_host(tab)
+        ref = (await self.resolve(step.target)).ref
         if await self.s._control_checked(tab, f"aria-ref={ref}") != want:
+            await self._ref(step, "click", Target(ref=ref))
             await self.s._click(tab, ref)
             if await self.s._control_checked(tab, f"aria-ref={ref}") != want:
                 await asyncio.sleep(0.2)
@@ -496,8 +708,14 @@ class Run:
     async def _press(self, step):
         tab = self.s._require_page()
         self.s._guard_action_host(tab)
+        last = "+" if step.args[0].endswith("+") else step.args[0].rsplit("+", 1)[-1]
+        does = "enter" if last in ("Enter", "NumpadEnter", "\r", "\n") else "space" if last in (" ", "Space") else ""
         if step.target is not None:
-            await tab.focus(f"aria-ref={await self._ref(step.target)}", timeout=5000)
+            ref = await self._ref(step, does)
+            await tab.focus(f"aria-ref={ref}", timeout=5000)
+            await self._still_focused(tab, ref)
+        elif self.before is not None:
+            await self.ask(step, does=does, focused=await self._focus())
         try:
             await tab.keyboard.press(step.args[0])
         except Exception as exc:
@@ -511,19 +729,21 @@ class Run:
         sign, screens, until = step.args
         tab = self.s._require_page()
         if step.target is not None:
-            await tab.hover(f"aria-ref={await self._ref(step.target)}", timeout=5000)
+            await tab.hover(f"aria-ref={await self._ref(step)}", timeout=5000)
+        else:
+            await self.ask(step)
         width, height = await tab.evaluate("[innerWidth, innerHeight]")
         if step.target is None:
             await tab.mouse.move(width / 2, height / 2)
         if until is None:
             await tab.mouse.wheel(0, sign * height * 0.9 * screens)
             return _CLICKED
-        still, last, deadline = 0, None, time.monotonic() + 40
+        still, last, deadline = 0, None, self.now() + 40
         while not await self._holds(until):
             size = (len(self._raw[2]), await tab.evaluate("[scrollX, scrollY, document.documentElement.scrollHeight]"))
             still = still + 1 if size == last else 0
             last = size
-            if (still >= 3 and not self.s.context.busy()) or time.monotonic() > deadline:
+            if (still >= 3 and not self.s.context.busy()) or self.now() > deadline:
                 raise StepError(f'"{until}" did not come up; this is as far as the page scrolls')
             await tab.mouse.wheel(0, sign * height * 2.5)
             await asyncio.sleep(0.15 if not still else 0.35)
@@ -532,8 +752,10 @@ class Run:
         return None
 
     async def _drag(self, step):
-        source, goal = await self._ref(step.target), await self._ref(step.to)
-        await self.s._drag_to(self.s._require_page(), source, goal)
+        self.s._guard_action_host(self.s._require_page())
+        source, goal = await self.resolve(step.target), await self.resolve(step.to)
+        await self.ask(step, source, goal)
+        await self.s._drag_to(self.s._require_page(), source.ref, goal.ref)
         return _CLICKED
 
     async def _upload(self, step):
@@ -541,17 +763,16 @@ class Run:
         if missing:
             raise StepError(f"there is no file {missing[0]}")
         tab = self.s._require_page()
-        self.s._guard_action_host(tab)
-        ref = await self._ref(step.target)
+        ref = await self._ref(step)
         if (await tab.eval_on_selector(f"aria-ref={ref}", _KIND_JS))["type"] == "file":
             await tab.set_input_files(f"aria-ref={ref}", step.args, timeout=5000)
             return _CLICKED
         self.s._claim(tab)  # its file chooser comes to us and opens no window
         self.s._file_chooser = None
         await self.s._click(tab, ref)
-        deadline = time.monotonic() + 3
+        deadline = self.now() + 3
         while self.s._file_chooser is None:
-            if time.monotonic() > deadline:
+            if self.now() > deadline:
                 raise StepError("clicking it asked for no file")
             await asyncio.sleep(0.03)
         await self.s.set_files(step.args)
@@ -561,14 +782,15 @@ class Run:
         await self._wait_text(*step.args)
 
     async def _wait_text(self, text, seconds, gone):
-        deadline, pause = time.monotonic() + seconds, 0.08
+        deadline, pause = self.now() + seconds, 0.08
         while await self._holds(text) == gone:
-            if time.monotonic() > deadline:
+            if self.now() > deadline:
                 raise StepError(f'"{text}" {"was still there" if gone else "did not show"} after {seconds:g} s')
             await asyncio.sleep(pause)
             pause = min(0.25, pause * 1.4)
 
     async def _dialog(self, step):
+        await self.ask(step)
         self.s.arm_dialog(*step.args)
         self.dismissals += not step.args[0]
 
@@ -578,6 +800,7 @@ class Run:
                 f"tab {i}: {p.url}" + (" (this one)" if p is self.s._active_page() else "")
                 for i, p in enumerate(p for p in self.s._pages if not p.is_closed())))
             return None
+        await self.ask(step)
         if step.args[0] == "close":
             await self.s.close_page()
         else:
@@ -635,27 +858,29 @@ def _reason(exc):
     return (cover or (lines[0] if lines else type(exc).__name__))[:300]
 
 
-async def run(session, text):
-    """Carries out the steps in ``text`` and says how far it got and what the page shows.
+async def _within(run, work, deadline):
+    """Awaits ``work`` until the run's clock passes ``deadline``; the clock stands still while a caller decides."""
+    task = asyncio.ensure_future(work)
+    try:
+        while not task.done():
+            left = deadline - run.now()
+            if left <= 0:
+                raise asyncio.TimeoutError
+            await asyncio.wait({task}, timeout=max(0.05, left))
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
 
-    Returns {ok, done, steps, error, url, title, said, page, notes}: ``said`` is what look and find read, ``page`` the
-    page or its changes when a step may have changed it."""
-    steps = parse(text)
-    session._require_active()
-    session._last_activity = time.time()
-    r = Run(session)
-    plans, started = len(session._dialog_plans), session.events.last
-    cursor = session.context.cursor if session.context else 0
-    bare = [t.ref for s in steps for t in (s.target, s.to) if t is not None and t.ref and t.name is None]
-    if bare and steps[0].verb != "open":
-        gone = await session.missing_refs(bare)
-        if gone:
-            raise StepError(f"{', '.join(gone)} is no longer on the page. Nothing was done; use look or find for new refs.")
-    done, error, deadline = 0, None, time.monotonic() + RUN_MAX
+
+async def _steps(session, r, steps):
+    """Carries the steps out in order: how many were done, and why it stopped."""
+    done, error, deadline = 0, None, r.now() + RUN_MAX
     for i, step in enumerate(steps):
         seq = session.events.last
         try:
-            await asyncio.wait_for(r.step(step, i == len(steps) - 1), max(1.0, deadline - time.monotonic()))
+            await _within(r, r.step(step, i == len(steps) - 1), max(deadline, r.now() + 1.0))
         except Exception as exc:
             if step.verb not in _READS:
                 r.acted, r._page = True, None
@@ -666,12 +891,39 @@ async def run(session, text):
                    if e["kind"] in ("confirm", "prompt") and e["handled"] == "dismissed"]
         r.dismissals -= len(refused)
         if refused and r.dismissals < 0:
-            error = (f"line {i + 1} opened a {refused[-1]['kind']} dialog, which was dismissed. To accept it, write the line "
-                     "dialog accept before that step")
+            error = (f"line {i + 1} opened a {refused[-1]['kind']} dialog, which was dismissed"
+                     + (" by whoever answers for this session" if refused[-1].get("by") == "caller"
+                        else ". To accept it, write the line dialog accept before that step"))
             break
-    while len(session._dialog_plans) > plans:
-        session._dialog_plans.pop()
-        r.said.append("note: no dialog came, so the answer for it was dropped")
+    return done, error
+
+
+async def run(session, text, before=None, raw=False, retype=True):
+    """Carries out the steps in ``text`` and says how far it got and what the page shows.
+
+    Returns {ok, done, steps, error, url, title, said, page, notes}: ``said`` is what look and find read, ``page`` the
+    page or its changes when a step may have changed it."""
+    if before is not None and not callable(before):
+        raise ValueError("before must be an async function")
+    steps = parse(text)
+    for i, step in enumerate(steps):
+        step.index = i
+    session._require_active()
+    session._last_activity = time.time()
+    r = Run(session, before, raw, retype)
+    plans, started = len(session._dialog_plans), session.events.last
+    cursor = session.context.cursor if session.context else 0
+    bare = [t.ref for s in steps for t in (s.target, s.to) if t is not None and t.ref and t.name is None]
+    if bare and steps[0].verb != "open":
+        gone = await session.missing_refs(bare)
+        if gone:
+            raise StepError(f"{', '.join(gone)} is no longer on the page. Nothing was done; use look or find for new refs.")
+    try:
+        done, error = await _steps(session, r, steps)
+    finally:  # also when the run was cancelled: an answer must not wait for somebody else's dialog
+        while len(session._dialog_plans) > plans:
+            session._dialog_plans.pop()
+            r.said.append("note: no dialog came, so the answer for it was dropped")
     notes = []
     if session.auto_clear and r.acted:
         challenge = await session._intercept_challenge()

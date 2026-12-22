@@ -750,6 +750,9 @@ class Session:
         self.events = EventLog()
         self._dialog_policy = None
         self._dialog_plans = deque()
+        self._dialog_answerer = None    # (callback, seconds) once answer_dialogs was called
+        self._dialog_frames = weakref.WeakKeyDictionary()   # tab -> addresses of the frames whose dialogs are open
+        self._held = [0.0, 0, 0.0]      # s spent waiting for a caller's answer, answers open now, when that began
         self._agent_pages = weakref.WeakSet()
         self._target_ids = weakref.WeakKeyDictionary()
         self._target_jobs = weakref.WeakKeyDictionary()
@@ -1396,6 +1399,8 @@ class Session:
         self._agent_pages.add(page)
         self._watch(page)
         page.on("filechooser", lambda fc, p=page: self._on_file_chooser(p, fc))
+        if self._dialog_answerer:
+            asyncio.ensure_future(self._watch_dialog_frames(page))
 
     def _is_agent_page(self, page):
         return self.headless or page in self._agent_pages
@@ -1417,8 +1422,11 @@ class Session:
         if not self._is_agent_page(page):
             self.events.emit("dialog", handled="human", **info)
             return
-        if self._dialog_plans:
-            accept, text = self._dialog_plans.popleft()
+        planned = self._dialog_plans.popleft() if self._dialog_plans else None
+        if self._dialog_answerer:
+            accept, text = await self._ask_about_dialog(page, info, planned)
+        elif planned:
+            accept, text = planned
         elif self._dialog_policy:
             accept, text = self._dialog_policy
         else:
@@ -1435,6 +1443,69 @@ class Session:
         if accept and text is not None and dialog.type == "prompt":
             info["text"] = text
         self.events.emit("dialog", handled=handled, **info)
+
+    async def answer_dialogs(self, callback, *, timeout=30.0):
+        """Have ``callback`` answer every dialog of an agent tab; None goes back to the policy.
+
+        It is awaited with {kind, message, url, frame_url, tab, planned, default} and returns True or a text (accept),
+        or False or None (dismiss). ``frame_url`` is the frame that asks, None when Chrome did not say in time;
+        ``planned`` is what a ``dialog`` step or arm_dialog asked for ("accept", "dismiss" or None), and only a hint.
+        No answer within ``timeout`` seconds, or an exception, dismisses. Time spent waiting counts towards no limit
+        of ``do``."""
+        if callback is not None and not callable(callback):
+            raise ValueError("callback must be an async function, or None")
+        self._dialog_answerer = (callback, timeout) if callback else None
+        if callback:
+            await asyncio.gather(*(self._watch_dialog_frames(p) for p in self._pages
+                                   if not p.is_closed() and self._is_agent_page(p)))
+
+    async def _watch_dialog_frames(self, page):
+        if page in self._dialog_frames:
+            return
+        opened = self._dialog_frames[page] = asyncio.Queue()
+        try:
+            cdp = await page.context.new_cdp_session(page)
+            cdp.on("Page.javascriptDialogOpening", lambda e: opened.put_nowait((e["message"], e.get("url"))))
+            await cdp.send("Page.enable")
+        except Exception:
+            self._dialog_frames.pop(page, None)
+
+    async def _ask_about_dialog(self, page, info, planned):
+        callback, timeout = self._dialog_answerer
+        info["frame_url"] = None
+        opened = self._dialog_frames.get(page)
+        with self.held():
+            with contextlib.suppress(asyncio.TimeoutError):
+                while opened is not None and info["frame_url"] is None:
+                    message, url = await asyncio.wait_for(opened.get(), 0.5)
+                    if message == info["message"]:
+                        info["frame_url"] = url
+            plan = None if planned is None else "accept" if planned[0] else "dismiss"
+            try:
+                answer = await asyncio.wait_for(callback({**info, "planned": plan}), timeout)
+            except (Exception, asyncio.CancelledError) as exc:
+                info["unanswered"] = "no answer in time" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__
+                answer = None
+        info["by"] = "caller"
+        return answer is not None and answer is not False, answer if isinstance(answer, str) else None
+
+    @contextlib.contextmanager
+    def held(self):
+        """Time in here is a caller making up its mind, and not the page's or the run's."""
+        if not self._held[1]:
+            self._held[2] = time.monotonic()
+        self._held[1] += 1
+        try:
+            yield
+        finally:
+            self._held[1] -= 1
+            if not self._held[1]:
+                self._held[0] += time.monotonic() - self._held[2]
+
+    def _clock(self):
+        """Seconds that go on only while nobody is deciding."""
+        now = self._held[2] if self._held[1] else time.monotonic()
+        return now - self._held[0]
 
     def _on_file_chooser(self, page, chooser):
         self._file_chooser = chooser
@@ -1890,7 +1961,7 @@ class Session:
         younger than 1.5 s still open (a long poll ages out). Quiet counts from the last change the action caused,
         or from its end when it caused none, since a debounce stays silent. A click that changed nothing and sent
         nothing, or any step inside ``brisk()``, needs only ``_SETTLE_QUIET_IDLE``. ``do`` passes shorter times."""
-        started = time.monotonic()
+        started = self._clock()
         since = before["started"]
         cap = _SETTLE_NAV_CAP if before["kind"] in _NAV_KINDS else _SETTLE_CAP
         brief = before["kind"] in _CLICK_KINDS
@@ -1905,7 +1976,7 @@ class Session:
                 ready, idle, stirred, error = "loading", 0, True, f"dom_quiet_error: {type(exc).__name__}"
                 if page.is_closed():
                     break
-            elapsed = time.monotonic() - started
+            elapsed = self._clock() - started
             if ready == "loading":
                 cap = max(cap, _SETTLE_NAV_CAP)
             sent = net is not None and net.last_activity >= since
@@ -1924,7 +1995,7 @@ class Session:
         return {
             "network_idle": net_ok if net else None,
             "dom_quiet": dom_ok,
-            "waited_ms": round((time.monotonic() - started) * 1000),
+            "waited_ms": round((self._clock() - started) * 1000),
             "timed_out": any(reason.endswith("_timeout") for reason in reasons),
             "reason": ", ".join(reasons) if reasons else None,
         }
@@ -2146,10 +2217,11 @@ class Session:
             before, timeout=limit, timeout_note=explicit_idle)
 
     @_retry_on_disconnect(retry=False)
-    async def do(self, steps):
+    async def do(self, steps, *, before=None, raw=False, retype=True):
         """Run steps written one a line (click "Save" => "Saved") and return how far they got and what changed.
-        See hutch/steps.py for the language."""
-        return await _steps.run(self, steps)
+        See hutch/steps.py for the language, and its Run.ask for ``before``, which is awaited right before every step
+        that acts and may refuse it. ``raw`` and ``retype`` are fill's, for the ``type`` steps."""
+        return await _steps.run(self, steps, before=before, raw=raw, retype=retype)
 
     async def view(self, target=None):
         """The active tab, or the part of it under a ref, as short text: {url, title, text, whole}."""
@@ -2337,7 +2409,10 @@ class Session:
             raise RuntimeError(f"fill: '{ref}' is still empty after programmatic, keyboard and native-set")
 
     @_retry_on_disconnect(retry=False)
-    async def fill(self, selector, value, *, press_enter=False):
+    async def fill(self, selector, value, *, press_enter=False, raw=False, retype=True):
+        """Replace a field's text. ``raw`` types {{name}} as it is written, instead of the stored secret of that name.
+        ``retype=False`` sets the field once, for a page that takes the text at once and empties the field: the result
+        then has ``held``, "given", "empty" or "different" (white space aside), and Enter is pressed only on "given"."""
         self._require_active()
         page = self._active_page()
         if not page:
@@ -2345,14 +2420,30 @@ class Session:
         self._last_activity = time.time()
         self._guard_action_host(page)
         before = await self._effect_start("fill", page, selector)
-        await self._fill(page, selector, value, press_enter)
-        return await self._effect_result(before)
+        if retype:
+            await self._fill(page, selector, value, press_enter, raw=raw)
+            return await self._effect_result(before)
+        held = await self._fill_once(page, selector, value, press_enter, raw)
+        return {**await self._effect_result(before), "held": held}
 
-    async def _fill(self, page, selector, value, press_enter=False, pause=0.15):
-        """Fills a field and returns how many characters, white space aside, it should hold."""
+    async def _fill_once(self, page, selector, value, press_enter=False, raw=False):
+        """Fills a field without a second try, and says what it holds 150 ms later."""
         ref = _ref(selector)
-        val = self._secret(value, page)
+        val = value if raw else self._secret(value, page)
+        await self._fillable_gate(page, ref, selector)
+        with contextlib.suppress(Exception):
+            await self._put(page, ref, val)
+        await asyncio.sleep(0.15)
+        held = await page.eval_on_selector(ref, """(e, given) => {
+            const solid = t => (t || '').replace(/\\s/g, ''), has = solid('value' in e ? e.value : e.textContent);
+            return has === solid(given) ? 'given' : has ? 'different' : 'empty'; }""", val)
+        if press_enter and held == "given":
+            await page.eval_on_selector(ref, "e => e.focus()")
+            await page.keyboard.press("Enter")
+        return held
 
+    async def _put(self, page, ref, val):
+        """The first way of filling: once, and in at most 8 s, since some pages stall a locator op for 30 s."""
         async def _primary():
             if self.humanize:
                 field = page.locator(ref).first
@@ -2367,11 +2458,15 @@ class Session:
             else:
                 await page.fill(ref, val, timeout=4000)
 
+        await asyncio.wait_for(_primary(), 8)
+
+    async def _fill(self, page, selector, value, press_enter=False, pause=0.15, raw=False):
+        """Fills a field and returns how many characters, white space aside, it should hold."""
+        ref = _ref(selector)
+        val = value if raw else self._secret(value, page)
         await self._fillable_gate(page, ref, selector)
-        try:
-            await asyncio.wait_for(_primary(), 8)  # bounded: some pages stall a locator op for 30s
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            await self._put(page, ref, val)
         # make sure the value stuck -- a React controlled input can drop it or clear it a tick later; the
         # retype (evaluate focus + keyboard) succeeds even where locator actionability stalls
         await self._ensure_filled(page, ref, val, page.keyboard, pause)
