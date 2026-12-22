@@ -155,8 +155,9 @@ def _effects_text(effects):
     lines += [f"console {c['level']}: {str(c['text'])[:300]}" for c in effects.get("console") or []]
     lines += [f"page error: {str(e['message'])[:300]}" for e in effects.get("errors") or []]
     for e in effects.get("events") or []:
-        if e["type"] == "load_refused":
-            lines.append(f"page load refused: {e['url'][:300]} ({e['reason']})")
+        if e["type"] in ("load_refused", "write_refused"):
+            what = f"page load refused: {e['url'][:300]}" if e["type"] == "load_refused" else f"not sent: {e['told']}"
+            lines.append(what + (f" ({e['reason']})" if e["reason"] else ""))
             continue
         data = {k: v for k, v in e.items() if k not in ("seq", "time", "type")}
         lines.append(f"event {e['type']}: {json.dumps(data, default=str)[:300]}")
@@ -290,6 +291,8 @@ def create_mcp_server(tools=None):
             return f"#{e['seq']} handoff over: {e.get('outcome')} after {e.get('waited_s')}s"
         if t == "load_refused":
             return f"#{e['seq']} page load refused{where}: {_untrusted(e['url'][:300], inline=True)} ({e['reason']})"
+        if t == "write_refused":
+            return f"#{e['seq']} not sent{where}: {_untrusted(e['told'], inline=True)}" + (f" ({e['reason']})" if e["reason"] else "")
         return f"#{e['seq']} {t}{where} {e.get('url', '')}".rstrip()
 
     def _new_events(name):

@@ -32,6 +32,7 @@ from . import snapshot as _snapshot
 from . import solver as _solver
 from . import steps as _steps
 from . import watch as _watch
+from . import writes as _writes
 from .context import Context, Snapshot
 from .errors import NotReady, UsageError
 from .events import EventLog
@@ -836,6 +837,8 @@ class Session:
         self._watched = weakref.WeakSet()
         self._seen = weakref.WeakKeyDictionary()
         self._load_rule = None    # (callback, frames) of hold_loads
+        self._write_rule = None   # (callback, what goes without a question) of hold_writes
+        self._step = None         # the number of the step of do() that is being carried out
         self._load_hold = None
         self._unheld = False      # the hold broke: nothing may load until it is back
         self._loads = 0           # loads of the active tab that somebody is deciding about
@@ -1053,11 +1056,11 @@ class Session:
     async def _spawn(self, playwright):
         # --restore-last-session stays on: it is what keeps session cookies (logins) across a relaunch;
         # the tabs it would reopen are forgotten first unless the profile asked for them
-        if not self.restore or self._load_rule:  # tabs would load before anyone can be asked about them
+        if not self.restore or self._holds:  # tabs would load before anyone can be asked about them
             await asyncio.to_thread(_browser.forget_tabs, self.profile_dir)
         kw = await asyncio.to_thread(self.spawn_options, restore=True)
-        ahead = await asyncio.to_thread(_hold.LoadHold.turn_off_ahead, self.profile_dir) if self._load_rule else None
-        if not self.restore or self._load_rule:
+        ahead = await asyncio.to_thread(_hold.Hold.turn_off_ahead, self.profile_dir) if self._load_rule else None
+        if not self.restore or self._holds:
             kw["url"] = "about:blank"  # instead of Chrome's New Tab page, which nobody asked for
         # headed browsers outlive their launcher; headless ones die with it
         info = await asyncio.to_thread(_browser.spawn, self.profile_dir,
@@ -1090,8 +1093,8 @@ class Session:
 
     async def _connect(self, playwright, info, *, owned, ahead=None):
         self._ws = info["ws"]
-        if self._load_rule:
-            await self._start_load_hold(ahead)
+        if self._holds:
+            await self._start_hold(ahead)
         self._browser = await playwright.chromium.connect_over_cdp(info["ws"], no_defaults=True)
         self._context = self._browser.contexts[0]
         self._owned = owned
@@ -1678,21 +1681,64 @@ class Session:
         action until the hold is back."""
         if callback is not None and not callable(callback):
             raise ValueError("callback must be an async function, or None")
-        before, self._load_hold = self._load_hold, None
         self._load_rule = (callback, frames) if callback is not None else None
-        if self._load_rule and self._browser:
-            await self._start_load_hold()
-            if before:  # the first one keeps knowing what the setting was
+        await self._renew_hold()
+
+    async def hold_writes(self, callback, *, let=()):
+        """Have ``callback`` decide about everything a page sends before it leaves the browser; None stops that.
+
+        It is awaited for every request that may change something, which is each one but GET, HEAD and OPTIONS: forms,
+        what scripts, frames, workers and service workers send, and what a page sends while it closes. It gets
+        {url, method, kind, tab, target, page, frame_url, other_host, agent, step, fields, body, size, type, cut, reads,
+        opener, redirected_from}:
+
+        - ``kind`` is form, script (fetch and XMLHttpRequest, which Chrome does not tell apart), beacon, worker or other.
+        - ``page`` is the address of the tab, ``frame_url`` that of the frame that sends, ``other_host`` whether it goes
+          to another host than the page's. A service worker has no tab.
+        - ``agent`` says that the tab is the one this session drives, or one it opened; ``step`` is then the ``index``
+          that ``before`` was given for the step of do() that is being carried out, None outside one. A page also sends
+          on its own, so this is where it comes from and not always why.
+        - ``fields`` is {name: value} of a form or of JSON, with a file as "a.pdf (31 kB)" and never its content, and "…"
+          for what is named like a password, a token or a card's code. A value that stands in a password field of the
+          page, under whatever name, is "[masked]", wherever it occurs; in a form a person filled in by hand that is known
+          only as far as the page was read since. None when there are no fields; ``body`` is then the text, ``type`` the
+          content type, ``cut`` whether something was shortened. ``reads`` is True for a GraphQL query.
+
+        ``hutch.writes.told(it, it["page"])`` makes a line for a person, such as POST /order item=3.
+
+        Only True sends. False drops the request quietly, for trackers and the like. Anything else refuses it, and ends
+        the run of the agent that caused it: a text is the reason it is given. Either way the page gets a network error
+        and can show its own message. ``let`` names what is sent without a question, since pages send all the time: kinds
+        ("beacon") and hosts ("*.sentry.io"). Callbacks run side by side and are cancelled when their tab is gone. Time
+        spent deciding counts towards no limit, and the page stays usable meanwhile.
+
+        Not asked: messages over a WebSocket or WebRTC, and a GET that changes something. If the connection that holds
+        them breaks, the browser is ended as with hold_loads."""
+        if callback is not None and not callable(callback):
+            raise ValueError("callback must be an async function, or None")
+        self._write_rule = (callback, tuple([let] if isinstance(let, str) else let)) if callback is not None else None
+        await self._renew_hold()
+
+    @property
+    def _holds(self):
+        return bool(self._load_rule or self._write_rule)
+
+    async def _renew_hold(self):
+        before, self._load_hold = self._load_hold, None
+        if self._holds and self._browser:
+            await self._start_hold()
+            if before and self._load_rule and before._ahead is not None:  # it keeps knowing what the setting was
                 self._load_hold._ahead, before._ahead = before._ahead, None
         self._unheld = False
         if before:
             await before.stop()
 
-    async def _start_load_hold(self, ahead=None):
-        callback, frames = self._load_rule
-        self._load_hold = await _hold.LoadHold(
-            self._ws, functools.partial(self._ask_about_load, callback), frames=frames, lost=self._on_hold_lost,
-            aside=self._settings_tab, ahead=ahead).start()
+    async def _start_hold(self, ahead=None):
+        callback, frames = self._load_rule or (None, False)
+        self._load_hold = await _hold.Hold(
+            self._ws, functools.partial(self._ask_about, "load", callback) if self._load_rule else None,
+            functools.partial(self._ask_about, "write", self._write_rule[0]) if self._write_rule else None,
+            frames=frames, lost=self._on_hold_lost, aside=self._settings_tab, ahead=ahead).start()
 
     async def _settings_tab(self, close):
         """Closes the tab the hold needed for a moment, once the driver has seen it, so that nothing drives it."""
@@ -1708,15 +1754,26 @@ class Session:
                 break
             await asyncio.sleep(0.02)
 
-    async def _ask_about_load(self, callback, load):
-        page, opener = (self._page_for_target(load[k]) if load[k] else None for k in ("target", "opener"))
+    async def _ask_about(self, what, callback, about):
+        """Has the caller decide about a "load" or a "write"."""
+        page, opener = (self._page_for_target(about[k]) if about[k] else None for k in ("target", "opener"))
         active = self._active_page()
         mine = active is not None and active in (page, opener)
-        load = {**load, "tab": self._tab(page) if page else None, "url": self.redact(load["url"]),
-                "redirected_from": self.redact(load["redirected_from"]) if load["redirected_from"] else None}
+        if what == "write":
+            host = urllib.parse.urlsplit(about["url"]).hostname or ""
+            if self._write_rule and any(
+                    about["kind"] == rule or fnmatch.fnmatch(host, rule.lower()) for rule in self._write_rule[1]):
+                return True
+            if page is not None and about["kind"] != "form":  # while a form waits, Chrome lets nobody read its page
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._remember_masked(page), 0.5)
+            about.update(page=page.url if page else "", agent=mine, step=self._step if mine else None,
+                         other_host=page is not None and host != (urllib.parse.urlsplit(page.url).hostname or ""))
+        about = self.redact({**about, "tab": self._tab(page) if page else None})
+        refused = functools.partial(self.events.emit, f"{what}_refused", tab=about["tab"], url=about["url"], agent=mine,
+                                    **({"told": _writes.told(about, about["page"])} if what == "write" else {}))
         if mine and time.monotonic() < self._load_drop:
-            self.events.emit("load_refused", tab=load["tab"], url=load["url"], agent=True,
-                             reason="the step that opened it was stopped")
+            refused(reason="the step that caused it was stopped")
             return False
         try:
             with self.held() if mine else contextlib.nullcontext():
@@ -1726,7 +1783,7 @@ class Session:
                 if mine:
                     self._load_askers.add(asker)
                 try:
-                    answer = await callback(load)
+                    answer = await callback(about)
                 finally:
                     self._load_askers.discard(asker)
                     self._loads -= mine
@@ -1734,11 +1791,15 @@ class Session:
                         self._loads_decided.set()
             if answer is True:
                 return True
-            reason = answer.strip() if isinstance(answer, str) and answer.strip() else "whoever decides about loads said no"
+            if answer is False and what == "write":
+                reason = ""
+            else:
+                reason = answer.strip() if isinstance(answer, str) and answer.strip() else (
+                    "whoever decides about loads said no" if what == "load" else "whoever decides about what is sent said no")
         except Exception as exc:
-            _log.warning("session '%s': deciding about a load failed (%s)", self.name, exc)
+            _log.warning("session '%s': deciding about a %s failed (%s)", self.name, what, exc)
             reason = f"nobody could be asked ({type(exc).__name__})"
-        self.events.emit("load_refused", tab=load["tab"], url=load["url"], reason=reason, agent=mine)
+        refused(reason=reason)
         return False
 
     @contextlib.contextmanager
@@ -1748,14 +1809,14 @@ class Session:
         try:
             yield
         except asyncio.CancelledError:
-            if self._load_rule:
+            if self._holds:
                 self._load_drop = time.monotonic() + 5.5  # the driver goes on with a click for up to 5 s
                 for asker in list(self._load_askers):
                     asker.cancel()
             raise
 
     def _on_hold_lost(self):
-        if self._closing or not self._load_rule or self._browser is None:
+        if self._closing or not self._holds or self._browser is None:
             return
         _log.error("session '%s': the connection that holds page loads ended", self.name)
         self._load_hold, self._unheld = None, True
@@ -1769,10 +1830,10 @@ class Session:
             return
         for pause in (0, 0.5, 2, 5):
             await asyncio.sleep(pause)
-            if self._closing or not self._load_rule or self._load_hold:
+            if self._closing or not self._holds or self._load_hold:
                 return
             with contextlib.suppress(Exception):
-                await self._start_load_hold()
+                await self._start_hold()
                 self._unheld = False
                 return
 
@@ -2558,7 +2619,7 @@ class Session:
         about the load, and a refused one says so."""
         seen, limit = self.events.last, timeout or self.nav_timeout
         try:
-            if not self._load_rule:
+            if not self._holds:
                 return await go(timeout=limit)
             try:
                 with self._with_its_loads():

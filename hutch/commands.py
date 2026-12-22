@@ -16,7 +16,7 @@ _HIDDEN = {
     "launch", "close", "detach", "spawn_options", "cdp_endpoint", "target_id",
     "intercept", "on_close", "on_pause",
     # these take a function, which only a Python caller has
-    "answer_dialogs", "brisk", "deny_hosts", "held", "hold_loads", "redact", "watch",
+    "answer_dialogs", "brisk", "deny_hosts", "held", "hold_loads", "hold_writes", "redact", "watch",
 }
 # arguments that take a function
 _CALLABLES = {"before", "resolver"}

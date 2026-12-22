@@ -23,25 +23,24 @@ from . import reader
 from . import routes as _routes
 from .errors import NotFound, UsageError
 
-HELP = '''One step a line. TARGET is a ref (e12), a ref with its name (e12 "Save") or a name alone ("Save", button "Save",
-"Delete" in "words of its row, card or section").
+HELP = '''One step a line. TARGET is a ref (e12), a ref with its name (e12 "Save") or a name ("Save", button "Save",
+"Delete" in "INV-12" for the one in that row or card).
 open URL | back | forward | reload
 look | look TARGET | look 40-200 (lines of a long page)
-find "words"   the lines of the page that hold them, with refs
-news | news TARGET   only what is new there since the last news, also from an earlier day
-read EXPRESSION   what this JavaScript gives, such as document.links.length; it can't change anything
+find "words" (the lines that hold them) | news [TARGET] (only what is new since the last news)
+read EXPRESSION (JavaScript that can't change anything, such as document.links.length)
 click TARGET | doubleclick TARGET | rightclick TARGET | hover TARGET
-type TARGET "text" [enter]   replaces the field's text; dates as 2027-03-01
-replace TARGET "old words" "new words"   changes only that part of the field's text
+type TARGET "text" [enter] (replaces the text; dates as 2027-03-01)
+replace TARGET "old words" "new words" (changes only that part)
 select TARGET "option" | check TARGET | uncheck TARGET
-press Enter | press TARGET Control+a   (a key has no quotes)
+press Enter | press TARGET Control+a (a key has no quotes)
 scroll [up] [2] | scroll until "text"
 drag TARGET to TARGET | upload TARGET "/path"
 wait "text" [seconds] | wait gone "text"
-dialog accept ["text"]   goes before the step that opens the dialog; confirm and prompt are dismissed otherwise
+dialog accept ["text"] (before the step that opens it; confirm and prompt are dismissed otherwise)
 tab | tab 1 | tab close
-Any step can end in => "text": it must then show within 10 s.
-route NAME word="value"   runs a job kept with save_route'''
+route NAME word="value" (a job kept with save_route)
+Any step can end in => "text": it must then show within 10 s.'''
 
 STEPS_MAX = 40
 FIND_WAIT = 5.0       # s a step waits for the element it names
@@ -575,6 +574,9 @@ class Run:
         shown_before = step.expect is not None and self._page is not None and reader.find(self._page, step.expect, 1)[1]
         if step.verb not in _READS:
             self.acted = True
+        self.s._step = step.index
+        if step.verb not in _READS:
+            await self._note_masked(tab)
         note = {"step": step, "url": tab.url if tab else "", "pages": self._used}
         self._used = []
         if step.route and step.verb != "open" and step.route["hosts"] and _routes.host_of(note["url"]) not in step.route["hosts"]:
@@ -851,6 +853,7 @@ class Run:
         if enter:
             await self._keep_typed()
             await self._still_focused(tab, ref)
+            await self._note_masked(tab)
             await tab.keyboard.press("Enter")
             self._page = None
             return _CLICKED
@@ -869,6 +872,13 @@ class Run:
         if not r["kept"]:
             self.said.append(f"note: {step.target} holds something else than expected after the change; look at it")
         return _TYPED
+
+    async def _note_masked(self, tab):
+        """While what a page sends is held: reads what its masked fields hold before a step that may send them, since a
+        form that waits for its answer lets nobody read its page."""
+        if self.s._write_rule and tab is not None:
+            with contextlib.suppress(Exception):
+                await self.s._remember_masked(tab)
 
     async def _keep_typed(self):
         """A page can clear a field a moment after it was filled. Looks at every field typed into since the last look
@@ -1175,8 +1185,11 @@ async def _steps(session, r, steps, limit):
                         else ". To accept it, write the line dialog accept before that step"))
             break
         await session._loads_over()
+        if session._load_hold and await session._load_hold.answered(1.5) and (tab := session._active_page()) is not None:
+            await session._quick_settle(tab, "networkidle", {"kind": "click", "started": time.time()}, *_CLICKED)
+            r._page = None
         if session.events.since(seq, {"hold_lost"}):
-            error = f"{step.where()}: the connection that asks before a page loads was lost, so nothing more was done"
+            error = f"{step.where()}: the connection that asks before anything leaves was lost, so nothing more was done"
             break
         if session._context is None:
             error = f"{step.where()}: the browser was closed"
@@ -1184,6 +1197,10 @@ async def _steps(session, r, steps, limit):
         closed = [e for e in session.events.since(seq, {"load_refused"}) if e["agent"]]
         if closed:
             error = f"{step.where()} would have opened {closed[-1]['url'][:200]}, which was refused: {closed[-1]['reason']}"
+            break
+        kept = [e for e in session.events.since(seq, {"write_refused"}) if e["agent"] and e["reason"]]
+        if kept:
+            error = f"{step.where()} would have sent {kept[-1]['told']}, which was refused: {kept[-1]['reason']}"
             break
     return done, error
 
@@ -1213,6 +1230,7 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None):
     try:
         done, error = await _steps(session, r, steps, limit or RUN_MAX)
     finally:  # also when the run was cancelled: an answer must not wait for somebody else's dialog
+        session._step = None
         while len(session._dialog_plans) > plans:
             session._dialog_plans.pop()
             r.said.append("note: no dialog came, so the answer for it was dropped")

@@ -213,6 +213,14 @@ of a redirect, a new tab, a download, an address the person typed. Chrome waits 
 answers. Only `True` lets it go; a refused load leaves the page as it is and the agent reads the reason. Chrome's
 "Preload pages" is off meanwhile, because a site could otherwise have pages fetched ahead without a question.
 
+`session.hold_writes(callback)` asks before anything a page sends leaves the browser: forms, what scripts, frames and
+workers send, and what a page sends as it closes. The callback gets the address, the method, the fields by name (a
+file by its name and size, a password as "…"), the tab and frame it comes from, and the step of the agent that was
+running. So a person can be asked "POST /order item=lamp, pieces=3?" and not only whether a button may be pressed.
+Only `True` sends; `False` drops quietly, anything else ends the agent's run with the reason. `let=["beacon",
+"*.sentry.io"]` names what goes without a question. It does not see messages over a WebSocket, or a GET that changes
+something.
+
 **A person can watch and take over.** `view = await session.watch(on_frame, on_page, width=1280, height=800, scale=2)`
 hands a program the tab as pictures while it changes, sharp on fine screens, and follows the session from tab to tab, also
 while a page load waits for an answer. `view.send(event)` passes on the person's mouse, keys, pasted text and back or
