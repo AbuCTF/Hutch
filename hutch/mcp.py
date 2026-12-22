@@ -24,6 +24,7 @@ import sys
 from collections import Counter
 from dataclasses import asdict
 
+from . import __version__
 from .steps import HELP
 
 log = logging.getLogger(__name__)
@@ -152,7 +153,7 @@ def create_mcp_server(tools=None):
     from mcp.types import TextContent, Tool
 
     lean = (tools or os.environ.get("HUTCH_TOOLS") or "full").lower() == "lean"
-    server = Server("hutch", instructions=INSTRUCTIONS)
+    server = Server("hutch", version=__version__, instructions=INSTRUCTIONS)
     _pool = None
 
     # ------------------------------------------------------------------ pool

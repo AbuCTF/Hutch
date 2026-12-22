@@ -284,3 +284,14 @@ async def test_the_full_server_never_makes_a_session_unasked(monkeypatch, tmp_pa
     server = create_mcp_server()
     assert {"hutch_do", "hutch_interact", "hutch_sessions"} <= {t.name for t in await _listed(server)}
     assert "no session named" in (await _call(server, "hutch_do", session="nobody", steps="open about:blank")).lower()
+
+
+@live
+async def test_back_and_forward_to_a_page_chrome_kept_in_memory(session, site):
+    await session.do(f"open {site}/form\nopen {site}/late")
+    started = time.monotonic()
+    r = await session.do('back\ntype "Name" "Mira"')
+    assert r["ok"] and r["url"].endswith("/form") and "Mira" in r["page"]
+    assert (await session.go_forward())["url"].endswith("/late")
+    assert (await session.go_back(wait_until="domcontentloaded"))["url"].endswith("/form")
+    assert time.monotonic() - started < 15

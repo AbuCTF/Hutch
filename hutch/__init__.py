@@ -18,17 +18,26 @@ def _find_version():
 
 __version__ = _find_version()
 
-from .artifacts import ArtifactStore  # noqa: F401
-from .caido import CaidoClient, CaidoConfig, CaidoError  # noqa: F401
-from .context import (  # noqa: F401
-    ConsoleEntry,
-    Context,
-    Diff,
-    ErrorEntry,
-    NavigationEntry,
-    NetworkEntry,
-    Snapshot,
-)
-from .differ import ResponseDiff, diff_responses  # noqa: F401
-from .pool import Pool  # noqa: F401
-from .session import ChallengeBlocked, ProxyConfig, Session, SessionState  # noqa: F401
+# loaded on first use: together they take 0.2 s, and most commands need few of them
+_HOME = {
+    "ArtifactStore": "artifacts",
+    "CaidoClient": "caido", "CaidoConfig": "caido", "CaidoError": "caido",
+    "ConsoleEntry": "context", "Context": "context", "Diff": "context", "ErrorEntry": "context",
+    "NavigationEntry": "context", "NetworkEntry": "context", "Snapshot": "context",
+    "ResponseDiff": "differ", "diff_responses": "differ",
+    "Pool": "pool",
+    "ChallengeBlocked": "session", "ProxyConfig": "session", "Session": "session", "SessionState": "session",
+}
+__all__ = [*_HOME, "__version__"]
+
+
+def __getattr__(name):
+    if name not in _HOME:
+        raise AttributeError(f"module 'hutch' has no attribute {name!r}")
+    from importlib import import_module
+    value = globals()[name] = getattr(import_module("." + _HOME[name], __name__), name)
+    return value
+
+
+def __dir__():
+    return sorted({*globals(), *__all__})

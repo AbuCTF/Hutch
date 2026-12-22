@@ -89,6 +89,44 @@ _UNSETTABLE = frozenset({
 })
 
 
+# Element refs that hold for every program on this page. The driver numbers elements from 1 in each program that
+# connects and keeps the number on the element, so a second program gives a new element a number an older one has.
+# Here the page counts: the driver finds no number and assigns one, and what it assigns becomes the page's own.
+# ``name`` is what the document is called in front of its refs ("" or f2), the same for every program.
+_REFS_JS = """() => {
+  const key = Symbol.for('hutch.refs');
+  if (!globalThis[key]) {
+    const s = globalThis[key] = {last: 0, name: null, of: new WeakMap()};
+    const adopt = root => { for (const e of root.querySelectorAll('*')) {
+      const own = Object.getOwnPropertyDescriptor(e, '_ariaRef'), was = own && own.value;
+      if (was) {
+        const n = +was.ref.slice(was.ref.lastIndexOf('e') + 1);
+        s.of.set(e, {role: was.role, name: was.name, n: n});
+        s.last = Math.max(s.last, n);
+        delete e._ariaRef;
+      }
+      if (e.shadowRoot) adopt(e.shadowRoot);
+    } };
+    adopt(document);
+    Object.defineProperty(Element.prototype, '_ariaRef', {configurable: true, get() {}, set(v) {
+      let mine = s.of.get(this);
+      if (!mine || mine.role !== v.role || mine.name !== v.name)
+        s.of.set(this, mine = {role: v.role, name: v.name, n: ++s.last});
+      v.ref = v.ref.slice(0, v.ref.lastIndexOf('e') + 1) + mine.n;
+    }});
+  }
+  return globalThis[key].name;
+}"""
+# The document's name, given here if it has none yet: ``mine`` if that is free, else the next free one.
+_DOCUMENT_JS = "(e, [mine, taken]) => { (" + _REFS_JS + """)();
+  const s = globalThis[Symbol.for('hutch.refs')];
+  for (let n = 1; s.name === null; n++) {
+    if (!taken.includes(mine)) s.name = mine;
+    mine = 'f' + n;
+  }
+  return s.name;
+}"""
+
 _ANNOTATE_JS = """items => {
   const root = document.createElement("div");
   root.id = "__hutch_annotations";
@@ -161,6 +199,8 @@ _HEADLESS_SCREEN = (1920, 1080)  # headless Chrome otherwise reports an 800x600 
 
 
 _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
+# the ref at the head of a snapshot's line, and not one that the page's own text spells
+_SNAP_REF = re.compile(r"""^(\s*- '?[\w-]+(?: "(?:[^"\\]|\\.)*")?(?: \[(?!ref=)[^\]]*\])* \[ref=)(f\d+)?(e\d+)(?=\])""", re.M)
 
 
 _DOM_QUIET_ARM_JS = """() => {
@@ -200,6 +240,27 @@ _DOM_QUIET_WAIT_JS = """async ({quiet, limit}) => {
     return false;
 }"""
 
+
+# When the page was read, by the clock of this very document, or null where changes can go unseen (frames, shadow roots).
+_READ_JS = """() => {
+    const key = Symbol.for("hutch.domQuiet");
+    let state = globalThis[key];
+    if (!state || !state.observer) {
+        state = {last: performance.now(), armed: -1};
+        state.observer = new MutationObserver(() => { state.last = performance.now(); });
+        state.observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+        globalThis[key] = state;
+    }
+    const all = document.getElementsByTagName('*');
+    if (all.length > 20000 || frames.length) return null;
+    for (const e of all) if (e.shadowRoot) return null;
+    return [performance.timeOrigin, performance.now()];
+}"""
+# Answers at the next change of the page. A page in a background tab may be late with timers, but not with this.
+_NEXT_CHANGE_JS = """() => new Promise(done => { const o = new MutationObserver(() => { o.disconnect(); done(); });
+    o.observe(document, {subtree: true, childList: true, attributes: true, characterData: true}); })"""
+_UNREAD_JS = """([origin, read]) => { const s = globalThis[Symbol.for("hutch.domQuiet")];
+    return !s || origin !== performance.timeOrigin || s.last >= read || frames.length > 0; }"""
 
 _SETTLE_PROBE_JS = """() => {
     const key = Symbol.for("hutch.domQuiet");
@@ -531,12 +592,15 @@ _PROXY_POINT_JS = r"""(e) => {
     return e;
   };
   const t = pick(e);
-  t.scrollIntoView({block: 'center', inline: 'center'});
+  t.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
   const r = t.getBoundingClientRect();
   const x = r.left + r.width / 2, y = r.top + r.height / 2;
   const top = document.elementFromPoint(x, y);
   const hit = !!top && (t === top || t.contains(top));
-  return {x: x, y: y, hit: hit};
+  const s = getComputedStyle(e), b = e.getBoundingClientRect();
+  const clickable = b.width >= 4 && b.height >= 4 && s.visibility !== 'hidden' && s.display !== 'none'
+    && parseFloat(s.opacity || '1') > 0.05 && s.pointerEvents !== 'none';
+  return {x: x, y: y, hit: hit, clickable: clickable};
 }"""
 
 # A point inside a frame, as the document around the frame sees it: past the border and padding, and scaled as the
@@ -556,10 +620,6 @@ _FRAME_POINT_JS = r"""(f, [x, y]) => {
 
 # Whether a click would actually reach this element. is_visible() is not enough: an sr-only control is
 # 1px with opacity 0 and pointer-events:none, which Playwright still calls visible, yet a click lands behind it.
-_CLICKABLE_JS = ("e => { const s = getComputedStyle(e), r = e.getBoundingClientRect();"
-                 " return r.width >= 4 && r.height >= 4 && s.visibility !== 'hidden' && s.display !== 'none'"
-                 " && parseFloat(s.opacity || '1') > 0.05 && s.pointerEvents !== 'none'; }")
-
 # Whether a fill can reach this field. A field revealed only after a click (display:none / zero box) or a
 # type=hidden field silently swallows a fill, so a hidden target must fail loud, not no-op. Unlike a click,
 # a working controlled input can be opacity:0, so opacity is deliberately not part of this gate.
@@ -758,6 +818,8 @@ class Session:
         self._target_jobs = weakref.WeakKeyDictionary()
         self._watched = weakref.WeakSet()
         self._seen = weakref.WeakKeyDictionary()
+        self._read_at = weakref.WeakKeyDictionary()  # page: when hutch_do last read it, by the page's own clock
+        self._documents = weakref.WeakKeyDictionary()  # page: {the driver's name of a document: the page's own}
         self._brisk = False
         self._masked = set()
         self.last_explore = None
@@ -2251,30 +2313,48 @@ class Session:
         await self._click(page, selector)
         return await self._effect_result(before, wait_after=wait_after, timeout=timeout)
 
-    async def _click(self, page, selector, clickable=None):
+    async def _click(self, page, selector, spot=None):
         self._follow_new_tab_until = time.time() + 2.0  # follow a tab this click opens (e.g. a verify link)
-        ref = _ref(selector)
+        ref = self._at(selector)
         loc = page.locator(ref).first
-        if not (await self._clickable(page, ref) if clickable is None else clickable):
+        try:
+            spot = spot or await self._click_point(page, ref)
+        except _driver.ERRORS:
+            spot = {"clickable": True, "hit": False}  # a missing or odd target: the normal click path reports it
+        if not spot["clickable"]:
             # a visually hidden form control (a Radix role=checkbox's sr-only input) does nothing when
             # clicked; click the visible control it stands for instead (a single dispatch)
-            await self._click_proxy(page, ref)
+            await page.mouse.click(spot["x"], spot["y"])
         else:
-            await self._coord_click(page, ref, loc)
+            await self._coord_click(page, ref, loc, spot)
 
     async def missing_refs(self, selectors):
         """Refs among ``selectors`` that match no element on the active tab."""
         page = self._require_page()
         refs = [s for s in selectors if isinstance(s, str) and _REF_RE.match(s)]
-        counts = await asyncio.gather(*(_quietly(page.locator(_ref(r)).count(), 0) for r in refs))
-        return [r for r, n in zip(refs, counts) if not n]
+        found = await asyncio.gather(*(self._there(page, self._at(r)) for r in refs))
+        return [r for r, there in zip(refs, found) if not there]
 
-    async def _clickable(self, page, ref):
-        """Whether a click would actually land on ``ref`` (an sr-only control reads as visible but is not)."""
+    async def _there(self, page, ref):
         try:
-            return bool(await page.eval_on_selector(ref, _CLICKABLE_JS))
+            await (await self._handle(page, ref)).dispose()
+            return True
         except Exception:
-            return True  # cannot evaluate it (missing/odd target): let the normal click path report it
+            return False
+
+    @staticmethod
+    async def _handle(root, ref):
+        """The element of a ref or selector. Patchright's other lookups first read the whole document for closed
+        shadow roots, 70 ms on a page of 600 rows; this one takes 6. A ref is there or gone, so it hardly waits."""
+        return await root.wait_for_selector(ref, state="attached", timeout=300 if ref.startswith("aria-ref=") else 5000)
+
+    async def _on(self, root, ref, script, arg=None):
+        """Runs ``script`` on the element of a ref or selector."""
+        handle = await self._handle(root, ref)
+        try:
+            return await handle.evaluate(script, arg)
+        finally:
+            await _quietly(handle.dispose(), None)
 
     async def _click_proxy(self, page, ref):
         """Click ``ref`` over CDP: the target point comes from evaluate (which also resolves a hidden control
@@ -2285,8 +2365,9 @@ class Session:
 
     async def _click_point(self, page, ref):
         """_PROXY_POINT_JS's point in the page's own viewport. Inside a frame the script only knows the frame's
-        coordinates, so the offset is added, and ``hit`` also needs every frame around it to be uncovered there."""
-        handle = await page.wait_for_selector(ref, state="attached", timeout=5000)
+        coordinates, so the offset is added, and ``hit`` also needs every frame around it to be uncovered there.
+        ``clickable`` says whether a click could land on ``ref`` itself: an sr-only control reads as visible but is not."""
+        handle = await self._handle(page, ref)
         try:
             pt = await handle.evaluate(_PROXY_POINT_JS)
             frame = await handle.owner_frame()
@@ -2298,17 +2379,16 @@ class Session:
                 around = await owner.evaluate(_FRAME_POINT_JS, [pt["x"], pt["y"]])
             finally:
                 await _quietly(owner.dispose(), None)
-            pt = {"x": around["x"], "y": around["y"], "hit": pt["hit"] and around["hit"]}
+            pt = {**pt, "x": around["x"], "y": around["y"], "hit": pt["hit"] and around["hit"]}
             frame = frame.parent_frame
         return pt
 
-    async def _coord_click(self, page, ref, loc):
+    async def _coord_click(self, page, ref, loc, pt):
         """Primary click: one raw pointer click at the element's elementFromPoint-confirmed centre -- the point
         a React/overlay submit handler accepts where Playwright's own dispatch is swallowed (vendasta, twilio,
         tines, front). 'Confirmed' means the centre actually lands on the target or a descendant, so an overlay
         is never mis-clicked; a covered or off-screen target defers to the actionability-aware path. ONE dispatch
         only -- never re-clicked (a second submit once made duplicate accounts)."""
-        pt = await self._click_point(page, ref)
         if not pt.get("hit"):  # centre covered/off-screen: let the actionability path wait + report
             if self.humanize:
                 await asyncio.wait_for(_human.click(page, loc), 10)
@@ -2330,8 +2410,8 @@ class Session:
         short. White space doesn't count, since a page may trim it and an editor keeps line breaks as elements.
         ``root`` is a page or a frame (both resolve ``ref`` the same way)."""
         try:
-            return bool(await root.eval_on_selector(
-                ref, "(e, n) => (('value' in e ? e.value : e.textContent) || '').replace(/\\s/g, '').length >= n", min_len))
+            return bool(await self._on(
+                root, ref, "(e, n) => (('value' in e ? e.value : e.textContent) || '').replace(/\\s/g, '').length >= n", min_len))
         except Exception:
             return True  # an odd target we cannot read: do not force a retype
 
@@ -2341,7 +2421,7 @@ class Session:
         is the page or frame that owns the field, ``keyboard`` the page keyboard (frames share it)."""
         one_line = False
         try:
-            one_line = await root.eval_on_selector(ref, """e => { e.focus();
+            one_line = await self._on(root, ref, """e => { e.focus();
                 if (e.select) e.select(); else getSelection().selectAllChildren(e);
                 return e.tagName === 'INPUT'; }""")
         except Exception:
@@ -2364,7 +2444,9 @@ class Session:
         A visible but React-controlled field that merely drops a programmatic set passes the gate and is
         handled by the retype path."""
         try:
-            el = await root.query_selector(ref)
+            el = await (self._handle(root, ref) if ref.startswith("aria-ref=") else root.query_selector(ref))
+        except _driver.TIMEOUTS:
+            el = None
         except Exception:
             return  # odd selector engine: let the fill path try and report
         if el is None:
@@ -2381,7 +2463,7 @@ class Session:
         prototype setter and fire input + change, which React's value tracker commits. ``value`` is the already
         domain-resolved string (same path as fill) -- never a {{placeholder}}."""
         try:
-            await root.eval_on_selector(ref, _NATIVE_SET_JS, value)
+            await self._on(root, ref, _NATIVE_SET_JS, value)
         except Exception:
             pass
 
@@ -2428,17 +2510,17 @@ class Session:
 
     async def _fill_once(self, page, selector, value, press_enter=False, raw=False):
         """Fills a field without a second try, and says what it holds 150 ms later."""
-        ref = _ref(selector)
+        ref = self._at(selector)
         val = value if raw else self._secret(value, page)
         await self._fillable_gate(page, ref, selector)
         with contextlib.suppress(Exception):
             await self._put(page, ref, val)
         await asyncio.sleep(0.15)
-        held = await page.eval_on_selector(ref, """(e, given) => {
+        held = await self._on(page, ref, """(e, given) => {
             const solid = t => (t || '').replace(/\\s/g, ''), has = solid('value' in e ? e.value : e.textContent);
             return has === solid(given) ? 'given' : has ? 'different' : 'empty'; }""", val)
         if press_enter and held == "given":
-            await page.eval_on_selector(ref, "e => e.focus()")
+            await self._on(page, ref, "e => e.focus()")
             await page.keyboard.press("Enter")
         return held
 
@@ -2449,11 +2531,11 @@ class Session:
                 field = page.locator(ref).first
                 await _human.click(page, field)
                 try:
-                    await page.eval_on_selector(
-                        ref, "e => { if (e.select) e.select(); else getSelection().selectAllChildren(e); }")
+                    await self._on(
+                        page, ref, "e => { if (e.select) e.select(); else getSelection().selectAllChildren(e); }")
                 except Exception:
                     pass
-                one_line = await page.eval_on_selector(ref, "e => e.tagName === 'INPUT'")
+                one_line = await self._on(page, ref, "e => e.tagName === 'INPUT'")
                 await self._type_lines(page.keyboard, val, functools.partial(_human.type_text, page), one_line)
             else:
                 await page.fill(ref, val, timeout=4000)
@@ -2462,7 +2544,7 @@ class Session:
 
     async def _fill(self, page, selector, value, press_enter=False, pause=0.15, raw=False):
         """Fills a field and returns how many characters, white space aside, it should hold."""
-        ref = _ref(selector)
+        ref = self._at(selector)
         val = value if raw else self._secret(value, page)
         await self._fillable_gate(page, ref, selector)
         with contextlib.suppress(Exception):
@@ -2472,7 +2554,7 @@ class Session:
         await self._ensure_filled(page, ref, val, page.keyboard, pause)
         if press_enter:
             try:
-                await page.eval_on_selector(ref, "e => e.focus()")  # target the field without a locator op
+                await self._on(page, ref, "e => e.focus()")  # target the field without a locator op
             except Exception:
                 pass
             await page.keyboard.press("Enter")
@@ -2488,10 +2570,10 @@ class Session:
         self._guard_action_host(page)
         before = await self._effect_start("type", page, selector)
         if self.humanize:
-            await _human.click(page, page.locator(_ref(selector)).first)
+            await _human.click(page, page.locator(self._at(selector)).first)
             await _human.type_text(page, self._secret(text, page))
         else:
-            await page.type(_ref(selector), self._secret(text, page), delay=delay)
+            await page.type(self._at(selector), self._secret(text, page), delay=delay)
         return await self._effect_result(before)
 
     @_retry_on_disconnect
@@ -2502,7 +2584,7 @@ class Session:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
         before = await self._effect_start("press", page, selector)
-        await page.press(_ref(selector), key)
+        await page.press(self._at(selector), key)
         return await self._effect_result(before)
 
     @_retry_on_disconnect
@@ -2514,7 +2596,7 @@ class Session:
         self._last_activity = time.time()
         self._guard_action_host(page)
         before = await self._effect_start("select", page, selector)
-        await page.select_option(_ref(selector), value)
+        await page.select_option(self._at(selector), value)
         return await self._effect_result(before)
 
     async def request(self, url=None, *, method=None, headers=None, body=None, seq=None, follow=True,
@@ -2682,7 +2764,7 @@ class Session:
         if url:
             await page.wait_for_url(url, timeout=timeout)
         elif selector:
-            await page.wait_for_selector(_ref(selector), state=state, timeout=timeout)
+            await page.wait_for_selector(self._at(selector), state=state, timeout=timeout)
         return await self.page_state()
 
     async def cookies(self, urls=None):
@@ -2754,7 +2836,7 @@ class Session:
         if panel == "elements":
             if not selector:
                 raise ValueError("elements needs a selector or a ref")
-            return await _devtools.elements(page, _ref(selector))
+            return await _devtools.elements(page, self._at(selector))
         if panel == "sources":
             return await _devtools.sources(page, self.context, url=url, limit=limit or _devtools.SOURCE_MAX)
         if panel == "routes":
@@ -2869,7 +2951,7 @@ class Session:
         """
         page = self._require_page()
         if selector:
-            snap = await self._aria(page, page.locator(_ref(selector)))
+            snap = await self._aria(page, page.locator(self._at(selector)))
             await _quietly(page.aria_snapshot(mode="ai"), None)  # a part's snapshot drops every ref outside it
         else:
             taken = time.monotonic()
@@ -2880,8 +2962,40 @@ class Session:
         return await self._name_unnamed(page, _snapshot.interactive(snap)) if interactive else snap
 
     async def _aria(self, page, target=None, **kwargs):
-        await self._remember_masked(page)
-        return self.redact(await (target or page).aria_snapshot(mode="ai", **kwargs))
+        named = await self._remember_masked(page)
+        snap = await (target or page).aria_snapshot(mode="ai", **kwargs)
+        if self.driver == "patchright":  # the other driver keeps its refs where the next program can't see them
+            snap = await self._name_documents(page, snap, named)
+        return self.redact(snap)
+
+    async def _name_documents(self, page, snap, named):
+        """``snap`` with each ref as every program on this page knows it: the driver names a document by how many it
+        has met itself, so the f2e3 of one program is the f1e3 of another."""
+        names = self._documents.setdefault(page, {})
+        first = {}
+        for m in _SNAP_REF.finditer(snap):
+            first.setdefault(m[2] or "", (m[2] or "") + m[3])
+        for mine in [d for d in first if d not in names]:
+            taken = [*names.values(), *(n for n in named if n is not None)]
+            with contextlib.suppress(*_driver.ERRORS):  # that document has just gone: its refs with it
+                names[mine] = await self._on(page, f"aria-ref={first[mine]}", _DOCUMENT_JS, [mine, taken])
+        if any(names.get(d, d) != d for d in first):
+            snap = _SNAP_REF.sub(lambda m: m[1] + names.get(m[2] or "", m[2] or "") + m[3], snap)
+        return snap
+
+    def _at(self, selector, page=None):
+        """A selector for the driver, from a ref (e12, f1e3) or any other selector."""
+        if not (isinstance(selector, str) and _REF_RE.match(selector)):
+            return selector
+        page = page or self._active_page()
+        names = self._documents.get(page) if page else None
+        at = selector.index("e")
+        name = selector[:at]
+        # the newest document of that name, since another program names what it opened without knowing ours
+        mine = next((d for d in reversed(names) if names[d] == name), None) if names else name
+        if mine is None:
+            mine = "gone-" + name if name in names else name
+        return f"aria-ref={mine}{selector[at:]}"
 
     async def _remember_masked(self, page):
         """Values in password, one-time-code, CSS-masked and credential-named fields, read in an isolated world.
@@ -2889,11 +3003,20 @@ class Session:
         A field with no label of its own counts when the text a person would read as its label (API Key, Client
         secret) names a secret, and so does a key-shaped value, in a field or as text, under such a label or beside
         a rotate, regenerate or reveal button.
+
+        Runs before every snapshot, so it also has each document count its own refs. Returns the documents' names.
         """
+        named, script = [], _MASKED_JS
+        if self.driver == "patchright":
+            script = f"() => [({_REFS_JS})(), ({_MASKED_JS})()]"
         for frame in page.frames[:20]:
             with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
-                found = await asyncio.wait_for(frame.evaluate(_MASKED_JS), _FRAME_EVAL_TIMEOUT)
+                found = await asyncio.wait_for(frame.evaluate(script), _FRAME_EVAL_TIMEOUT)
+                if self.driver == "patchright":
+                    name, found = found
+                    named.append(name)
                 self._masked.update(v for v in found if len(v) >= 4)
+        return named
 
     def redact(self, value):
         """Output as an agent may see it: stored secrets as {{name}}, values seen in masked fields as [masked]."""
@@ -2903,7 +3026,7 @@ class Session:
         """Give icon-and-text buttons and links the visible text the accessibility name missed."""
         lines = listing.splitlines()
         hits = [(i, m) for i, m in enumerate(map(_UNNAMED.match, lines[:401])) if m]
-        texts = await asyncio.gather(*(_quietly(page.locator(f"aria-ref={m['ref']}").inner_text(timeout=800), "")
+        texts = await asyncio.gather(*(_quietly(page.locator(self._at(m["ref"])).inner_text(timeout=800), "")
                                        for _, m in hits))
         for (i, m), text in zip(hits, texts):
             text = " ".join(text.split())
@@ -2997,11 +3120,21 @@ class Session:
 
     # --- navigation ---
 
+    async def _through_history(self, page, move, wait_until="load"):
+        """Goes one page back or forward. Chrome may show that page as it was left instead of loading it, and then no
+        load event ever comes, so this asks the document how far it is."""
+        await getattr(page, move)(wait_until="commit", timeout=self.nav_timeout)
+        enough = {"commit": 0, "domcontentloaded": 1}.get(wait_until, 2)
+        if enough:
+            await page.wait_for_function(
+                "enough => ['loading', 'interactive', 'complete'].indexOf(document.readyState) >= enough",
+                arg=enough, timeout=self.nav_timeout, polling=50)
+
     @_retry_on_disconnect
     async def go_back(self, *, wait_until="load"):
         page = self._require_page()
         before = await self._effect_start("back", page)
-        await page.go_back(wait_until=_loaded(wait_until))
+        await self._through_history(page, "go_back", wait_until)
         limit = _QUIET_MAX if wait_until == "networkidle" else _DOM_QUIET_MAX
         return await self._effect_result(
             before, timeout=limit, timeout_note=wait_until == "networkidle")
@@ -3010,7 +3143,7 @@ class Session:
     async def go_forward(self, *, wait_until="load"):
         page = self._require_page()
         before = await self._effect_start("forward", page)
-        await page.go_forward(wait_until=_loaded(wait_until))
+        await self._through_history(page, "go_forward", wait_until)
         limit = _QUIET_MAX if wait_until == "networkidle" else _DOM_QUIET_MAX
         return await self._effect_result(
             before, timeout=limit, timeout_note=wait_until == "networkidle")
@@ -3030,21 +3163,21 @@ class Session:
     async def hover(self, selector):
         page = self._require_page()
         before = await self._effect_start("hover", page, selector)
-        await page.hover(_ref(selector))
+        await page.hover(self._at(selector))
         return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def dblclick(self, selector, *, wait_after="networkidle", timeout=5000):
         page = self._require_page()
         before = await self._effect_start("dblclick", page, selector)
-        await page.dblclick(_ref(selector))
+        await page.dblclick(self._at(selector))
         return await self._effect_result(before, wait_after=wait_after, timeout=timeout)
 
     @_retry_on_disconnect
     async def right_click(self, selector):
         page = self._require_page()
         before = await self._effect_start("right_click", page, selector)
-        await page.click(_ref(selector), button="right")
+        await page.click(self._at(selector), button="right")
         return await self._effect_result(before)
 
     @_retry_on_disconnect
@@ -3052,7 +3185,7 @@ class Session:
         page = self._require_page()
         before = await self._effect_start("scroll", page, selector or direction)
         if selector:
-            loc = page.locator(_ref(selector))
+            loc = page.locator(self._at(selector))
             await loc.scroll_into_view_if_needed()
         else:
             delta_x, delta_y = 0, 0
@@ -3073,14 +3206,14 @@ class Session:
     @_retry_on_disconnect
     async def focus(self, selector):
         page = self._require_page()
-        await page.focus(_ref(selector))
+        await page.focus(self._at(selector))
 
     @_retry_on_disconnect
     async def check(self, selector):
         page = self._require_page()
         self._guard_action_host(page)
         before = await self._effect_start("check", page, selector)
-        ref = _ref(selector)
+        ref = self._at(selector)
         try:
             await page.check(ref, timeout=3000)
         except Exception:
@@ -3095,8 +3228,8 @@ class Session:
 
     async def _control_checked(self, page, ref):
         try:
-            return bool(await page.eval_on_selector(
-                ref, "e => !!e.checked || e.getAttribute('aria-checked') === 'true'"))
+            return bool(await self._on(
+                page, ref, "e => !!e.checked || e.getAttribute('aria-checked') === 'true'"))
         except Exception:
             return False
 
@@ -3104,21 +3237,21 @@ class Session:
     async def uncheck(self, selector):
         page = self._require_page()
         before = await self._effect_start("uncheck", page, selector)
-        await page.uncheck(_ref(selector))
+        await page.uncheck(self._at(selector))
         return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def set_checked(self, selector, checked):
         page = self._require_page()
         before = await self._effect_start("check" if checked else "uncheck", page, selector)
-        await page.set_checked(_ref(selector), checked)
+        await page.set_checked(self._at(selector), checked)
         return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def set_input_files(self, selector, files):
         page = self._require_page()
         before = await self._effect_start("set_input_files", page, selector)
-        await page.set_input_files(_ref(selector), files)
+        await page.set_input_files(self._at(selector), files)
         return await self._effect_result(before)
 
     @_retry_on_disconnect
@@ -3130,11 +3263,11 @@ class Session:
 
     async def _drag_to(self, page, source, target):
         # several moves on the way: a board that starts a drag after some distance never sees a single jump
-        await page.hover(_ref(source))
+        await page.hover(self._at(source))
         await page.mouse.down()
         try:
-            await page.locator(_ref(target)).first.scroll_into_view_if_needed(timeout=5000)
-            box = await page.locator(_ref(target)).first.bounding_box(timeout=5000)
+            await page.locator(self._at(target)).first.scroll_into_view_if_needed(timeout=5000)
+            box = await page.locator(self._at(target)).first.bounding_box(timeout=5000)
             if not box:
                 raise RuntimeError(f"'{target}' is not visible, so nothing was dropped")
             x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
@@ -3147,13 +3280,13 @@ class Session:
     async def tap(self, selector):
         page = self._require_page()
         before = await self._effect_start("tap", page, selector)
-        await page.tap(_ref(selector))
+        await page.tap(self._at(selector))
         return await self._effect_result(before)
 
     @_retry_on_disconnect
     async def dispatch_event(self, selector, event_type, event_init=None):
         page = self._require_page()
-        await page.dispatch_event(_ref(selector), event_type, event_init)
+        await page.dispatch_event(self._at(selector), event_type, event_init)
 
     # --- content extraction ---
 
@@ -3167,57 +3300,57 @@ class Session:
     async def inner_text(self, selector):
         page = self._require_page()
         await self._remember_masked(page)
-        return self.redact(await page.inner_text(_ref(selector)))
+        return self.redact(await page.inner_text(self._at(selector)))
 
     @_retry_on_disconnect
     async def inner_html(self, selector):
         page = self._require_page()
         await self._remember_masked(page)
-        return self.redact(await page.inner_html(_ref(selector)))
+        return self.redact(await page.inner_html(self._at(selector)))
 
     @_retry_on_disconnect
     async def text_content(self, selector):
         page = self._require_page()
         await self._remember_masked(page)
-        return self.redact(await page.text_content(_ref(selector)))
+        return self.redact(await page.text_content(self._at(selector)))
 
     @_retry_on_disconnect
     async def get_attribute(self, selector, name):
         page = self._require_page()
         await self._remember_masked(page)
-        return self.redact(await page.get_attribute(_ref(selector), name))
+        return self.redact(await page.get_attribute(self._at(selector), name))
 
     @_retry_on_disconnect
     async def input_value(self, selector):
         page = self._require_page()
-        return await page.input_value(_ref(selector))
+        return await page.input_value(self._at(selector))
 
     # --- element state ---
 
     @_retry_on_disconnect
     async def is_visible(self, selector):
         page = self._require_page()
-        return await page.is_visible(_ref(selector))
+        return await page.is_visible(self._at(selector))
 
     @_retry_on_disconnect
     async def is_checked(self, selector):
         page = self._require_page()
-        return await page.is_checked(_ref(selector))
+        return await page.is_checked(self._at(selector))
 
     @_retry_on_disconnect
     async def is_enabled(self, selector):
         page = self._require_page()
-        return await page.is_enabled(_ref(selector))
+        return await page.is_enabled(self._at(selector))
 
     @_retry_on_disconnect
     async def is_hidden(self, selector):
         page = self._require_page()
-        return await page.is_hidden(_ref(selector))
+        return await page.is_hidden(self._at(selector))
 
     @_retry_on_disconnect
     async def is_editable(self, selector):
         page = self._require_page()
-        return await page.is_editable(_ref(selector))
+        return await page.is_editable(self._at(selector))
 
     # --- frame support ---
 
@@ -3259,7 +3392,7 @@ class Session:
             raise RuntimeError("frame not found")
         before = await self._effect_start("frame_click", page, selector)
         # nth picks among several matches in the frame; frame.click is strict and would raise on >1
-        await frame.locator(_ref(selector)).nth(nth).click()
+        await frame.locator(self._at(selector)).nth(nth).click()
         return await self._effect_result(before)
 
     @_retry_on_disconnect
@@ -3272,7 +3405,7 @@ class Session:
         if not frame:
             raise RuntimeError("frame not found")
         before = await self._effect_start("frame_fill", page, selector)
-        ref = _ref(selector)
+        ref = self._at(selector)
         val = self._secret(value, frame)
         await self._fillable_gate(frame, ref, selector)
         try:
@@ -3295,7 +3428,7 @@ class Session:
         frame = _find_frame(page, name, url) if (name or url) else page
         if not frame:
             raise RuntimeError("frame not found")
-        return await frame.locator(_ref(selector)).nth(nth).bounding_box()
+        return await frame.locator(self._at(selector)).nth(nth).bounding_box()
 
     @_retry_on_disconnect
     async def is_native(self):
@@ -3374,7 +3507,7 @@ class Session:
         elif text:
             loc = page.get_by_text(text, exact=exact)
         elif selector:
-            loc = page.locator(_ref(selector))
+            loc = page.locator(self._at(selector))
         else:
             raise RuntimeError("specify at least one locator parameter")
         count = await loc.count()
@@ -3533,7 +3666,7 @@ class Session:
         page = self._require_page()
         async with page.expect_popup() as popup_info:
             if click_action:
-                await page.click(_ref(action_selector))
+                await page.click(self._at(action_selector))
         popup = popup_info.value
         # _on_new_page handler already appended popup to self._pages
         # and called _setup_page (which hooks context + intercepts + ws)
@@ -3611,7 +3744,7 @@ class Session:
     async def expect_download(self, action_selector, *, save_path=None, timeout=60.0):
         page = self._require_page()
         seq = self.events.last
-        await page.click(_ref(action_selector))
+        await page.click(self._at(action_selector))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
@@ -4633,6 +4766,8 @@ class Session:
             self._target_jobs = weakref.WeakKeyDictionary()
             self._watched = weakref.WeakSet()
             self._seen = weakref.WeakKeyDictionary()
+            self._read_at = weakref.WeakKeyDictionary()
+            self._documents = weakref.WeakKeyDictionary()
             self._front = None
             self._launched_at = None
             if clear_capture and self.context:
