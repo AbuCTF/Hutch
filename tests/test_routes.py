@@ -135,6 +135,28 @@ async def test_a_route_stays_on_the_sites_it_knows_and_asks_like_any_step(sessio
 
 
 @pytest.mark.asyncio
+async def test_a_route_travels_to_another_profile_as_text(session, site, tmp_path):
+    await session.do(f'open {site.url}\nclick "New invoice"\ntype "Customer" "Mira"\nclick "Save" => "Invoice saved"')
+    made = await session.save_route("new-invoice", "Creates an invoice.")
+    text = session.routes("new-invoice")["text"]
+    assert text.splitlines()[:2] == ["# Creates an invoice.", f"# hosts: {site.url[7:]}"] and "Mira" not in text
+    async with Pool(base_dir=str(tmp_path / "elsewhere")) as pool:
+        other = await pool.create("fresh", headless=True)
+        assert other.routes() == []
+        kept = await other.save_route("new-invoice", steps=text)
+        assert {k: kept[k] for k in ("about", "hosts", "steps", "run")} == {k: made[k] for k in ("about", "hosts", "steps", "run")}
+        assert other.routes("new-invoice")["text"] == text
+        site.made.clear()
+        assert (await other.do('route new-invoice customer="Abel"'))["ok"] and site.made[0]["customer"] == "Abel"
+        # it keeps to the sites it was made on, also when it is taken in while another page is open
+        await other.do(f"open {site.url.replace('127.0.0.1', 'localhost')}")
+        await other.save_route("again", steps=text)
+        assert other.routes("again")["hosts"] == [site.url[7:]]
+        with pytest.raises(UsageError):
+            await other.save_route("bad", steps="# hosts: a.example\nclick e12")
+
+
+@pytest.mark.asyncio
 async def test_an_agent_hears_of_a_sites_routes_once(session, site):
     await session.save_route("new", "Makes one", steps=f'open {site.url}\nclick "New invoice"')
     assert (await session.do(f"open {site.url}"))["routes"] == ["saved for this site: route new  Makes one"]

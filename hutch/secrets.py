@@ -3,8 +3,10 @@
 import base64
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -289,6 +291,11 @@ def _keep(value, found):
         scheme, _, token = value.partition(" ")
         if scheme.lower() in ("bearer", "basic", "token") and len(token) >= 8:
             found.add(token)
+            if scheme.lower() == "basic":  # name:password in base64; the password is one wherever else it shows
+                with contextlib.suppress(ValueError):
+                    password = base64.b64decode(token + "=" * (-len(token) % 4)).decode().partition(":")[2]
+                    if len(password) >= 8:
+                        found.add(password)
 
 
 def redact(value, masked=(), learn=None):
@@ -357,11 +364,37 @@ def _deep(value, pairs):
 
 
 def scrub(text, pairs):
-    """Replace each value (raw, JSON-escaped or URL-encoded) with its placeholder."""
+    """Replace each value with its placeholder, however it is spelled: raw, JSON-escaped, URL-encoded the way Python,
+    a form or JavaScript does it, HTML-escaped, or inside base64 (then the whole base64 text becomes [masked])."""
     from urllib.parse import quote, quote_plus
     for value, placeholder in sorted(pairs.items(), key=lambda kv: -len(kv[0])):
         if len(value) < 4:
             continue
-        for form in {value, json.dumps(value)[1:-1], quote(value, safe=""), quote_plus(value)}:
+        forms = {value, json.dumps(value)[1:-1], html.escape(value), html.escape(value, quote=False)}
+        for encoded in (quote(value, safe=""), quote_plus(value), quote_plus(value, safe="*"), quote(value, safe="!'()*~")):
+            forms |= {encoded, _PERCENT.sub(lambda m: m[0].lower(), encoded)}
+        for form in forms:
             text = text.replace(form, placeholder)
+        for core in _base64_cores(value):
+            if core in text:
+                text = re.sub(f"[{_BASE64}]*{re.escape(core)}[{_BASE64}]*=*", "[masked]", text)
     return text
+
+
+_PERCENT = re.compile("%[0-9A-F]{2}")
+_BASE64 = "A-Za-z0-9+/_-"
+
+
+@functools.lru_cache(maxsize=512)
+def _base64_cores(value):
+    """The part of a value's base64 that is the same whatever stands before and after it, for each of the three ways
+    it can fall on base64's groups of three bytes, in both alphabets. Values under 6 bytes give too little to tell."""
+    raw = value.encode()
+    if len(raw) < 6:
+        return ()
+    cores = set()
+    for shift in range(3):
+        coded = base64.b64encode(b"\0" * shift + raw).decode().rstrip("=")
+        core = coded[(0, 2, 3)[shift]:len(coded) - bool((shift + len(raw)) % 3)]
+        cores |= {core, core.replace("+", "-").replace("/", "_")}
+    return tuple(cores)

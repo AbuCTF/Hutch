@@ -17,7 +17,8 @@ DevTools-level view of every page.
   and the page read as an accessibility tree instead of a wall of pixels.
 - **Secrets it types but can't read.** A `{{name}}` value is typed into the page and never returned.
   Passwords, one-time codes, masked and credential-named fields come back `[masked]`, and are masked in
-  screenshots too.
+  screenshots too. That holds for every spelling a page or a request gives them: URL-encoded, HTML-escaped, or inside
+  base64, as in a sign-in header.
 - **Challenges.** Clicks a Turnstile or reCAPTCHA checkbox like a person. Waits out walls that need no
   click (Cloudflare "Just a moment", Anubis and POWBlock proof of work) and returns once the site loads.
   For the ones it won't clear (hCaptcha, other vendors) it hands back the sitekey and state for a solver or
@@ -201,7 +202,8 @@ click button "Save" => "Invoice saved"
 `route new-invoice customer="Nord"` is then one more step, for an agent or from a shell. When the page has changed it
 stops, says which step failed and what is there now, and the agent does that one step, goes on with `from=3` and puts
 the route right with `change_route`. A route never leaves the sites it was made on, asks `before` like any other step,
-and is a small text file in the profile. An agent hears of a site's routes when it opens that site.
+and is a small text file in the profile: `routes new-invoice` gives it as `text`, and `save_route` takes that text in
+another profile or on another machine, with its sites. An agent hears of a site's routes when it opens that site.
 
 A program that drives Hutch can be asked before each step: `session.do(steps, before=callback)` awaits
 `callback(step, element)` right before the step acts, with the element's role, name, link, frame and the button a form

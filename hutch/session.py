@@ -2676,7 +2676,9 @@ class Session:
         """Keep a job that was just done as a route, which ``route NAME word="value"`` in do() runs again without a model.
 
         Takes the steps since the last ``open``, or the ``last`` so many, with elements by name and a {word} in place of
-        everything that was typed. Or give the ``steps`` yourself, one a line. Returns the route: read it through."""
+        everything that was typed. Or give the ``steps`` yourself, one a line: the ``text`` that routes(name) gives in
+        another profile or on another machine brings its description and its sites along. Returns the route: read it
+        through."""
         if steps is None:
             done = list(self._journal)
             if last is None:
@@ -2688,10 +2690,12 @@ class Session:
                 raise UsageError("nothing was done with do() yet that could be kept")
             written, hosts = _routes.compose(done)
         else:
-            written = [line.strip() for line in str(steps).splitlines() if line.strip()]
-            page = self._active_page()
-            hosts = [_routes.host_of(line.split()[1]) for line in written if line.startswith("open ")] + [
-                _routes.host_of(page.url) if page else ""]
+            noted, hosts, written = _routes.parts(steps)
+            about = about or noted
+            if hosts is None:
+                page = self._active_page()
+                hosts = [_routes.host_of(line.split()[1]) for line in written if line.startswith("open ")] + [
+                    _routes.host_of(page.url) if page else ""]
             bare = [str(t) for line in written for s in _steps.parse(line) for t in (s.target, s.to) if t and t.ref]
             if bare:
                 raise UsageError(f"{bare[0]} is a ref, which is gone by the next visit; name the element instead")
@@ -2699,10 +2703,10 @@ class Session:
         return {**route, "run": _routes.usage(route)}
 
     def routes(self, name=None):
-        """The saved routes of this profile, or one with its steps."""
+        """The saved routes of this profile, or one with its steps, and as the ``text`` that save_route takes elsewhere."""
         if name:
             route = _routes.load(self.profile_dir, name)
-            return {**route, "run": _routes.usage(route)}
+            return {**route, "run": _routes.usage(route), "text": _routes.text(route)}
         return [{"run": _routes.usage(r), "about": r["about"], "hosts": r["hosts"], "steps": len(r["steps"])}
                 for r in map(functools.partial(_routes.load, self.profile_dir), _routes.names(self.profile_dir))]
 

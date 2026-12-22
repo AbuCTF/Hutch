@@ -57,11 +57,8 @@ def load(profile_dir, name):
     except FileNotFoundError:
         known = names(profile_dir)
         raise NotFound(f"there is no route {name!r}" + (f"; there is {', '.join(known)}" if known else "")) from None
-    notes = [line[1:].strip() for line in lines if line.startswith("#")]
-    hosts = next((n[len("hosts:"):].split() for n in notes if n.startswith("hosts:")), [])
-    steps = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
-    return {"name": name, "about": " ".join(n for n in notes if not n.startswith("hosts:")), "hosts": hosts, "steps": steps,
-            "needs": needs(steps)}
+    about, hosts, steps = parts("\n".join(lines))
+    return {"name": name, "about": about, "hosts": hosts or [], "steps": steps, "needs": needs(steps)}
 
 
 def names(profile_dir):
@@ -77,11 +74,25 @@ def store(profile_dir, name, about, hosts, steps):
     path = _path(profile_dir, name)
     parse("\n".join(steps))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    text = "".join(f"# {' '.join(part.split())}\n" for part in (about, "hosts: " + " ".join(hosts)) if part.strip())
     with open(path + ".new", "w", encoding="utf-8") as f:
-        f.write(text + "\n".join(steps) + "\n")
+        f.write(text({"about": about, "hosts": hosts, "steps": steps}))
     os.replace(path + ".new", path)
     return load(profile_dir, name)
+
+
+def text(route):
+    """A route as one text, which is how it is kept and how it travels to another profile or machine."""
+    notes = "".join(f"# {' '.join(part.split())}\n" for part in (route["about"], "hosts: " + " ".join(route["hosts"]))
+                    if part.strip())
+    return notes + "\n".join(route["steps"]) + "\n"
+
+
+def parts(written):
+    """(about, hosts, steps) of a text: hosts is None when it names none."""
+    lines = [line.strip() for line in str(written).splitlines() if line.strip()]
+    notes = [line[1:].strip() for line in lines if line.startswith("#")]
+    hosts = next((n[len("hosts:"):].split() for n in notes if n.startswith("hosts:")), None)
+    return " ".join(n for n in notes if not n.startswith("hosts:")), hosts, [line for line in lines if not line.startswith("#")]
 
 
 def delete(profile_dir, name):
