@@ -64,6 +64,9 @@ v0.31.1
 
 Versions follow semver: patch for increments, minor for new capability.
 
+Commits carry a person's name. An AI is never the author, committer or coauthor, and no line says that one
+wrote the change. `python scripts/check_commits.py origin/master..HEAD` checks your commits before you push.
+
 ## Reporting problems
 
 Include `hutch --version`, `hutch doctor` output, your OS, and the smallest script that shows the problem.

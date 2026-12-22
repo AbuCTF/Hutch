@@ -26,9 +26,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # every commit, for the check below
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: No commit names an AI as its author or coauthor
+        run: python scripts/check_commits.py
       - name: Build wheel and sdist
         run: |
           python -m pip install --upgrade pip build twine
