@@ -3,6 +3,7 @@
 import asyncio
 import http.server
 import io
+import sys
 import threading
 import time
 
@@ -131,13 +132,15 @@ async def test_a_phone_has_no_scrollbars(shown):
     session, view, viewer = shown
     widths = "[innerWidth, document.documentElement.clientWidth]"
     with_bars = await _in_page(session, widths)
-    await view.resize(400, 700, 2, bars=False)
-    await until(lambda: viewer.pictures[-1]["width"] == 400)
-    assert await _in_page(session, widths) == [400, 400]
+    # on Windows and macOS a window does not get as narrow as a phone: 400 was asked for there and never came
+    narrow = 400 if sys.platform.startswith("linux") else 600
+    await view.resize(narrow, 700, 2, bars=False)
+    await until(lambda: viewer.pictures[-1]["width"] == narrow)
+    assert await _in_page(session, widths) == [narrow, narrow]
     await session.new_page()  # the next tab it shows is a phone's too
     await session.goto("data:text/html,<title>Next</title><div style='height:3000px'>")
     await until(lambda: viewer.pictures[-1]["title"] == "Next")
-    assert await _in_page(session, widths) == [400, 400]
+    assert await _in_page(session, widths) == [narrow, narrow]
     await view.resize(1000, 600, bars=True)
     await until(lambda: viewer.pictures[-1]["width"] == 1000)
     assert (await _in_page(session, widths))[1] == 1000 - (with_bars[0] - with_bars[1])

@@ -189,3 +189,22 @@ jobs:
           curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.ps1" > released.ps1
           curl -fsSL https://hutch.abu.rocks | cmp - released.sh
           curl -fsSL https://hutch.abu.rocks/ps1 | cmp - released.ps1
+
+  # The same for someone who has the release before: its installer first, then the newest one over it, and back.
+  # Sign-ins, secrets and an agent's connection have to survive each step.
+  upgraded:
+    name: over an older release (${{ matrix.os }})
+    if: inputs.only == 'published'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install 0.47.20, the newest release over it, go back, and forward again
+        run: python scripts/try_published.py 0.47.20
