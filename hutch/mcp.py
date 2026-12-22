@@ -20,13 +20,17 @@ import json
 import logging
 import os
 import re
+import sys
 from collections import Counter
 from dataclasses import asdict
+
+from .steps import HELP
 
 log = logging.getLogger(__name__)
 
 STATE_MAX = 30_000  # chars of page state after an action; a big app's diff can be 100k, more than a tool result holds
 EFFECTS_MAX = 4_000
+_LEAN = ("hutch_do", "hutch_screenshot", "hutch_call")
 _LISTED_REQUESTS = frozenset({"document", "xhr", "fetch", "websocket", "eventsource"})
 _KEPT_CALLS = 32
 _STEPS_MAX = 8
@@ -127,11 +131,27 @@ def _effects_text(effects):
     return text if len(text) <= EFFECTS_MAX else text[:EFFECTS_MAX] + "\n... effects cut"
 
 
-def create_mcp_server():
-    """Create an MCP server wrapping Hutch session primitives."""
+def _do_text(result):
+    """The outcome of a run of steps: how far it got, then the page's text in its envelope."""
+    head = f"done {result['done']} of {result['steps']}"
+    if result["error"]:
+        head += ", stopped: " + _untrusted(result["error"], inline=True)
+    body = [f"{result['url']} — {result['title']}", *result["said"]]
+    if result["page"]:
+        body.append(result["page"])
+    return "\n".join([head, _untrusted("\n".join(body + result["notes"]))])
+
+
+def create_mcp_server(tools=None):
+    """Create an MCP server wrapping Hutch session primitives.
+
+    ``tools`` (or HUTCH_TOOLS) picks what it offers: ``full`` (default), or ``lean`` for three tools that cover
+    everything in about a tenth of the tokens: hutch_do, hutch_screenshot and hutch_call. Lean opens the session it is
+    asked for when there is none."""
     from mcp.server import Server
     from mcp.types import TextContent, Tool
 
+    lean = (tools or os.environ.get("HUTCH_TOOLS") or "full").lower() == "lean"
     server = Server("hutch", instructions=INSTRUCTIONS)
     _pool = None
 
@@ -146,6 +166,9 @@ def create_mcp_server():
 
     async def _get_session(name: str):
         pool = await _get_pool()
+        if lean and name not in pool:
+            screen = not sys.platform.startswith("linux") or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+            return await pool.create(name, headless=not screen)
         return await pool.get(name, launch=True)
 
     _event_cursor = {}
@@ -255,6 +278,13 @@ def create_mcp_server():
     @server.list_tools()
     async def list_tools():
         tools = _tools()
+        if lean:
+            tools = [tool for tool in tools if tool.name in _LEAN]
+            for tool in tools:
+                tool.inputSchema["properties"]["session"] = {"type": "string", "default": "agent"}
+                tool.inputSchema.pop("required", None)
+            next(t for t in tools if t.name == "hutch_do").inputSchema["required"] = ["steps"]
+            return tools
         for tool in tools:
             tool.inputSchema.setdefault("properties", {})["call_id"] = _CALL_ID
         return tools
@@ -424,6 +454,21 @@ def create_mcp_server():
                         "diff": {"type": "boolean", "default": False},
                     },
                     "required": ["session"],
+                },
+            ),
+            Tool(
+                name="hutch_do",
+                description=(
+                    "Work on a page in a real Chrome: several steps in one call, one a line, then what changed on the "
+                    "page. Put every step you already know into one call.\n" + HELP
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string", "description": "Session name"},
+                        "steps": {"type": "string"},
+                    },
+                    "required": ["session", "steps"],
                 },
             ),
             # 4. interact
@@ -1007,6 +1052,10 @@ def create_mcp_server():
         return await asyncio.shield(task)
 
     async def _call(name, arguments):
+        if lean and name != "hutch_call":
+            arguments.setdefault("session", "agent")
+        elif lean and arguments.get("command", "help") != "help":
+            arguments.setdefault("session", "agent")
         try:
             result = await _dispatch(name, arguments)
         except Exception as e:
@@ -1292,6 +1341,11 @@ def create_mcp_server():
                 "elements": elements,
                 "count": len(elements),
             })))]
+
+        # ------ hutch_do
+        if name == "hutch_do":
+            session = await _get_session(arguments["session"])
+            return [TextContent(type="text", text=_do_text(await session.do(arguments["steps"])))]
 
         # ------ hutch_interact
         if name == "hutch_interact":

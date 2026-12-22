@@ -161,13 +161,31 @@ which trip Chrome's "unsupported flag" bar. Patchright stays the driver because 
 reopen are deleted first unless the profile was made with `restore=True`. On a visible browser Hutch did
 not start, an agent works in a tab of its own, never the person's.
 
-**Agent tools (MCP).** `hutch-mcp` serves `hutch_sessions`, `hutch_navigate`, `hutch_interact`,
+**Agent tools (MCP).** `hutch-mcp` serves `hutch_sessions`, `hutch_navigate`, `hutch_do`, `hutch_interact`,
 `hutch_observe`, `hutch_page_state`, `hutch_content`, `hutch_screenshot`, `hutch_evaluate`, `hutch_network`,
 `hutch_request`, `hutch_devtools`, `hutch_explore`, `hutch_events`, `hutch_cookies`, `hutch_pages`,
 `hutch_handoff`, `hutch_auth` and `hutch_call`. Everything an agent reads is taken from what Chrome already
 knows, so the page cannot tell it is watched. Network capture carries bodies, timing, TLS and the cookies
 each response set (names, not values); the repeater resends any captured request from the tab's own origin;
 DevTools exports HAR and names the API paths and source maps the page's scripts reference.
+
+**Many steps in one call.** `hutch_do` takes steps written one a line, runs them in order and answers with what
+changed on the page. A target is a ref, a ref with its name (checked before anything is pressed) or a name alone:
+
+```
+type "Full name" "Mira Vogt"
+select "Country" "Switzerland"
+click "Create account" => "Welcome"
+```
+
+`=> "text"` waits until that text shows. A step waits up to 5 s for the element it names, never guesses between two
+of one name, and says what covers a control. The first line that cannot be done ends the run. Pages come back as the
+text a person would read, with a ref on what can be used; a long list loses its middle, `find "words"` searches it and
+`look 40-200` prints it. From Python it is `await session.do(steps)`, from a shell `hutch call <name> do '<steps>'`.
+
+`HUTCH_TOOLS=lean` in the server's environment offers only `hutch_do`, `hutch_screenshot` and `hutch_call`, which
+reach everything the full list does for about a tenth of its tokens, and opens the session on first use:
+`claude mcp add hutch -e HUTCH_TOOLS=lean -- hutch-mcp`. `bench/web` measures both against browser-use.
 
 **After an action.** Hutch returns once the page has had 400 ms with no DOM change and no network event,
 counted from the end of the action, and no request younger than 1.5 s is still open. A slow answer or a

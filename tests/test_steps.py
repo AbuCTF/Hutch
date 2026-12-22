@@ -1,0 +1,276 @@
+"""The step language of Session.do and hutch_do: how lines are read, and what happens on a page."""
+
+import http.server
+import os
+import shutil
+import threading
+import time
+
+import pytest
+import pytest_asyncio
+
+from hutch import secrets, steps
+from hutch.pool import Pool
+
+_TEST_BASE = os.path.expanduser("~/.hutch/test-steps-profiles")
+
+_PAGES = {
+    "/form": """<title>Form</title><h1>Join</h1>
+        <label>Name <input id=name></label> <label>Start <input id=start type=date></label>
+        <label>Country <select id=country><option>India<option>Switzerland</select></label>
+        <label><input id=terms type=checkbox> Terms</label>
+        <button onclick="setTimeout(() => out.textContent = ['Welcome', document.getElementById('name').value, start.value,
+            country.value, terms.checked].join(' '), 400)">Join: now</button>
+        <p id=out></p>""",
+    "/two": "<button onclick=\"document.title='one'\">Save</button><button onclick=\"document.title='two'\">Save</button>",
+    "/covered": """<button onclick="document.title='bought'">Buy</button><div role=dialog aria-label=Cookies
+        style="position:fixed;inset:0;background:#fff" id=wall><button onclick="wall.remove()">Reject</button></div>""",
+    "/late": "<div id=x></div><script>setTimeout(() => x.innerHTML = '<button onclick=\"document.title=1\">Ready</button>', 700)</script>",
+    "/confirm": "<button onclick=\"document.title = confirm('Sure?') ? 'deleted' : 'kept'\">Delete</button><p>Project</p>",
+    "/menu": """<div role=combobox aria-label=Colour tabindex=0 aria-expanded=false onclick="setTimeout(() => list.hidden = false, 200)">None</div>
+        <div role=listbox id=list hidden><div role=option onclick="document.title='red'">Red</div>
+        <div role=option onclick="document.title='blue'">Blue</div></div>""",
+    "/feed": """<div id=f></div><script>let n = 0; const more = () => { for (let i = 0; i < 20; i++) { n++;
+        f.insertAdjacentHTML('beforeend', `<p style="height:60px">Post ${n}</p>`) } };
+        more(); onscroll = () => { if (n < 200 && scrollY + innerHeight > document.body.scrollHeight - 100) more() }</script>""",
+    "/popup": "<a href=/form target=_blank>Open form</a>",
+    "/file": """<input type=file id=f hidden onchange="document.title=f.files[0].name"><button onclick="f.click()">Attach</button>""",
+    "/clears": """<input aria-label=Code id=c><script>let once = 0; c.oninput = () => { if (!once++) setTimeout(() => c.value = '', 60) }</script>""",
+    "/part": "<main aria-label=Main><button>In</button></main><button onclick=\"document.title='out'\">Out</button>",
+    "/swap": "<div id=x><button onclick=\"x.innerHTML = '<button>Other</button>'\">First</button></div>",
+}
+
+
+def _one(line):
+    return steps.parse(line)[0]
+
+
+def test_lines_are_read():
+    s = _one('click e12 "Save" => "Saved"')
+    assert (s.verb, s.target.ref, s.target.name, s.expect) == ("click", "e12", "Save", "Saved")
+    s = _one('type "Full name" "Mira \\"M\\" Vogt" enter')
+    assert (s.target.name, s.args) == ("Full name", ['Mira "M" Vogt', True])
+    s = _one('type e4 "x"')
+    assert (s.target.ref, s.target.name, s.args) == ("e4", None, ["x", False])
+    s = _one('click button "Save"')
+    assert (s.target.role, s.target.name) == ("button", "Save")
+    s = _one('drag "Card" to "Done"')
+    assert (s.target.name, s.to.name) == ("Card", "Done")
+    assert _one(r'upload "File" "C:\Users\me\a.txt"').args == [r"C:\Users\me\a.txt"]
+    assert _one('scroll until "Post 90"').args == [1, 1.0, "Post 90"]
+    assert _one('wait gone "Loading" 20').args == ["Loading", 20.0, True]
+    assert _one("look 40-200").args == [40, 200]
+    assert _one("press Control+a").args == ["Control+a"]
+
+
+@pytest.mark.parametrize("line", ["", "jump e1", "click", "click Save", 'click e1 "a" "b"', 'type "Name"', "open",
+                                  'click e1 =>', "dialog", "tab first", 'drag "A" "B"', "look e1 e2"])
+def test_a_line_that_makes_no_sense_stops_everything(line):
+    with pytest.raises(steps.StepError, match="Nothing was done"):
+        steps.parse(line and "back\n" + line)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def session():
+    shutil.rmtree(_TEST_BASE, ignore_errors=True)
+    pool = Pool(base_dir=_TEST_BASE)
+    await pool.start()
+    yield await pool.create("steps", headless=True)
+    await pool.stop()
+    shutil.rmtree(_TEST_BASE, ignore_errors=True)
+
+
+@pytest.fixture(scope="module")
+def site():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200 if self.path in _PAGES else 404)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(_PAGES.get(self.path, "").encode())
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+
+
+live = pytest.mark.asyncio(loop_scope="module")
+
+
+@live
+async def test_a_form_in_one_call(session, site):
+    r = await session.do(f"""open {site}/form
+        type "Name" "Mira"
+        type "Start" "2027-03-01"
+        select "Country" "Switzerland"
+        check "Terms"
+        click "Join: now" => "Welcome Mira 2027-03-01 Switzerland true" """)
+    assert r["ok"] and r["done"] == r["steps"] == 6, r["error"]
+    assert "Welcome Mira" in r["page"] and r["title"] == "Form"
+
+
+@live
+async def test_only_changes_come_back_after_the_first_look(session, site):
+    await session.do(f"open {site}/form")
+    r = await session.do('type "Name" "Ada"')
+    assert '= "Ada"' in r["page"] and "Country" not in r["page"]
+    assert (await session.do('hover "Join: now"'))["page"] == "(nothing changed)"
+
+
+@live
+async def test_two_of_a_name_are_not_guessed_between(session, site):
+    r = await session.do(f'open {site}/two\nclick "Save"\nback')
+    assert not r["ok"] and r["done"] == 1 and "2 elements match" in r["error"] and r["title"] != "one"
+    refs = [w for w in r["error"].split() if steps._REF.match(w)]
+    assert (await session.do(f"click {refs[1]}"))["title"] == "two"
+
+
+@live
+async def test_a_ref_that_now_means_something_else_is_not_pressed(session, site):
+    r = await session.do(f"open {site}/two")
+    ref = next(w for w in r["page"].split() if steps._REF.match(w))
+    r = await session.do(f'click {ref} "Delete"')
+    assert not r["ok"] and "is now" in r["error"] and r["title"] not in ("one", "two")
+
+
+@live
+async def test_a_ref_that_is_gone_stops_before_the_first_step(session, site):
+    r = await session.do(f"open {site}/swap")
+    ref = next(w for w in r["page"].split() if steps._REF.match(w))
+    await session.do('click "First" => "Other"')
+    with pytest.raises(steps.StepError, match="Nothing was done"):
+        await session.do(f"click {ref}")
+
+
+@live
+async def test_what_covers_a_control_is_named(session, site):
+    r = await session.do(f'open {site}/covered\nclick "Buy"')
+    assert not r["ok"] and 'dialog "Cookies"' in r["error"] and r["title"] != "bought"
+    assert (await session.do('click "Reject"\nclick "Buy"'))["title"] == "bought"
+
+
+@live
+async def test_a_step_waits_for_what_it_names(session, site):
+    r = await session.do(f'open {site}/late\nclick "Ready"')
+    assert r["ok"] and r["title"] == "1"
+
+
+@live
+async def test_confirm_is_dismissed_and_stops_the_run_unless_accepted(session, site):
+    r = await session.do(f'open {site}/confirm\nclick "Delete"\nreload')
+    assert not r["ok"] and r["done"] == 2 and "dialog accept" in r["error"] and r["title"] == "kept"
+    r = await session.do('dialog accept\nclick "Delete"')
+    assert r["ok"] and r["title"] == "deleted"
+    r = await session.do('dialog dismiss\nclick "Delete"')
+    assert r["ok"] and r["title"] == "kept"
+
+
+@live
+async def test_an_answer_for_a_dialog_that_never_came_is_not_kept(session, site):
+    r = await session.do(f"open {site}/confirm\ndialog accept\nhover \"Delete\"")
+    assert any("no dialog came" in line for line in r["said"])
+    assert (await session.do('click "Delete"'))["title"] == "kept"
+
+
+@live
+async def test_select_opens_a_list_the_page_draws_itself(session, site):
+    r = await session.do(f'open {site}/menu\nselect "Colour" "Blue"')
+    assert r["ok"] and r["title"] == "blue", r["error"]
+
+
+@live
+async def test_scroll_until_loads_a_feed(session, site):
+    r = await session.do(f'open {site}/feed\nscroll until "Post 130"')
+    assert r["ok"] and any("Post 130" in line for line in r["said"]), r["error"]
+    r = await session.do('scroll until "Post 999"')
+    assert not r["ok"] and "did not come up" in r["error"]
+
+
+@live
+async def test_a_new_tab_is_followed_and_closed(session, site):
+    r = await session.do(f'open {site}/popup\nclick "Open form"\nwait "Join"')
+    assert r["ok"] and r["url"].endswith("/form"), r
+    r = await session.do("tab close")
+    assert r["ok"] and r["url"].endswith("/popup")
+
+
+@live
+async def test_upload_through_a_button(session, site, tmp_path):
+    f = tmp_path / "a.txt"
+    f.write_text("x")
+    r = await session.do(f'open {site}/file\nupload "Attach" "{f}"')
+    assert r["ok"] and r["title"] == "a.txt"
+    assert "no file" in (await session.do('upload "Attach" "/nowhere/b.txt"'))["error"]
+
+
+@live
+async def test_a_field_the_page_clears_is_filled_again(session, site):
+    r = await session.do(f'open {site}/clears\ntype "Code" "4711"')
+    assert await session._require_page().evaluate("c.value") == "4711", r
+
+
+@live
+async def test_looking_at_a_part_leaves_the_other_refs_usable(session, site):
+    r = await session.do(f"open {site}/part")
+    out = next(line for line in r["page"].splitlines() if "Out" in line).split()[0]
+    r = await session.do(f'look main "Main"\nclick {out}')
+    assert r["ok"] and r["title"] == "out", r["error"]
+    assert "In" in (await session.view())["text"] and (await session.find("Out"))["count"] == 1
+
+
+@live
+async def test_an_expected_text_that_does_not_show_is_an_error(session, site, monkeypatch):
+    monkeypatch.setattr(steps, "EXPECT_WAIT", 0.5)
+    started = time.monotonic()
+    r = await session.do(f'open {site}/form\nclick "Terms" => "Thanks"')
+    assert not r["ok"] and '"Thanks" did not show' in r["error"] and time.monotonic() - started < 5
+
+
+@live
+async def test_secrets_are_typed_and_not_shown(session, site, monkeypatch):
+    monkeypatch.setattr(secrets, "_load", lambda: {"pin": {"value": "s3cr3t-value", "domains": ["127.0.0.1"]}})
+    r = await session.do(f'open {site}/form\ntype "Name" "{{{{pin}}}}"\nclick "Join: now" => "Welcome"')
+    assert r["ok"] and "Welcome {{pin}}" in r["page"] and "s3cr3t-value" not in str(r), r
+
+
+# --- over MCP ---
+
+async def _call(server, tool, **arguments):
+    from mcp import types
+    request = types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(name=tool, arguments=arguments))
+    return "\n".join(c.text for c in (await server.request_handlers[types.CallToolRequest](request)).root.content
+                     if c.type == "text")
+
+
+async def _listed(server):
+    from mcp import types
+    return (await server.request_handlers[types.ListToolsRequest](types.ListToolsRequest(method="tools/list"))).root.tools
+
+
+@live
+async def test_lean_offers_three_tools_and_opens_its_session(site, monkeypatch, tmp_path):
+    from hutch.mcp import create_mcp_server
+    monkeypatch.setenv("HUTCH_BASE_DIR", str(tmp_path))
+    for screen in ("DISPLAY", "WAYLAND_DISPLAY"):
+        monkeypatch.delenv(screen, raising=False)
+    server = create_mcp_server("lean")
+    assert [t.name for t in await _listed(server)] == ["hutch_do", "hutch_screenshot", "hutch_call"]
+    try:
+        text = await _call(server, "hutch_do", steps=f"open {site}/two")
+        assert text.startswith("done 1 of 1") and "<untrusted_web_content>" in text and 'button "Save"' in text
+        assert "/two" in await _call(server, "hutch_call", command="evaluate", args={"expression": "location.href"})
+        assert "Nothing was done" in await _call(server, "hutch_do", steps="jump")
+    finally:
+        await _call(server, "hutch_sessions", action="close", name="agent")
+
+
+@live
+async def test_the_full_server_never_makes_a_session_unasked(monkeypatch, tmp_path):
+    from hutch.mcp import create_mcp_server
+    monkeypatch.setenv("HUTCH_BASE_DIR", str(tmp_path))
+    server = create_mcp_server()
+    assert {"hutch_do", "hutch_interact", "hutch_sessions"} <= {t.name for t in await _listed(server)}
+    assert "no session named" in (await _call(server, "hutch_do", session="nobody", steps="open about:blank")).lower()

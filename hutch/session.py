@@ -23,9 +23,11 @@ from . import devtools as _devtools
 from . import driver as _driver
 from . import human as _human
 from . import config as _config
+from . import reader as _reader
 from . import secrets as _secrets
 from . import snapshot as _snapshot
 from . import solver as _solver
+from . import steps as _steps
 from .context import Context, Snapshot
 from .events import EventLog
 from .response_hook import ResponseHook
@@ -1887,7 +1889,7 @@ class Session:
         """Wait until nothing has changed in the DOM or on the network for ``_SETTLE_QUIET``, with no request
         younger than 1.5 s still open (a long poll ages out). Quiet counts from the last change the action caused,
         or from its end when it caused none, since a debounce stays silent. A click that changed nothing and sent
-        nothing, or any step inside ``brisk()``, needs only ``_SETTLE_QUIET_IDLE``."""
+        nothing, or any step inside ``brisk()``, needs only ``_SETTLE_QUIET_IDLE``. ``do`` passes shorter times."""
         started = time.monotonic()
         since = before["started"]
         cap = _SETTLE_NAV_CAP if before["kind"] in _NAV_KINDS else _SETTLE_CAP
@@ -2142,6 +2144,28 @@ class Session:
         limit = min(timeout or self.nav_timeout, _QUIET_MAX) if explicit_idle else _DOM_QUIET_MAX
         return await self._effect_result(
             before, timeout=limit, timeout_note=explicit_idle)
+
+    @_retry_on_disconnect(retry=False)
+    async def do(self, steps):
+        """Run steps written one a line (click "Save" => "Saved") and return how far they got and what changed.
+        See hutch/steps.py for the language."""
+        return await _steps.run(self, steps)
+
+    async def view(self, target=None):
+        """The active tab, or the part of it under a ref, as short text: {url, title, text, whole}."""
+        page = self._require_page()
+        snap = await self._aria(page)
+        lines = _reader.lines(_reader.part(snap, target.removeprefix("aria-ref=")) if target else snap)
+        if target and not lines:
+            raise RuntimeError(f"{target} is not on the page, or nothing is in it")
+        text = _reader.shorten(lines, _reader.PART if target else _reader.FULL)
+        return {"url": page.url, "title": await page.title(), "text": text,
+                "whole": len(text) >= sum(len(line.text) + 1 for line in lines) - 1}
+
+    async def find(self, text):
+        """The lines of the active tab that hold ``text``, with refs: {text, count}."""
+        found, count = _reader.find(_reader.lines(await self._aria(self._require_page())), text)
+        return {"text": found, "count": count}
 
     @_retry_on_disconnect(retry=False)
     async def click(self, selector, *, wait_after="networkidle", timeout=5000):
