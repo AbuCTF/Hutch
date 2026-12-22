@@ -1534,7 +1534,8 @@ class Session:
             return
         self._agent_pages.add(page)
         self._watch(page)
-        page.on("filechooser", lambda fc, p=page: self._on_file_chooser(p, fc))
+        if not self._by_hand():
+            page.on("filechooser", self._on_file_chooser)
         if self._dialog_answerer:
             asyncio.ensure_future(self._watch_dialog_frames(page))
 
@@ -1555,7 +1556,7 @@ class Session:
         info = {"kind": dialog.type, "message": dialog.message, "url": page.url, "tab": self._tab(page)}
         if dialog.type == "prompt":
             info["default"] = dialog.default_value
-        if not self._is_agent_page(page):
+        if not self._is_agent_page(page) or (self._by_hand() and not self._dialog_answerer):
             self.events.emit("dialog", handled="human", **info)
             return
         planned = self._dialog_plans.popleft() if self._dialog_plans else None
@@ -1814,7 +1815,12 @@ class Session:
         now = self._held[2] if self._held[1] else time.monotonic()
         return now - self._held[0]
 
-    def _on_file_chooser(self, page, chooser):
+    def _by_hand(self):
+        """Whether a person has the window for now: the page's questions and file windows are theirs then."""
+        return self.state == SessionState.PAUSED and not self.headless
+
+    def _on_file_chooser(self, chooser):
+        page = chooser.page
         self._file_chooser = chooser
         self._chooser_event = self.events.emit("filechooser", tab=self._tab(page), url=page.url,
                                                multiple=chooser.is_multiple())
@@ -1951,6 +1957,8 @@ class Session:
         for page in self._by_rank():
             if self._lease(page):
                 self._watch(page)
+                if self._focus is None and self._owned and not self.headless and _is_web(page):
+                    self._focus = page  # a tab somebody else opens in this window later is not ours
                 return page
         return None
 
@@ -1986,15 +1994,18 @@ class Session:
         return lease if _browser._pid_alive(lease.get("pid")) else None
 
     def _lease(self, page):
-        """Take the tab unless another agent holds it; the human's tabs are read without a lease."""
+        """Take the tab unless another agent holds it. In a browser this session started, what it drives is its own;
+        in a person's browser their tabs are read without a lease."""
         tid = self._target_ids.get(page)
-        if tid is None or not self._is_agent_page(page):
-            return True
-        if tid in self._leased:
+        if tid is None or tid in self._leased:
             return True
         holder = self._holder(tid)
         if holder and holder != "me":
             return False
+        if not self._is_agent_page(page):
+            if not self._owned:
+                return True
+            self._claim(page)
         path = self._lease_file(tid)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if holder is None:
@@ -2050,8 +2061,8 @@ class Session:
 
     async def close_other_tabs(self):
         """Close every tab but the active one, to clear tabs a restart restored or earlier steps left open,
-        so the next read or screenshot is unambiguous. On a browser someone else is using, only tabs this
-        agent opened are closed; the person's own tabs are left alone."""
+        so the next read or screenshot is unambiguous. Tabs another agent works in stay, and on a browser
+        someone else is using the person's own tabs do too."""
         keep = self._active_page()
         closed = 0
         for page in list(self._pages):
@@ -2060,6 +2071,8 @@ class Session:
             if not self._owned and not self._is_agent_page(page):
                 continue
             tid = self._target_ids.get(page)
+            if tid and self._holder(tid) not in (None, "me"):
+                continue
             with contextlib.suppress(*_driver.ERRORS):
                 await page.close()
                 closed += 1
@@ -2524,6 +2537,8 @@ class Session:
             if off_list:
                 self._focus = page  # drive our own tab, not the restored/front one
                 self._claim(page)
+        elif self._owned and not self.headless:
+            self._focus = page
         return page
 
     async def _navigate(self, go, timeout=None):
@@ -4055,7 +4070,7 @@ class Session:
             raise RuntimeError(f"page index {index} out of range (0-{len(pages)-1})")
         target = pages[index]
         tid = self._target_ids.get(target)
-        holder = self._holder(tid) if tid and self._is_agent_page(target) else None
+        holder = self._holder(tid) if tid else None
         if holder and holder != "me":
             raise RuntimeError(f"tab {index} is held by agent {holder['session']} (pid {holder['pid']})")
         self._pages.remove(target)
@@ -4473,6 +4488,10 @@ class Session:
         self.state = SessionState.PAUSED
         self.pause_reason = reason
         self._resume_event.clear()
+        if not self.headless:
+            for page in list(self._agent_pages):
+                with contextlib.suppress(KeyError):  # with nobody listening Chrome shows its own window again
+                    page.remove_listener("filechooser", self._on_file_chooser)
         for cb in self._pause_callbacks:
             try:
                 cb(self.name, reason)
@@ -4487,6 +4506,9 @@ class Session:
         self._blocked = None
         self._resume_event.set()
         self._last_activity = time.time()
+        if not self.headless:
+            for page in [p for p in self._agent_pages if not p.is_closed()]:
+                page.on("filechooser", self._on_file_chooser)
 
     def on_pause(self, callback):
         self._pause_callbacks.append(callback)

@@ -76,6 +76,22 @@ def reap():
     return _browsers()
 
 
+def pytest_configure(config):
+    """HUTCH_TEST_WINDOWS=1 gives every browser a window, on a screen or under xvfb-run, as a person has it."""
+    config.addinivalue_line("markers", "windowless: about a browser that has no window")
+    if os.environ.get("HUTCH_TEST_WINDOWS"):
+        from hutch.session import Session
+        start = Session.__init__
+        Session.__init__ = lambda self, *args, **kw: start(self, *args, **{**kw, "headless": False})
+
+
+def pytest_collection_modifyitems(items):
+    if os.environ.get("HUTCH_TEST_WINDOWS"):
+        for item in items:
+            if item.get_closest_marker("windowless"):
+                item.add_marker(pytest.mark.skip(reason="about a browser that has no window"))
+
+
 @pytest.fixture(scope="session")
 def run_tmp(tmp_path_factory):
     tmp_path_factory.getbasetemp()

@@ -98,6 +98,7 @@ async def test_agent_dialogs_answered_by_default_plan_and_policy(base, site):
 
 
 @pytest.mark.asyncio
+@pytest.mark.windowless
 async def test_downloads_land_in_the_profile_and_are_reported(base, site):
     async with Pool(base_dir=base) as pool:
         s = await pool.create("dl", headless=True)

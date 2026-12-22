@@ -128,7 +128,7 @@ async def test_a_private_browser_has_no_port_and_nobody_joins_it(tmp_path):
         assert not os.path.exists(os.path.join(session.profile_dir, "DevToolsActivePort"))
         for name in os.listdir(session.profile_dir):
             path = os.path.join(session.profile_dir, name)
-            if os.path.isfile(path) and not os.path.islink(path):
+            if os.path.isfile(path) and not os.path.islink(path) and name != "lockfile":  # Chrome's alone on Windows
                 with open(path, "rb") as f:
                     assert session._relay.url.rsplit("/", 1)[1].encode() not in f.read(), name
         if sys.platform != "win32":

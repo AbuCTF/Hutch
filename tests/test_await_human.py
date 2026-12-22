@@ -61,6 +61,7 @@ async def _until(predicate, timeout=5.0):
 @pytest.mark.asyncio
 class TestAwaitHuman:
 
+    @pytest.mark.windowless
     async def test_resume_returns_and_reactivates(self, pool, store):
         s, _ = await _ready(pool, "aw-resume")
         task = asyncio.create_task(s.await_human("captcha", timeout=10, poll=0.1, artifacts=store))
@@ -218,7 +219,8 @@ class TestProfileArchive:
         await s.close()
         archive = str(tmp_path / "acct.tar.gz")
         browser.export_profile(s.profile_dir, archive)
-        assert oct(os.stat(archive).st_mode & 0o777) == "0o600"
+        if os.name != "nt":
+            assert oct(os.stat(archive).st_mode & 0o777) == "0o600"
         with tarfile.open(archive) as tar:
             names = tar.getnames()
         assert "hutch-profile/hutch_meta.json" in names

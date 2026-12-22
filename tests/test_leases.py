@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 
@@ -42,6 +43,63 @@ async def test_two_agents_never_drive_the_same_tab(base):
             await b.switch_page(other)
             assert await b.evaluate("document.title") == "a"
         assert len(os.listdir(os.path.join(a.profile_dir, "hutch_leases"))) == 0
+
+
+@pytest.fixture
+def windows(monkeypatch):
+    """Browsers that Hutch takes for ones with a window, on machines without a screen too."""
+    spawn, status = browser.spawn, browser.status
+    monkeypatch.setattr(browser, "spawn", lambda d, **kw: {**spawn(d, **{**kw, "headless": True}), "headless": False})
+    monkeypatch.setattr(browser, "status", lambda d: (st := status(d)) and {**st, "headless": False})
+
+
+@pytest.mark.asyncio
+async def test_agents_in_one_window_keep_to_their_own_tab(base, windows):
+    async with Pool(base_dir=base) as one:
+        a = await one.create("shared")
+        await a.goto(_PAGE.format("a"))
+        two = Pool(base_dir=base)
+        await two.start()
+        b = await two.get("shared", launch=True)
+        assert a._owned and not b._owned and not a.headless and not b.headless
+        await b.goto(_PAGE.format("b"))
+        assert await a.evaluate("document.title") == "a" and await b.evaluate("document.title") == "b"
+        # a tab somebody opens by hand in that window is not where the agent goes on
+        await browser.cdp_call(a._ws, "Target.createTarget", {"url": _PAGE.format("person")})
+        await asyncio.sleep(0.5)
+        assert await a.evaluate("document.title") == "a"
+        await a.close_other_tabs()
+        assert await b.evaluate("document.title") == "b"
+        with pytest.raises(RuntimeError, match="held by agent"):
+            await a.switch_page(next(t["index"] for t in await a.pages() if t["title"] == "b"))
+        await two.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_question_in_a_window_is_the_agents_until_a_person_takes_over(base, windows):
+    async with Pool(base_dir=base) as pool:
+        s = await pool.create("asks")
+        await s.goto("data:text/html,<title>-</title><button onclick='document.title=confirm(`sure`)'>Delete</button>"
+                     "<input type=file aria-label=Photo>")
+        result = await asyncio.wait_for(s.do('click "Delete"'), 10)
+        assert result["done"] == 1 and await s.evaluate("document.title") == "false", result
+        await s.do('click "Photo"')
+        assert s.events.since(0, {"filechooser"})
+
+        page, seen = s._active_page(), s.events.last
+        hand = await page.context.new_cdp_session(page)
+        await hand.send("Page.enable")
+        s.pause("a person takes over")
+        await page.evaluate("setTimeout(() => document.querySelector('button').click())")
+        assert (await s.events.wait(seen, {"dialog"}, timeout=5))[0]["handled"] == "human"
+        await hand.send("Page.handleJavaScriptDialog", {"accept": True})
+        assert await page.title() == "true"
+        await page.locator("input").click()
+        await asyncio.sleep(0.5)
+        assert not s.events.since(seen, {"filechooser"})
+        s.resume()
+        await s.do('click "Photo"')
+        assert len(s.events.since(seen, {"filechooser"})) == 1
 
 
 @pytest.mark.asyncio
@@ -103,8 +161,6 @@ async def _page_urls(info):
 
 @pytest.mark.asyncio
 async def test_runs_on_a_shared_browser_reuse_the_agent_tab_and_watch_only_it(base, monkeypatch):
-    import asyncio
-
     app = _Polls()
     info = await _person_browser(base, monkeypatch, app, ["mail", "docs"])
     try:
@@ -135,7 +191,6 @@ async def test_runs_on_a_shared_browser_reuse_the_agent_tab_and_watch_only_it(ba
 @pytest.mark.asyncio
 async def test_tabs_close_shuts_the_listed_tabs_only(base, monkeypatch, capsys):
     import argparse
-    import asyncio
 
     from hutch import cli
 

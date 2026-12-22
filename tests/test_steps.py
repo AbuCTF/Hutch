@@ -284,12 +284,12 @@ async def _listed(server):
 
 
 @live
+@pytest.mark.windowless
 async def test_lean_offers_three_tools_and_opens_its_session(site, monkeypatch, tmp_path):
-    from hutch.mcp import create_mcp_server
+    from hutch import mcp
     monkeypatch.setenv("HUTCH_BASE_DIR", str(tmp_path))
-    for screen in ("DISPLAY", "WAYLAND_DISPLAY"):
-        monkeypatch.delenv(screen, raising=False)
-    server = create_mcp_server("lean")
+    monkeypatch.setattr(mcp, "_has_screen", lambda: False)
+    server = mcp.create_mcp_server("lean")
     assert [t.name for t in await _listed(server)] == ["hutch_do", "hutch_screenshot", "hutch_call"]
     try:
         text = await _call(server, "hutch_do", steps=f"open {site}/two")

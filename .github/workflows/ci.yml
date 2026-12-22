@@ -110,13 +110,15 @@ jobs:
         continue-on-error: true
       - name: End-to-end smoke (create, launch, screenshot, destroy)
         run: python scripts/smoke.py
-      - name: What an agent does, on a real Chrome (macOS, Windows; Linux runs every test above)
-        if: runner.os != 'Linux'
+      - name: What an agent does, on a real Chrome (Linux with windows, since every test above runs without)
+        shell: bash
         run: |
           python -m pip install -e ".[all,dev]"
-          python -m pytest -v --tb=short --durations=10 -o faulthandler_timeout=90 tests/test_private.py tests/test_mcp.py tests/test_steps.py tests/test_approval.py tests/test_hold.py tests/test_watch.py tests/test_refs.py tests/test_browser.py tests/test_await_human.py
+          $SCREEN python -m pytest -v --tb=short --durations=10 -o faulthandler_timeout=90 tests/test_private.py tests/test_mcp.py tests/test_steps.py tests/test_approval.py tests/test_hold.py tests/test_watch.py tests/test_refs.py tests/test_browser.py tests/test_await_human.py tests/test_leases.py tests/test_events.py
         env:
           PYTHONUNBUFFERED: "1"
+          SCREEN: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }}
+          HUTCH_TEST_WINDOWS: ${{ runner.os == 'Linux' && '1' || '' }}
 
   installer:
     if: inputs.only != 'smoke'

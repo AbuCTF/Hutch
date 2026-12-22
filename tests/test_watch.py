@@ -88,6 +88,7 @@ def _in_page(session, js):
 
 
 @pytest.mark.asyncio
+@pytest.mark.windowless
 async def test_a_fine_screen_gets_a_sharp_picture_and_clicks_stay_where_they_belong(shown):
     session, view, viewer = shown
     await view.resize(900, 500, 2)
@@ -107,6 +108,7 @@ async def test_a_fine_screen_gets_a_sharp_picture_and_clicks_stay_where_they_bel
 
 
 @pytest.mark.asyncio
+@pytest.mark.windowless
 @pytest.mark.parametrize("slow", [0, 0.25])
 async def test_the_last_picture_is_the_page_as_it_ended(shown, slow):
     session, view, viewer = shown
@@ -121,6 +123,7 @@ async def test_the_last_picture_is_the_page_as_it_ended(shown, slow):
 
 
 @pytest.mark.asyncio
+@pytest.mark.windowless
 async def test_it_follows_the_session_and_tells_what_the_page_is(shown, site):
     session, view, viewer = shown
     assert {k: viewer.told[-1][k] for k in ("url", "title", "forward")} == {"url": site + "/", "title": "Home", "forward": False}
@@ -144,6 +147,7 @@ async def test_it_follows_the_session_and_tells_what_the_page_is(shown, site):
 
 
 @pytest.mark.asyncio
+@pytest.mark.windowless
 async def test_the_persons_hands(shown):
     session, view, viewer = shown
 
@@ -187,6 +191,7 @@ async def test_the_persons_hands(shown):
 
 
 @pytest.mark.asyncio
+@pytest.mark.windowless
 async def test_a_list_opens_at_the_viewer(shown):
     session, view, viewer = shown
     await view.send({"type": "down", "x": 150, "y": 165, "button": "left"})
@@ -201,6 +206,7 @@ async def test_a_list_opens_at_the_viewer(shown):
 
 
 @pytest.mark.asyncio
+@pytest.mark.windowless
 async def test_it_goes_on_while_a_load_waits_and_a_person_is_asked_as_well(shown, site):
     session, view, viewer = shown
     asked, answer = [], asyncio.get_running_loop().create_future()
@@ -225,6 +231,7 @@ async def test_it_goes_on_while_a_load_waits_and_a_person_is_asked_as_well(shown
 
 
 @pytest.mark.asyncio
+@pytest.mark.windowless
 async def test_nothing_is_captured_while_it_rests_or_after_it_ended(shown):
     session, view, viewer = shown
     await view.pause()
@@ -246,6 +253,7 @@ async def test_nothing_is_captured_while_it_rests_or_after_it_ended(shown):
 
 
 @pytest.mark.asyncio
+@pytest.mark.windowless
 async def test_what_it_refuses(shown):
     session, view, viewer = shown
     for bad in ({"width": 100}, {"width": 10, "height": 10}, {"width": 800, "height": 600, "scale": 9}):

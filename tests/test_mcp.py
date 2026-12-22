@@ -50,10 +50,12 @@ def site():
 
 @pytest_asyncio.fixture
 async def serve(tmp_path, monkeypatch):
-    """Makes servers that share one folder of profiles, on a machine without a screen."""
+    """Makes servers that share one folder of profiles, on a machine without a screen unless the tests want windows."""
     monkeypatch.setenv("HUTCH_BASE_DIR", str(tmp_path / "profiles"))
-    for name in ("DISPLAY", "WAYLAND_DISPLAY", "HUTCH_TOOLS", "HUTCH_SESSION"):
+    for name in ("HUTCH_TOOLS", "HUTCH_SESSION"):
         monkeypatch.delenv(name, raising=False)
+    if not os.environ.get("HUTCH_TEST_WINDOWS"):
+        monkeypatch.setattr(mcp, "_has_screen", lambda: False)
     made = []
 
     def make(tools="lean"):
@@ -182,6 +184,7 @@ async def test_calls_of_one_agent_on_one_tab_take_turns(serve, site):
     assert (await _call(server, "hutch_call", command="evaluate", args={"expression": "document.title"}))[0].count("!") == 6
 
 
+@pytest.mark.windowless
 async def test_what_a_page_wrote_never_stands_outside_the_envelope(serve, site):
     server = serve("full")
     text, failed = await _call(server, "hutch_sessions", action="create", name="e")
@@ -214,6 +217,7 @@ async def test_a_run_ends_in_time_and_says_where(serve, site):
         assert result["done"] == 2 and "line 3" in result["error"] and "2 s for one run were over" in result["error"]
 
 
+@pytest.mark.windowless
 async def test_a_browser_that_closed_is_started_again_and_the_agent_hears_it(serve, site):
     server = serve()
     text, _ = await _call(server, "hutch_do", steps="look")
@@ -226,6 +230,7 @@ async def test_a_browser_that_closed_is_started_again_and_the_agent_hears_it(ser
     assert not failed and "started again" in _outside(text) and f"{site}/other" in text and "done 1 of 1" in text
 
 
+@pytest.mark.windowless
 async def test_a_browser_without_a_window_ends_with_its_agent(serve, site):
     server = serve()
     await _call(server, "hutch_do", steps="look")
