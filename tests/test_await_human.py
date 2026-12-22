@@ -80,7 +80,7 @@ class TestAwaitHuman:
         assert "handoff" in kinds and "handoff_end" in kinds
         start = next(e for e in s.events.since(0) if e["type"] == "handoff")
         assert start["screenshot"] == result["screenshot"]
-        assert "hutch headed aw-resume" in start["how"]
+        assert "hutch show aw-resume" in start["how"]
 
     async def test_pause_callbacks_get_the_reason(self, pool, store):
         s, _ = await _ready(pool, "aw-callback")
@@ -277,7 +277,7 @@ async def test_mcp_handoff(tmp_path):
             text = "\n".join(c.text for c in res.content if c.type == "text")
             assert "waiting for a person (challenge)" in text and "handoff over: cleared" in text
             res = await client.call_tool("hutch_handoff", {"session": "aw-mcp", "action": "status"})
-            status = json.loads(res.content[0].text)
+            status = json.loads(res.content[0].text.split("\n", 1)[1].rsplit("\n", 1)[0])
             assert status["state"] == "active" and status["waiting"] is None
             await client.call_tool("hutch_sessions", {"action": "close", "name": "aw-mcp"})
     finally:

@@ -51,8 +51,8 @@ def _resolve_proxy(args):
 
 
 def _base_dir(args):
-    from .pool import _DEFAULT_BASE_DIR
-    return args.base_dir or _DEFAULT_BASE_DIR
+    from .pool import default_base_dir
+    return args.base_dir or default_base_dir()
 
 
 def _profile_names(args):

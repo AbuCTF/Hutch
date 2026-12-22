@@ -792,9 +792,9 @@ def _data():
     """What belongs to the person, as [(description, path)]: only --profiles deletes it."""
     from . import config, secrets
     from .artifacts import _DEFAULT_ARTIFACTS_DIR
-    from .pool import _DEFAULT_BASE_DIR
-    count = len([n for n in os.listdir(_DEFAULT_BASE_DIR) if not n.startswith(".")]) if os.path.isdir(_DEFAULT_BASE_DIR) else 0
-    places = [(ui.plural(count, "profile") + f" with {'its' if count == 1 else 'their'} sign-ins" if count else "", _DEFAULT_BASE_DIR),
+    from .pool import default_base_dir
+    count = len([n for n in os.listdir(default_base_dir()) if not n.startswith(".")]) if os.path.isdir(default_base_dir()) else 0
+    places = [(ui.plural(count, "profile") + f" with {'its' if count == 1 else 'their'} sign-ins" if count else "", default_base_dir()),
               ("recordings", _DEFAULT_ARTIFACTS_DIR), ("secrets", secrets.path()), ("settings", config.path()),
               *(("collected challenges", os.path.join(home(), n)) for n in ("hcaptcha", "recaptcha"))]
     return [(what, path) for what, path in places if what and os.path.exists(path)]
@@ -873,9 +873,9 @@ def _unlink(path):
 
 def _close_browsers():
     import asyncio
-    from .pool import _DEFAULT_BASE_DIR
-    for name in os.listdir(_DEFAULT_BASE_DIR) if os.path.isdir(_DEFAULT_BASE_DIR) else ():
-        folder = os.path.join(_DEFAULT_BASE_DIR, name)
+    from .pool import default_base_dir
+    for name in os.listdir(default_base_dir()) if os.path.isdir(default_base_dir()) else ():
+        folder = os.path.join(default_base_dir(), name)
         if os.path.isdir(folder) and browser.status(folder):
             with contextlib.suppress(Exception):
                 asyncio.run(browser.stop(folder))

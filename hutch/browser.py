@@ -20,12 +20,13 @@ warnings.filterwarnings("ignore", message="subprocess .* is still running", cate
 _STATE_FILE = "hutch_browser.json"
 _LOG_FILE = "hutch_browser.log"
 _PORT_FILE = "DevToolsActivePort"
+_START_FILE = "hutch_starting"
 
 # same values the playwright launcher uses, so a profile decrypts its cookies under both
 _COMPAT_ARGS = ["--password-store=basic", "--use-mock-keychain"]
 
 _CLONE_SKIP = {
-    "SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile", _PORT_FILE, _STATE_FILE, _LOG_FILE,
+    "SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile", _PORT_FILE, _STATE_FILE, _LOG_FILE, _START_FILE,
     "Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "GrShaderCache",
     "GraphiteDawnCache", "ShaderCache", "Crashpad", "BrowserMetrics", "component_crx_cache",
     "optimization_guide_model_store", "trace.zip", "downloads",
@@ -330,6 +331,48 @@ def lock_pid(user_data_dir):
     return pid if _pid_alive(pid) else None
 
 
+@contextlib.asynccontextmanager
+async def starting(user_data_dir, timeout=60.0):
+    """Held while a browser is started on the profile, so that a second program that wants it waits and then finds it
+    running, instead of starting it again or taking a half-started one for a closed one. Ends with its process."""
+    os.makedirs(user_data_dir, exist_ok=True)
+    with open(os.path.join(user_data_dir, _START_FILE), "a+b") as f:
+        deadline = time.monotonic() + timeout
+        while not _lock(f):
+            if time.monotonic() > deadline:
+                raise BrowserError(f"another program has been starting the browser of {user_data_dir} for {timeout:.0f} s")
+            await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            _unlock(f)
+
+
+def _lock(f):
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(f):
+    with contextlib.suppress(OSError):
+        if sys.platform == "win32":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def read_state(user_data_dir):
     try:
         with open(os.path.join(user_data_dir, _STATE_FILE)) as f:
@@ -353,6 +396,8 @@ def status(user_data_dir):
         "browser": state.get("browser"),
         "proxy": state.get("proxy") if state.get("pid") == pid else None,
         "agent_access": bool(ep),
+        # one for agents that does not answer is starting or closing; one without debugging is a person signing in
+        "changing": not ep and state.get("pid") == pid and bool(state.get("debug")),
     }
 
 

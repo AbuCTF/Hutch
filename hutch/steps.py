@@ -10,6 +10,7 @@ The first line that cannot be done as written ends the run, and the answer says 
 
 import asyncio
 import contextlib
+import difflib
 import functools
 import inspect
 import json
@@ -186,7 +187,7 @@ def parse(text):
         try:
             steps.append(_parse(line))
         except StepError as exc:
-            raise StepError(f"line {len(steps) + 1} ({line[:120]}): {exc}. Nothing was done.\n{HELP}") from None
+            raise StepError(f"line {len(steps) + 1} ({line[:120]}): {exc}. Nothing was done.") from None
     if not steps:
         raise StepError(f"there is no step. Nothing was done.\n{HELP}")
     if len(steps) > STEPS_MAX:
@@ -199,7 +200,9 @@ def _parse(line):
     kind, verb = tokens.pop(0)
     verb = verb.lower()
     if kind != "word" or verb not in _VERBS:
-        raise StepError("it starts with no known step")
+        near = difflib.get_close_matches(verb, _VERBS, 2)
+        raise StepError(f"{verb[:40]!r} is not a step, " + (f"there is {' and '.join(near)}" if near else
+                                                            f"the steps are {', '.join(sorted(_VERBS))}"))
     expect = None
     if ("arrow", "=>") in tokens:
         at = tokens.index(("arrow", "=>"))
@@ -374,8 +377,10 @@ class Run:
                 raise StepError(f"{len(found)} elements match {target}, use a ref:\n{shown}{more}")
             if self.now() >= deadline:
                 near, count = reader.find(page, target.name, 5)
+                close = [] if count else reader.near(page, target.name)
                 raise StepError(f"nothing to use is called {target}"
-                                + (f"; the page has this text:\n{near}" if count else ""))
+                                + (f"; the page has this text:\n{near}" if count else "")
+                                + ("; closest:\n" + "\n".join("  " + reader.describe(n) for n in close) if close else ""))
             await self._stir(0.25)
             fresh = True
 
@@ -551,7 +556,7 @@ class Run:
         if step.args:
             self.said.append(reader.between(page, *step.args))
         elif step.target is None:
-            self.said.append(reader.shorten(page))
+            self.said.append(reader.shorten(page) or "(the page is empty)")
             self._shown()
         else:
             node = await self.resolve(step.target)
@@ -899,6 +904,14 @@ def _reason(exc):
     return (cover or (lines[0] if lines else type(exc).__name__))[:300]
 
 
+async def _closed(session, exc):
+    """Whether a step failed because the browser went away; the news of that can come a moment later."""
+    from .session import _is_disconnect
+    if session._context is not None and _is_disconnect(exc):
+        await asyncio.sleep(0.2)
+    return session._context is None
+
+
 async def within(now, work, deadline):
     """Awaits ``work`` until the clock ``now()`` passes ``deadline``. A session's stands still while a caller decides."""
     task = asyncio.ensure_future(work)
@@ -915,9 +928,9 @@ async def within(now, work, deadline):
             await asyncio.wait({task})
 
 
-async def _steps(session, r, steps):
+async def _steps(session, r, steps, limit):
     """Carries the steps out in order: how many were done, and why it stopped."""
-    done, error, deadline = 0, None, r.now() + RUN_MAX
+    done, error, deadline = 0, None, r.now() + limit
     for i, step in enumerate(steps):
         seq = session.events.last
         try:
@@ -925,7 +938,12 @@ async def _steps(session, r, steps):
         except Exception as exc:
             if step.verb not in _READS:
                 r.acted, r._page = True, None
-            error = f"line {i + 1} ({step.line[:120]}) was not done: {_reason(exc) if not isinstance(exc, StepError) else exc}"
+            why = str(exc) if isinstance(exc, StepError) else _reason(exc)
+            if await _closed(session, exc):
+                why = "the browser was closed"
+            elif isinstance(exc, asyncio.TimeoutError) and r.now() >= deadline:
+                why = f"the {limit:.0f} s for one run were over; go on from this line in a new one"
+            error = f"line {i + 1} ({step.line[:120]}) was not done: {why}"
             break
         done += 1
         refused = [e for e in session.events.since(seq, {"dialog"})
@@ -950,7 +968,7 @@ async def _steps(session, r, steps):
     return done, error
 
 
-async def run(session, text, before=None, raw=False, retype=True):
+async def run(session, text, before=None, raw=False, retype=True, limit=None):
     """Carries out the steps in ``text`` and says how far it got and what the page shows.
 
     Returns {ok, done, steps, error, url, title, said, page, notes}: ``said`` is what look and find read, ``page`` the
@@ -975,7 +993,7 @@ async def run(session, text, before=None, raw=False, retype=True):
     tab = session._active_page()
     frames = {f.url for f in tab.frames} if tab else set()
     try:
-        done, error = await _steps(session, r, steps)
+        done, error = await _steps(session, r, steps, limit or RUN_MAX)
     finally:  # also when the run was cancelled: an answer must not wait for somebody else's dialog
         while len(session._dialog_plans) > plans:
             session._dialog_plans.pop()

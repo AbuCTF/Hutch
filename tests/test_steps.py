@@ -270,11 +270,11 @@ async def test_lean_offers_three_tools_and_opens_its_session(site, monkeypatch, 
     assert [t.name for t in await _listed(server)] == ["hutch_do", "hutch_screenshot", "hutch_call"]
     try:
         text = await _call(server, "hutch_do", steps=f"open {site}/two")
-        assert text.startswith("done 1 of 1") and "<untrusted_web_content>" in text and 'button "Save"' in text
+        assert text.startswith("done 1 of 1") and "\nnote: this machine has no screen" in text and "<untrusted_web_content>" in text and 'button "Save"' in text
         assert "/two" in await _call(server, "hutch_call", command="evaluate", args={"expression": "location.href"})
         assert "Nothing was done" in await _call(server, "hutch_do", steps="jump")
     finally:
-        await _call(server, "hutch_sessions", action="close", name="agent")
+        await server.hutch_stop()
 
 
 @live
@@ -283,7 +283,10 @@ async def test_the_full_server_never_makes_a_session_unasked(monkeypatch, tmp_pa
     monkeypatch.setenv("HUTCH_BASE_DIR", str(tmp_path))
     server = create_mcp_server()
     assert {"hutch_do", "hutch_interact", "hutch_sessions"} <= {t.name for t in await _listed(server)}
-    assert "no session named" in (await _call(server, "hutch_do", session="nobody", steps="open about:blank")).lower()
+    try:
+        assert "no session named" in (await _call(server, "hutch_do", session="nobody", steps="open about:blank")).lower()
+    finally:
+        await server.hutch_stop()
 
 
 @live

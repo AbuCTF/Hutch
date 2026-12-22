@@ -375,5 +375,17 @@ def match(page, name, role=None):
     return []
 
 
+def near(page, name, most=3):
+    """The controls whose names come closest to one that nothing has."""
+    wanted, scored = " ".join(name.split()).casefold(), []
+    for node in controls(page):
+        text = " ".join(label(node).split()).casefold()
+        if node.usable and text:
+            score = difflib.SequenceMatcher(None, wanted, text[:200]).ratio()
+            shared = {w for w in wanted.split() if len(w) > 2} & set(text.split())
+            scored.append((score + 0.3 * bool(shared), node))
+    return [node for score, node in sorted(scored, key=lambda s: -s[0])[:most] if score >= 0.55]
+
+
 def describe(node):
     return _control(node) if node.usable else f"{node.ref} {node.role} {_quoted(label(node))}"

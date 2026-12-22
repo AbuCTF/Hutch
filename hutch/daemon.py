@@ -36,8 +36,8 @@ def runtime_dir():
 
 
 def _key(base_dir):
-    from hutch.pool import _DEFAULT_BASE_DIR  # resolve None the same way Pool does, so both map to one socket
-    return hashlib.sha1(os.path.abspath(base_dir or _DEFAULT_BASE_DIR).encode()).hexdigest()[:12]
+    from hutch.pool import default_base_dir  # resolve None the same way Pool does, so both map to one socket
+    return hashlib.sha1(os.path.abspath(base_dir or default_base_dir()).encode()).hexdigest()[:12]
 
 
 def socket_path(base_dir=None):
@@ -108,7 +108,8 @@ def _spawn_daemon(base_dir):
     if base_dir:
         args += ["--base-dir", base_dir]  # a global option -- before the subcommand
     args.append("daemon")
-    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    # without this python would take a folder called hutch in the caller's folder for the program
+    subprocess.Popen(args, env={**os.environ, "PYTHONSAFEPATH": "1"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      stdin=subprocess.DEVNULL, start_new_session=True)
 
 
@@ -212,7 +213,7 @@ async def _dispatch(pool, req, last_call, keepalive):
         return {"ok": False, "error": f"unknown op '{op}'"}
     from hutch import commands
     session = req["session"]
-    pool._discover_existing()  # pick up a profile created since the daemon started (skips known ones)
+    pool.discover()  # pick up a profile created since the daemon started (skips known ones)
     s = await pool.get(session, launch=True)
     if req.get("tab") is not None:
         from hutch.cli import _tab_target

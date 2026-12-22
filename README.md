@@ -191,8 +191,14 @@ answers. Only `True` lets it go; a refused load leaves the page as it is and the
 "Preload pages" is off meanwhile, because a site could otherwise have pages fetched ahead without a question.
 
 `HUTCH_TOOLS=lean` in the server's environment offers only `hutch_do`, `hutch_screenshot` and `hutch_call`, which
-reach everything the full list does for about a tenth of its tokens, and opens the session on first use:
-`claude mcp add hutch -e HUTCH_TOOLS=lean -- hutch-mcp`. `bench/web` measures both against browser-use.
+reach everything the full list does for about a tenth of its tokens: `hutch connect --few-tools`. Single tools can be
+added by name, as in `HUTCH_TOOLS=lean,network,request`. With less than the full list the agent need not name a session:
+the first call opens one called `agent` (`HUTCH_SESSION` changes that). `bench/web` measures it against browser-use.
+
+Several agents can work at the same time. In one session each has a tab of its own and the sign-ins are shared; with a
+session name of its own an agent gets a browser and a profile of its own. Where there is no screen, as in a cloud
+container, the browser runs without a window and the first answer says so. What a page can have written stands between
+`<untrusted_web_content>` tags; Hutch's own words stand outside.
 
 **After an action.** Hutch returns once the page has had 400 ms with no DOM change and no network event,
 counted from the end of the action, and no request younger than 1.5 s is still open. A slow answer or a

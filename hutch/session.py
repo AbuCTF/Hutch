@@ -30,6 +30,7 @@ from . import snapshot as _snapshot
 from . import solver as _solver
 from . import steps as _steps
 from .context import Context, Snapshot
+from .errors import NotReady
 from .events import EventLog
 from .response_hook import ResponseHook
 
@@ -148,7 +149,7 @@ _ANNOTATE_JS = """items => {
 }"""
 
 
-class ChallengeBlocked(RuntimeError):
+class ChallengeBlocked(NotReady):
     """An action on a session that a challenge paused, before a person has cleared it."""
 
 
@@ -941,24 +942,12 @@ class Session:
         self._playwright = playwright
         if self.require_proxy and not self.proxy and not self.endpoint:
             raise RuntimeError(f"session '{self.name}' requires a proxy and has none")
-        running = None if self.endpoint else _browser.status(self.profile_dir)
-        if running and self.proxy and running.get("proxy") != self.proxy.server:
-            raise RuntimeError(f"session '{self.name}' is open without its proxy {self.proxy.server} "
-                               f"(running with {running.get('proxy') or 'none'}); stop it first")
-        if self.block_private and not self.endpoint and not self.proxy:
-            await self._start_net_proxy(running)
         if self.endpoint:
             ws = await asyncio.to_thread(_browser.resolve_endpoint, self.endpoint)
             await self._connect(playwright, {"ws": ws}, owned=False)
-        elif running and running["ws"]:
-            if running.get("headless") is not None:
-                self.headless = running["headless"]
-            await self._connect(playwright, running, owned=False)
-        elif running:
-            raise RuntimeError(
-                f"session '{self.name}' is open in login mode, close that window first")
         else:
-            await self._spawn(playwright)
+            async with _browser.starting(self.profile_dir):
+                await self._join_or_spawn(playwright)
         self._launched_at = time.time()
         self._last_activity = time.time()
         self.state = SessionState.ACTIVE
@@ -982,6 +971,29 @@ class Session:
         self._start_watchdog()
         await self._maybe_restore_passkeys()
         return self._context
+
+    async def _join_or_spawn(self, playwright):
+        running, deadline = _browser.status(self.profile_dir), time.monotonic() + 20
+        while running and running["changing"]:
+            if time.monotonic() > deadline:
+                raise NotReady(f"the browser of session '{self.name}' runs (pid {running['pid']}) and does not answer; "
+                                   f"end it with: hutch stop {self.name}")
+            await asyncio.sleep(0.1)
+            running = _browser.status(self.profile_dir)
+        if running and self.proxy and running.get("proxy") != self.proxy.server:
+            raise NotReady(f"session '{self.name}' is open without its proxy {self.proxy.server} "
+                               f"(running with {running.get('proxy') or 'none'}); stop it first")
+        if self.block_private and not self.proxy:
+            await self._start_net_proxy(running)
+        if running and running["ws"]:
+            if running.get("headless") is not None:
+                self.headless = running["headless"]
+            await self._connect(playwright, running, owned=False)
+        elif running:
+            raise NotReady(
+                f"session '{self.name}' is open in login mode, close that window first")
+        else:
+            await self._spawn(playwright)
 
     async def _maybe_restore_passkeys(self):
         # bring a passkey-bound profile back to life on attach, but never touch WebAuthn on a profile that
@@ -1019,6 +1031,8 @@ class Session:
         if not self.restore or self._load_rule:  # tabs would load before anyone can be asked about them
             await asyncio.to_thread(_browser.forget_tabs, self.profile_dir)
         kw = await asyncio.to_thread(self.spawn_options, restore=True)
+        if not self.restore or self._load_rule:
+            kw["url"] = "about:blank"  # instead of Chrome's New Tab page, which nobody asked for
         # headed browsers outlive their launcher; headless ones die with it
         info = await asyncio.to_thread(_browser.spawn, self.profile_dir,
                                        tie_to_parent=self.headless, **kw)
@@ -1971,6 +1985,16 @@ class Session:
         self._sync_pages()
         return {"closed": closed, "pages": len([p for p in self._pages if not p.is_closed()])}
 
+    async def _last_shown(self, pages):
+        """The one of ``pages`` that was brought to the front last, by Chrome's own list, or None."""
+        try:
+            port = int(self._ws.split("//", 1)[1].split("/", 1)[0].rsplit(":", 1)[1])
+            listed = await asyncio.to_thread(_browser._http_json, port, "/json/list")
+            ids = {await self.target_id(page): page for page in pages if _is_web(page)}
+        except Exception:
+            return None
+        return next((ids[t["id"]] for t in listed if t.get("id") in ids), None)
+
     async def _find_front(self):
         """Remember the tab in front (restored sessions do not list it last)."""
         async def visible(page):
@@ -1983,6 +2007,11 @@ class Session:
         if len(pages) < 2:
             return
         states = await asyncio.gather(*(visible(p) for p in pages))
+        if sum(state[0] for state in states) > 1:  # another program may tell every tab that it is in front
+            recent = await self._last_shown(pages)
+            if recent is not None:
+                self._front = recent
+                return
         ranked = sorted(zip(states, range(len(pages))),
                         key=lambda x: (_is_web(pages[x[1]]), x[0][1], x[0][0], x[1]))
         best = ranked[-1]
@@ -2464,12 +2493,13 @@ class Session:
             before, timeout=limit, timeout_note=explicit_idle)
 
     @_retry_on_disconnect(retry=False)
-    async def do(self, steps, *, before=None, raw=False, retype=True):
+    async def do(self, steps, *, before=None, raw=False, retype=True, limit=None):
         """Run steps written one a line (click "Save" => "Saved") and return how far they got and what changed.
         See hutch/steps.py for the language, and its Run.ask for ``before``, which is awaited right before every step
-        that acts and may refuse it. ``raw`` and ``retype`` are fill's, for the ``type`` steps."""
+        that acts and may refuse it. ``raw`` and ``retype`` are fill's, for the ``type`` steps. ``limit`` is how many
+        seconds the whole run may take."""
         with self._with_its_loads():
-            return await _steps.run(self, steps, before=before, raw=raw, retype=retype)
+            return await _steps.run(self, steps, before=before, raw=raw, retype=retype, limit=limit)
 
     async def view(self, target=None):
         """The active tab, or the part of it under a ref, as short text: {url, title, text, whole}."""
@@ -4516,7 +4546,7 @@ class Session:
         {"url": substring}.
 
         Nothing here answers a challenge. A person does that in the window, or in
-        ``hutch headed NAME`` when the browser is headless.
+        ``hutch show NAME`` when the browser is headless.
         """
         from hutch import handoff as _handoff
         check, needed = _handoff.condition(until)
@@ -4544,7 +4574,7 @@ class Session:
             "started": round(started, 3),
             "timeout": timeout,
             "headless": self.headless,
-            "how": (f"hutch headed {self.name}" if self.headless else "the browser window")
+            "how": (f"hutch show {self.name}" if self.headless else "the browser window")
                    + f", then hutch resume {self.name} (or let it notice)",
             "pid": os.getpid(),
         }
@@ -4659,19 +4689,19 @@ class Session:
                 f"({self._blocked['cause']}). A person solves it in the browser, then the session is resumed "
                 "(resume(), await_human, or hutch_handoff)")
         if self.state == SessionState.PAUSED:
-            raise RuntimeError(
+            raise NotReady(
                 f"session '{self.name}' is paused ({self.pause_reason}) "
                 "— resolve the challenge and call resume()")
         if self.state == SessionState.HIBERNATED:
-            raise RuntimeError(f"session '{self.name}' is hibernated — relaunch first")
+            raise NotReady(f"session '{self.name}' is hibernated — relaunch first")
         if self._unheld:
-            raise RuntimeError(f"session '{self.name}' lost the connection that asks before a page loads, so it does "
+            raise NotReady(f"session '{self.name}' lost the connection that asks before a page loads, so it does "
                                "nothing until that is back")
 
     async def intercept(self, pattern, handler):
         """Route matching requests of every tab, including popups from their first request."""
         if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
+            raise NotReady(f"session '{self.name}' not launched")
         await self._context.route(pattern, handler)
         self._intercept_rules.append((pattern, handler))
         await self._raise_net_guard()
@@ -4694,7 +4724,7 @@ class Session:
             server = running.get("proxy") or ""
             host, _, tail = server.rpartition("://")[2].partition(":")
             if host != "127.0.0.1" or not tail.isdigit():
-                raise RuntimeError(f"session '{self.name}' is open without its private-network proxy; "
+                raise NotReady(f"session '{self.name}' is open without its private-network proxy; "
                                    "stop it first")
             port = int(tail)
         if self._net_proxy and (not port or self._net_proxy.port == port):
@@ -4730,7 +4760,7 @@ class Session:
             patchright = self.driver == "patchright"
             if patchright and not self._net_proxy:
                 # patchright cannot route WebSockets, so only the proxy can hold the line for them
-                raise RuntimeError(f"session '{self.name}': the private-network block on patchright needs "
+                raise NotReady(f"session '{self.name}': the private-network block on patchright needs "
                                    "hutch's own proxy, which a session with an upstream proxy or an "
                                    "attached browser cannot use")
             await self._context.route("**/*", self._net_guard.route)

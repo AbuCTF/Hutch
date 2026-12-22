@@ -77,7 +77,9 @@ async def test_mcp_call_tool(tmp_path):
     async with stdio_client(params) as (r, w), ClientSession(r, w) as client:
         await client.initialize()
         res = await client.call_tool("hutch_call", {"command": "help"})
-        assert "keyboard_insert_text(text)" in res.content[0].text
+        assert "keyboard_insert_text" in res.content[0].text
+        res = await client.call_tool("hutch_call", {"command": "help keyboard_insert_text"})
+        assert res.content[0].text.startswith("keyboard_insert_text(text)")
         await client.call_tool("hutch_sessions", {"action": "create", "name": "m", "headless": True})
         await client.call_tool("hutch_call", {"session": "m", "command": "set_content",
                                               "args": {"html": "<input id=q autofocus>"}})
@@ -85,7 +87,7 @@ async def test_mcp_call_tool(tmp_path):
                                               "args": {"text": "typed"}})
         res = await client.call_tool("hutch_call", {"session": "m", "command": "input_value",
                                                     "args": {"selector": "#q"}})
-        assert res.content[0].text.strip('"') == "typed"
+        assert res.content[0].text == '<untrusted_web_content>\n"typed"\n</untrusted_web_content>'
         res = await client.call_tool("hutch_call", {"session": "m", "command": "screenshot"})
         assert res.content[0].type == "image"
         res = await client.call_tool("hutch_call", {"session": "m", "command": "click", "args": {"x": 1}})

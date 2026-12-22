@@ -8,16 +8,21 @@ from . import browser as _browser
 from . import driver as _driver
 from .caido import CaidoClient, CaidoConfig
 from .differ import diff_responses
+from .errors import NotFound, NotReady, UsageError
 from .session import ProxyConfig, Session
 
-_DEFAULT_BASE_DIR = os.environ.get("HUTCH_BASE_DIR") or os.path.expanduser("~/.hutch/profiles")
 _log = logging.getLogger(__name__)
+
+
+def default_base_dir():
+    """Where profiles are kept when nobody says."""
+    return os.environ.get("HUTCH_BASE_DIR") or os.path.expanduser("~/.hutch/profiles")
 
 
 class Pool:
 
     def __init__(self, base_dir=None, max_sessions=5):
-        self.base_dir = base_dir or _DEFAULT_BASE_DIR
+        self.base_dir = base_dir or default_base_dir()
         self.max_sessions = max_sessions
         self._sessions = {}
         self._launching = 0
@@ -33,7 +38,7 @@ class Pool:
             return
         self._pw_context = _driver.async_playwright("playwright")()
         self._playwright = await self._pw_context.start()
-        self._discover_existing()
+        self.discover()
 
     async def _driver_for(self, session):
         """The started driver this session attaches with."""
@@ -70,7 +75,8 @@ class Pool:
     async def __aexit__(self, *exc):
         await self.stop()
 
-    def _discover_existing(self):
+    def discover(self):
+        """Take in the profiles that are on disk and not known yet."""
         if not os.path.isdir(self.base_dir):
             return
         for name in os.listdir(self.base_dir):
@@ -93,7 +99,7 @@ class Pool:
                      humanize=False, nav_timeout=None, restore=False, observe_responses=None,
                      effects="standard", auto_clear=False, chrome_args=None):
         if name in self._sessions:
-            raise ValueError(f"session '{name}' already exists")
+            raise UsageError(f"session '{name}' already exists")
 
         if caido:
             port = caido if isinstance(caido, int) else 8080
@@ -129,9 +135,7 @@ class Pool:
             try:
                 alive_count = sum(1 for s in self._sessions.values() if s.is_alive)
                 if alive_count + self._launching > self.max_sessions:
-                    raise RuntimeError(
-                        f"max {self.max_sessions} simultaneous sessions"
-                    )
+                    raise NotReady(f"{self.max_sessions} sessions are open already, which is the most; close one first")
                 await session.launch(await self._driver_for(session))
             finally:
                 self._launching -= 1
@@ -144,7 +148,7 @@ class Pool:
         browser keeps its mode."""
         session = self._sessions.get(name)
         if not session:
-            raise KeyError(f"no session named '{name}'")
+            raise NotFound(f"no session named '{name}'")
         if launch and not session.is_alive:
             if headless is not None and session.launcher == "native" and not _browser.status(session.profile_dir):
                 session.headless = headless
@@ -152,7 +156,7 @@ class Pool:
             try:
                 alive_count = sum(1 for s in self._sessions.values() if s.is_alive)
                 if alive_count + self._launching > self.max_sessions:
-                    raise RuntimeError(f"max {self.max_sessions} simultaneous sessions")
+                    raise NotReady(f"{self.max_sessions} sessions are open already, which is the most; close one first")
                 await session.launch(await self._driver_for(session))
             finally:
                 self._launching -= 1
@@ -166,14 +170,14 @@ class Pool:
         if name in self._sessions:
             session = self._sessions[name]
             if session.endpoint != str(target):
-                raise ValueError(f"session '{name}' already exists")
+                raise UsageError(f"session '{name}' already exists")
             return await self.get(name, launch=True)
         return await self.create(name, endpoint=str(target))
 
     def clone(self, src, dst):
         source = self._sessions.get(src)
         if not source:
-            raise KeyError(f"no session named '{src}'")
+            raise NotFound(f"no session named '{src}'")
         if dst in self._sessions:
             raise ValueError(f"session '{dst}' already exists")
         if source.is_alive:
@@ -194,7 +198,7 @@ class Pool:
     async def destroy(self, name):
         session = self._sessions.pop(name, None)
         if not session:
-            raise KeyError(f"no session named '{name}'")
+            raise NotFound(f"no session named '{name}'")
         await session.close()
         if session.launcher != "external" and _browser.status(session.profile_dir):
             await _browser.stop(session.profile_dir)
