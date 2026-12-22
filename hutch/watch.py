@@ -170,6 +170,9 @@ class View:
         async with self._turn:
             self._asked = self._checked(width, height, scale)
             await self._fit()
+            if self._casting:  # a page that rests often sends no picture of its new size
+                await self._cast(False)
+                await self._cast(True)
 
     async def _quietly(self, work):
         try:

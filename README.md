@@ -182,6 +182,23 @@ text a person would read, with a ref on what can be used; a long list loses its 
 and the page's undo alone; it does nothing unless the words are there exactly once. `press Enter` is a key, `press
 "Enter"` an element of that name. From Python it is `await session.do(steps)`, from a shell `hutch call <name> do '<steps>'`.
 
+`click "Delete" in "INV-12"` picks the one of many that shares a row, a card or a section with those words.
+
+**A job done once runs again without a model.** `save_route new-invoice` keeps the steps an agent has just carried out,
+with elements by name instead of by ref and a `{word}` in place of everything it typed:
+
+```
+open https://app.example/invoices
+click link "New invoice"
+type textbox "Customer" "{customer}"
+click button "Save" => "Invoice saved"
+```
+
+`route new-invoice customer="Nord"` is then one more step, for an agent or from a shell. When the page has changed it
+stops, says which step failed and what is there now, and the agent does that one step, goes on with `from=3` and puts
+the route right with `change_route`. A route never leaves the sites it was made on, asks `before` like any other step,
+and is a small text file in the profile. An agent hears of a site's routes when it opens that site.
+
 A program that drives Hutch can be asked before each step: `session.do(steps, before=callback)` awaits
 `callback(step, element)` right before the step acts, with the element's role, name, link, frame and the button a form
 would be sent with, and stops when the answer is not True, or when the page changed in the meantime.

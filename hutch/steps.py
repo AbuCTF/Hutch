@@ -19,8 +19,11 @@ import re
 import time
 
 from . import reader
+from . import routes as _routes
+from .errors import NotFound, UsageError
 
-HELP = '''One step a line. TARGET is a ref (e12), a ref with its name (e12 "Save") or a name alone ("Save", button "Save").
+HELP = '''One step a line. TARGET is a ref (e12), a ref with its name (e12 "Save") or a name alone ("Save", button "Save",
+"Delete" in "words of its row, card or section").
 open URL | back | forward | reload
 look | look TARGET | look 40-200 (lines of a long page)
 find "words"   the lines of the page that hold them, with refs
@@ -34,7 +37,8 @@ drag TARGET to TARGET | upload TARGET "/path"
 wait "text" [seconds] | wait gone "text"
 dialog accept ["text"]   goes before the step that opens the dialog; confirm and prompt are dismissed otherwise
 tab | tab 1 | tab close
-Any step can end in => "text": it must then show within 10 s.'''
+Any step can end in => "text": it must then show within 10 s.
+route NAME word="value"   runs a job kept with save_route'''
 
 STEPS_MAX = 40
 FIND_WAIT = 5.0       # s a step waits for the element it names
@@ -190,18 +194,27 @@ class StepError(Exception):
     """Written for the agent: why a step was not done."""
 
 
+def _quote(text):
+    return json.dumps(text, ensure_ascii=False)
+
+
 class Target:
-    def __init__(self, ref=None, name=None, role=None):
-        self.ref, self.name, self.role = ref, name, role
+    def __init__(self, ref=None, name=None, role=None, beside=None):
+        self.ref, self.name, self.role, self.beside = ref, name, role, beside
 
     def __str__(self):
-        return " ".join(filter(None, (self.ref, self.role, self.name and json.dumps(self.name, ensure_ascii=False))))
+        said = [self.ref, self.role, self.name and _quote(self.name), self.beside and "in " + _quote(self.beside)]
+        return " ".join(filter(None, said))
 
 
 class Step:
     def __init__(self, line, verb, target=None, args=(), to=None, expect=None):
         self.line, self.verb, self.target, self.args, self.to, self.expect = line, verb, target, list(args), to, expect
         self.index = 0
+        self.route, self.number = None, 0   # the saved route it comes from, and which of its steps it is
+
+    def where(self):
+        return f"step {self.number} of the route {self.route['name']}" if self.route else f"line {self.index + 1}"
 
     def told(self):
         """The step for whoever approves it: without the text it types, which can be a password."""
@@ -244,12 +257,17 @@ def _target(tokens, texts_after=0):
         tokens.pop(0)
         name = tokens.pop(0)[1] if tokens and tokens[0][0] == "text" and quoted > texts_after else None
         return Target(ref=value, name=name)
+    role = None
     if kind == "word" and len(tokens) > 1 and tokens[1][0] == "text":
-        tokens.pop(0)
-        return Target(role=value.lower(), name=tokens.pop(0)[1])
+        role = tokens.pop(0)[1].lower()
+        kind, value = tokens[0]
     if kind == "text":
         tokens.pop(0)
-        return Target(name=value)
+        beside = None
+        if len(tokens) > 1 and tokens[0][0] == "word" and tokens[0][1].lower() == "in" and tokens[1][0] == "text":
+            beside = tokens[1][1]
+            del tokens[:2]
+        return Target(name=value, role=role, beside=beside)
     raise StepError(f'{value!r} is neither a ref like e12 nor a name in quotes')
 
 
@@ -261,10 +279,10 @@ def _is_element(tokens):
     kind, value = tokens[-1]
     if kind == "word":
         return bool(_REF.match(value))
-    return bool(value.strip()) and sum(kind == "text" for kind, _ in tokens) == 1
+    return bool(value.strip()) and (sum(kind == "text" for kind, _ in tokens) == 1 or tokens[-2] == ("word", "in"))
 
 
-def parse(text):
+def parse(text, most=STEPS_MAX):
     """The steps of a run. Raises StepError for the first line that makes no sense, before anything is done."""
     steps = []
     for line in text.splitlines():
@@ -277,8 +295,33 @@ def parse(text):
             raise StepError(f"line {len(steps) + 1} ({line[:120]}): {exc}. Nothing was done.") from None
     if not steps:
         raise StepError(f"there is no step. Nothing was done.\n{HELP}")
-    if len(steps) > STEPS_MAX:
-        raise StepError(f"at most {STEPS_MAX} steps in one call. Nothing was done.")
+    if len(steps) > most:
+        raise StepError(f"at most {most} steps in one call. Nothing was done.")
+    return steps
+
+
+def prepare(profile_dir, text):
+    """The steps of a run, with those of a saved route in the place of the line that calls it."""
+    lines, origins = [], []
+    for line in map(str.strip, text.splitlines()):
+        if line.split(None, 1)[:1] in (["route"], ["Route"]):
+            try:
+                name, first, given = _routes.call(line)
+                route = _routes.load(profile_dir, name)
+                kept = _routes.filled(route, given)
+            except (UsageError, NotFound) as exc:
+                raise StepError(f"{exc}. Nothing was done.") from None
+            if first > len(kept):
+                raise StepError(f"the route {name} has {len(kept)} steps. Nothing was done.")
+            lines += kept[first - 1:]
+            origins += [(route, number) for number in range(first, len(kept) + 1)]
+        elif line and not line.startswith("#"):
+            lines.append(line)
+            origins.append((None, 0))
+    own = sum(route is None for route, _ in origins)
+    steps = parse("\n".join(lines), len(lines) if own <= STEPS_MAX else STEPS_MAX)
+    for i, (step, (step.route, step.number)) in enumerate(zip(steps, origins)):
+        step.index = i
     return steps
 
 
@@ -419,6 +462,7 @@ class Run:
         self._page = None     # the last snapshot's lines, until a step may have changed them
         self._raw = None
         self._typed = []
+        self._used = []       # snapshots in which this step found its elements
 
     # --- the page ---
 
@@ -449,6 +493,12 @@ class Run:
 
     async def resolve(self, target, wait=FIND_WAIT):
         """The node a target means. Waits for one that is not there yet."""
+        node = await self._resolve(target, wait)
+        seen = self.s._seen.get(self.s._active_page())
+        self._used += [raw for raw in (self._raw and self._raw[2], seen and seen[1]) if raw]
+        return node
+
+    async def _resolve(self, target, wait):
         if target.name is None and self.before is None:
             if await self.s.missing_refs([target.ref]):
                 raise StepError(f"{target.ref} is no longer on the page")
@@ -469,12 +519,18 @@ class Run:
                     return reader.Node("element", "", target.ref)
                 raise StepError(f"{target.ref} is no longer on the page")
             found = reader.match(page, target.name, target.role)
+            if target.beside and found:
+                alike, found = found, reader.beside(self._raw[2], page, found, target.beside)
+                if not found and self.now() >= deadline:
+                    raise StepError(f"none of the {len(alike)} elements that match {reader.describe(alike[0]).split(' ', 1)[1]} "
+                                    f"is with {_quote(target.beside)}, or it is with more than one of them")
             if len(found) == 1:
                 return found[0]
             if len(found) > 1:
                 shown = "\n".join("  " + reader.describe(n) for n in found[:8])
                 more = f"\n  … {len(found) - 8} more" if len(found) > 8 else ""
-                raise StepError(f"{len(found)} elements match {target}, use a ref:\n{shown}{more}")
+                raise StepError(f"{len(found)} elements match {target}, use a ref"
+                                + ("" if target.beside else ' or add in "words next to it"') + f":\n{shown}{more}")
             if self.now() >= deadline:
                 near, count = reader.find(page, target.name, 5)
                 close = [] if count else reader.near(page, target.name)
@@ -503,6 +559,12 @@ class Run:
         shown_before = step.expect is not None and self._page is not None and reader.find(self._page, step.expect, 1)[1]
         if step.verb not in _READS:
             self.acted = True
+        note = {"step": step, "url": tab.url if tab else "", "pages": self._used}
+        self._used = []
+        if step.route and step.verb != "open" and step.route["hosts"] and _routes.host_of(note["url"]) not in step.route["hosts"]:
+            raise StepError(f"this route was never on {_routes.host_of(note['url']) or 'this page'}, only on "
+                            + ", ".join(step.route["hosts"]))
+        note["pages"] = self._used
         settle = await getattr(self, f"_{step.verb}")(step)
         if step.verb not in _READS | _QUIET:
             self._page = None
@@ -517,6 +579,9 @@ class Run:
             tab = self.s._active_page()
             if tab is not None:
                 await self.s._quick_settle(tab, "networkidle", before, stirred, idle)
+        if step.verb not in ("look", "find"):
+            tab = self.s._active_page()
+            self.s._journal.append({**note, "after": tab.url if tab else ""})
 
     async def _ref(self, step, does="", target=None):
         """The ref a step may act on, once ``before`` agreed."""
@@ -1062,27 +1127,27 @@ async def _steps(session, r, steps, limit):
                 why = "the browser was closed"
             elif isinstance(exc, asyncio.TimeoutError) and r.now() >= deadline:
                 why = f"the {limit:.0f} s for one run were over; go on from this line in a new one"
-            error = f"line {i + 1} ({step.line[:120]}) was not done: {why}"
+            error = f"{step.where()} ({step.line[:120]}) was not done: {why}"
             break
         done += 1
         refused = [e for e in session.events.since(seq, {"dialog"})
                    if e["kind"] in ("confirm", "prompt") and e["handled"] == "dismissed"]
         r.dismissals -= len(refused)
         if refused and r.dismissals < 0:
-            error = (f"line {i + 1} opened a {refused[-1]['kind']} dialog, which was dismissed"
+            error = (f"{step.where()} opened a {refused[-1]['kind']} dialog, which was dismissed"
                      + (" by whoever answers for this session" if refused[-1].get("by") == "caller"
                         else ". To accept it, write the line dialog accept before that step"))
             break
         await session._loads_over()
         if session.events.since(seq, {"hold_lost"}):
-            error = f"line {i + 1}: the connection that asks before a page loads was lost, so nothing more was done"
+            error = f"{step.where()}: the connection that asks before a page loads was lost, so nothing more was done"
             break
         if session._context is None:
-            error = f"line {i + 1}: the browser was closed"
+            error = f"{step.where()}: the browser was closed"
             break
         closed = [e for e in session.events.since(seq, {"load_refused"}) if e["agent"]]
         if closed:
-            error = f"line {i + 1} would have opened {closed[-1]['url'][:200]}, which was refused: {closed[-1]['reason']}"
+            error = f"{step.where()} would have opened {closed[-1]['url'][:200]}, which was refused: {closed[-1]['reason']}"
             break
     return done, error
 
@@ -1094,9 +1159,7 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None):
     page or its changes when a step may have changed it."""
     if before is not None and not callable(before):
         raise ValueError("before must be an async function")
-    steps = parse(text)
-    for i, step in enumerate(steps):
-        step.index = i
+    steps = prepare(session.profile_dir, text)
     session._require_active()
     session._last_activity = time.time()
     r = Run(session, before, raw, retype)
@@ -1127,10 +1190,13 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None):
     now = session._active_page()
     new = now is not tab or r.whole or error or (now and not {f.url for f in now.frames} <= frames)
     looking = asyncio.create_task(session.blocking_challenge()) if r.acted and new and not session.auto_clear else None
+    seen = session._seen.get(now) if now else None
     try:
         shown = await r.show() if r.acted else ""
     finally:
         held = await looking if looking else None
+    if done and session._journal and session._journal[-1]["step"] is steps[done - 1] and shown:
+        session._journal[-1]["outcome"] = (seen and seen[1], r._raw[2])
     if held:
         notes.append(f"a check for people holds this page ({held})")
     tab = session._active_page()
@@ -1147,4 +1213,24 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None):
         notes += [f"page error: {e.message[:200]}" for e in session.context.errors.since(cursor)[:2]]
     return session.redact({
         "ok": error is None, "done": done, "steps": len(steps), "error": error, "url": tab.url if tab else "",
-        "title": title, "said": r.said, "page": shown, "notes": notes, "since": started})
+        "title": title, "said": r.said, "page": shown, "notes": notes, "since": started,
+        "routes": _hints(session, steps[done] if error and done < len(steps) else None, tab)})
+
+
+def _hints(session, failed, tab):
+    """What the agent should know about saved routes: how to go on from one that stopped, and which there are for a site
+    it comes to."""
+    host = _routes.host_of(tab.url) if tab else ""
+    if failed is not None and failed.route:
+        route, number = failed.route, failed.number
+        words = _routes.usage(route).split(" ", 2)
+        on = " ".join([*words[:2], f"from={number + 1}", *words[2:]])
+        return [f"Do step {number} of the route in another way" + (f", go on with {on}" if number < len(route["steps"]) else "")
+                + f" and put it right with change_route {json.dumps({'name': route['name'], 'step': number, 'to': '…'}, ensure_ascii=False)}"]
+    if not host or host in session._routes_told:
+        return []
+    session._routes_told.add(host)
+    known = [r for r in map(functools.partial(_routes.load, session.profile_dir), _routes.names(session.profile_dir))
+             if host in r["hosts"]]
+    return [f"saved for this site: {_routes.usage(r)}" + (f"  {r['about']}" if r["about"] else "") for r in known[:5]] + (
+        [f"and {len(known) - 5} more, see routes"] if len(known) > 5 else [])

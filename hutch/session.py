@@ -26,13 +26,14 @@ from . import human as _human
 from . import pipe as _pipe
 from . import config as _config
 from . import reader as _reader
+from . import routes as _routes
 from . import secrets as _secrets
 from . import snapshot as _snapshot
 from . import solver as _solver
 from . import steps as _steps
 from . import watch as _watch
 from .context import Context, Snapshot
-from .errors import NotReady
+from .errors import NotReady, UsageError
 from .events import EventLog
 from .response_hook import ResponseHook
 
@@ -833,6 +834,8 @@ class Session:
         self._load_askers = set()
         self._load_drop = 0.0     # until when a load is refused because the step that caused it was stopped
         self._views = set()       # live views, see watch()
+        self._journal = deque(maxlen=80)  # the steps that were carried out, for save_route()
+        self._routes_told = set()  # hosts whose saved routes the agent has heard of
         self._ws = None           # the browser's DevTools address
         self._read_at = weakref.WeakKeyDictionary()  # page: when hutch_do last read it, by the page's own clock
         self._documents = weakref.WeakKeyDictionary()  # page: {the driver's name of a document: the page's own}
@@ -2580,6 +2583,53 @@ class Session:
         seconds the whole run may take."""
         with self._with_its_loads():
             return await _steps.run(self, steps, before=before, raw=raw, retype=retype, limit=limit)
+
+    async def save_route(self, name, about="", steps=None, last=None):
+        """Keep a job that was just done as a route, which ``route NAME word="value"`` in do() runs again without a model.
+
+        Takes the steps since the last ``open``, or the ``last`` so many, with elements by name and a {word} in place of
+        everything that was typed. Or give the ``steps`` yourself, one a line. Returns the route: read it through."""
+        if steps is None:
+            done = list(self._journal)
+            if last is None:
+                opened = [i for i, note in enumerate(done) if note["step"].verb == "open"]
+                done = done[opened[-1]:] if opened else done
+            else:
+                done = done[-int(last):]
+            if not done:
+                raise UsageError("nothing was done with do() yet that could be kept")
+            written, hosts = _routes.compose(done)
+        else:
+            written = [line.strip() for line in str(steps).splitlines() if line.strip()]
+            page = self._active_page()
+            hosts = [_routes.host_of(line.split()[1]) for line in written if line.startswith("open ")] + [
+                _routes.host_of(page.url) if page else ""]
+            bare = [str(t) for line in written for s in _steps.parse(line) for t in (s.target, s.to) if t and t.ref]
+            if bare:
+                raise UsageError(f"{bare[0]} is a ref, which is gone by the next visit; name the element instead")
+        route = _routes.store(self.profile_dir, name, about, list(dict.fromkeys(filter(None, hosts))), written)
+        return {**route, "run": _routes.usage(route)}
+
+    def routes(self, name=None):
+        """The saved routes of this profile, or one with its steps."""
+        if name:
+            route = _routes.load(self.profile_dir, name)
+            return {**route, "run": _routes.usage(route)}
+        return [{"run": _routes.usage(r), "about": r["about"], "hosts": r["hosts"], "steps": len(r["steps"])}
+                for r in map(functools.partial(_routes.load, self.profile_dir), _routes.names(self.profile_dir))]
+
+    def change_route(self, name, step, to):
+        """Put another step, or several lines, in the place of one step of a route; an empty ``to`` takes it out."""
+        route = _routes.load(self.profile_dir, name)
+        if not 1 <= int(step) <= len(route["steps"]):
+            raise UsageError(f"the route {name} has steps 1 to {len(route['steps'])}")
+        route["steps"][int(step) - 1:int(step)] = [line.strip() for line in str(to).splitlines() if line.strip()]
+        kept = _routes.store(self.profile_dir, name, route["about"], route["hosts"], route["steps"])
+        return {**kept, "run": _routes.usage(kept)}
+
+    def delete_route(self, name):
+        """Forget a saved route."""
+        _routes.delete(self.profile_dir, name)
 
     async def view(self, target=None):
         """The active tab, or the part of it under a ref, as short text: {url, title, text, whole}."""

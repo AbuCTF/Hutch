@@ -187,7 +187,7 @@ def _do_text(result):
     body = [f"{result['url']} — {result['title']}", *result["said"]]
     if result["page"]:
         body.append(result["page"])
-    return "\n".join([head, _untrusted("\n".join(body + result["notes"]))])
+    return "\n".join([head, *result.get("routes", ()), _untrusted("\n".join(body + result["notes"]))])
 
 
 def create_mcp_server(tools=None):

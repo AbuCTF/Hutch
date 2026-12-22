@@ -375,6 +375,84 @@ def match(page, name, role=None):
     return []
 
 
+def beside(snapshot, page, nodes, text):
+    """Those of ``nodes`` that ``text`` is next to: in a row, a card or a section with it that holds no other of them,
+    or under a heading with it."""
+    refs, wanted = {n.ref for n in nodes}, " ".join(text.split()).casefold()
+    root = tree(snapshot)
+    for same in (lambda t: t == wanted, lambda t: re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", t), lambda t: wanted in t):
+        found = set()
+
+        def walk(node):
+            if node.ref in refs:
+                return False, {node.ref}
+            told = any(same(" ".join(t.split()).casefold()) for t in (node.name, node.text) if t)
+            inside = set()
+            for kid in node.kids:
+                kid_told, kid_inside = walk(kid)
+                told, inside = told or kid_told, inside | kid_inside
+            if told and len(inside) == 1:
+                found.update(inside)
+            return told, inside
+
+        walk(root)
+        if not found:
+            under = None
+            for line in page:
+                if line.role == "heading":
+                    under = line
+                if under and same(" ".join(under.text.strip("# ").split()).casefold()):
+                    found |= {n.ref for n in line.refs if n.ref in refs}
+        if found:
+            return [n for n in nodes if n.ref in found]
+    return []
+
+
+def named(snapshot, ref):
+    """(role, name, what it is next to or None) that means this element and no other on the page, or None."""
+    page = lines(snapshot)
+    node = next((n for n in controls(page) if n.ref == ref), None)
+    name = " ".join(label(node).split()) if node else ""
+    if not name:
+        return None
+    if len(name) > 80:
+        name = name[:80].rsplit(" ", 1)[0]
+    role = node.role if node.role in INTERACTIVE or not node.usable else "clickable"
+    alike = match(page, name, role)
+    if [n.ref for n in alike] == [ref]:
+        return role, name, None
+    refs = {n.ref for n in alike}
+
+    def around(node):
+        """The largest part of the page that holds this element and none like it: (the elements in it, that part)."""
+        if node.ref in refs:
+            return {node.ref}, node if node.ref == ref else None
+        inside, best = set(), None
+        for kid in node.kids:
+            kid_inside, kid_best = around(kid)
+            inside, best = inside | kid_inside, best or kid_best
+        return inside, node if inside == {ref} else best
+
+    def texts(node):
+        if node.ref != ref:
+            yield from filter(None, (" ".join(node.name.split()), " ".join(node.text.split())))
+            for kid in node.kids:
+                yield from texts(kid)
+
+    heading = None
+    for line in page:
+        heading = line.text.strip("# ") if line.role == "heading" else heading
+        if any(n.ref == ref for n in line.refs):
+            break
+    _, box = around(tree(snapshot))
+    said = list(dict.fromkeys(texts(box) if box else ()))
+    # the texts of the row's cells rather than the row's own name, which holds all of them
+    for text in [t for t in said if 1 < len(t) <= 60 and name not in t][:15] + [heading]:
+        if text and [n.ref for n in beside(snapshot, page, alike, text)] == [ref]:
+            return role, name, text
+    return None
+
+
 def near(page, name, most=3):
     """The controls whose names come closest to one that nothing has."""
     wanted, scored = " ".join(name.split()).casefold(), []

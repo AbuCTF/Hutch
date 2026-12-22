@@ -24,6 +24,7 @@ _CALLABLES = {"before", "resolver"}
 GROUPS = {
     "pages": "do view find goto go_back go_forward reload pages new_page switch_page close_page close_other_tabs use_tab "
              "release_tab bring_to_front page_state content set_content status",
+    "saved routes": "save_route routes change_route delete_route",
     "acting": "click dblclick right_click tap hover focus fill type type_text press check uncheck set_checked select_option "
               "set_input_files set_files scroll drag drag_and_drop dispatch_event locator_click locator_fill expect_popup "
               "expect_download",
