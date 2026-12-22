@@ -26,8 +26,9 @@ look | look TARGET | look 40-200 (lines of a long page)
 find "words"   the lines of the page that hold them, with refs
 click TARGET | doubleclick TARGET | rightclick TARGET | hover TARGET
 type TARGET "text" [enter]   replaces the field's text; dates as 2027-03-01
+replace TARGET "old words" "new words"   changes only that part of the field's text
 select TARGET "option" | check TARGET | uncheck TARGET
-press Enter | press TARGET Control+a
+press Enter | press TARGET Control+a   (a key has no quotes)
 scroll [up] [2] | scroll until "text"
 drag TARGET to TARGET | upload TARGET "/path"
 wait "text" [seconds] | wait gone "text"
@@ -43,13 +44,86 @@ _TOKEN = re.compile(r'\s*(?:"((?:[^"\\]|\\.)*)"|(=>)|(\S+))')
 _REF = re.compile(r"^(?:f\d+)?e\d+$")
 _RANGE = re.compile(r"^(\d+)-(\d+)$")
 _VERBS = frozenset({"open", "back", "forward", "reload", "look", "find", "click", "doubleclick", "rightclick", "hover",
-                    "type", "select", "check", "uncheck", "press", "scroll", "drag", "upload", "wait", "dialog", "tab"})
+                    "type", "replace", "select", "check", "uncheck", "press", "scroll", "drag", "upload", "wait", "dialog", "tab"})
+_ALSO = {"set": "type", "key": "press", "toggle": "check"}   # understood as well, for agents that know them from programs
 _READS = frozenset({"look", "find", "dialog"})
-_QUIET = frozenset({"type"})   # leaves names and refs as they were
+_QUIET = frozenset({"type", "replace"})   # leaves names and refs as they were
 
 _KIND_JS = """e => ({tag: e.tagName, type: (e.type || '').toLowerCase(),
     suggests: e.getAttribute('role') === 'combobox' || e.type === 'search' || !!e.getAttribute('aria-autocomplete')
         || !!e.getAttribute('list') || e.getAttribute('role') === 'searchbox'})"""
+# Changes the one place where ``old`` stands. Everything up to the change happens without a pause for the page, apart
+# from a moment in which an editor learns what is marked, and is checked again after it.
+_REPLACE_JS = r"""async (e, [old, next]) => {
+    const plain = n => n.matches('textarea, input') || n.isContentEditable;
+    if (!plain(e)) {
+        const inside = [...e.querySelectorAll('textarea, input, [contenteditable=""], [contenteditable=true]')];
+        if (inside.length !== 1) return {no: 'it is not a field with text'};
+        e = inside[0];
+    }
+    const box = 'value' in e, sleep = ms => new Promise(done => setTimeout(done, ms));
+    if (e.type === 'password') return {no: 'a password is typed whole, with type'};
+    if (box && (e.readOnly || e.disabled || /^(checkbox|radio|file|button|submit|range|color|date|time|month|week|datetime-local)$/.test(e.type)))
+        return {no: 'its text can\'t be changed'};
+    const read = () => {
+        if (box) return {text: e.value.replace(/\u00a0/g, ' ')};
+        const at = [], block = n => { while (n !== e && getComputedStyle(n).display.startsWith('inline')) n = n.parentElement; return n; };
+        let text = '', last = null;
+        const put = (c, n, i) => { text += c; at.push([n, i]); };
+        const walk = document.createTreeWalker(e, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+        for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+            if (n.nodeType === 1) { if (n.tagName === 'BR') put('\n'); continue; }
+            const p = n.parentElement;
+            if (!p.isContentEditable || (p.checkVisibility && !p.checkVisibility())) { put('\ufffc'); continue; }
+            const own = block(p), keep = /pre|break-spaces/.test(getComputedStyle(p).whiteSpace);
+            if (last && own !== last) put('\n');
+            last = own;
+            for (let i = 0; i < n.data.length; i++) {
+                const c = n.data[i];
+                if (keep ? c === '\u00a0' : /\s/.test(c)) { if (keep || c === '\u00a0' || !/\s$/.test(text)) put(' ', n, i); }
+                else put(c, n, i);
+            }
+        }
+        return {text, at};
+    };
+    const word = c => !!c && /[\p{L}\p{N}\p{M}_]/u.test(c), last = s => [...s.slice(-2)].pop(), first = s => String.fromCodePoint(s.codePointAt(0));
+    old = old.replace(/\u00a0/g, ' ');
+    const places = text => {
+        const whole = []; let any = 0;
+        for (let i = text.indexOf(old); i >= 0; i = text.indexOf(old, i + 1)) {
+            any++;
+            const before = text.slice(0, i), after = text.slice(i + old.length);
+            if (!(before && word(last(before)) && word(first(old))) && !(after && word(first(after)) && word(last(old)))) whole.push(i);
+        }
+        return [whole, any];
+    };
+    const was = read(), [whole, any] = places(was.text);
+    if (whole.length !== 1) return {no: whole.length ? `OLD is in it ${whole.length} times; give more of the words around it`
+        : any ? 'OLD is in it only as a part of longer words' : 'OLD is not in it'};
+    const from = whole[0], to = from + old.length, wanted = was.text.slice(0, from) + next + was.text.slice(to);
+    const root = e.getRootNode(), marked = () => root.getSelection ? root.getSelection() : getSelection();
+    const mark = now => {
+        e.focus();
+        if (box) {
+            try { e.setSelectionRange(from, to); return true; } catch { e.select(); return false; }  // an e-mail address, say
+        }
+        const range = document.createRange(), [a, i] = now.at[from], [b, j] = now.at[to - 1];
+        range.setStart(a, i); range.setEnd(b, j + 1);
+        const s = marked(); s.removeAllRanges(); s.addRange(range);
+        return true;
+    };
+    let part = mark(was);
+    await sleep(box ? 0 : 40);
+    const now = read();
+    if (now.text !== was.text || root.activeElement !== e && !e.contains(root.activeElement)) return {no: 'the page changed it at the same moment'};
+    part = mark(now);
+    const write = part ? next : e.value.slice(0, from) + next + e.value.slice(to);
+    document.execCommand(write ? 'insertText' : 'delete', false, write);
+    await sleep(100);
+    const solid = t => t.replace(/\s/g, ''), holds = read().text;
+    if (solid(holds) === solid(was.text) && solid(wanted) !== solid(was.text)) return {no: 'the page did not take the change'};
+    return {kept: solid(holds) === solid(wanted)};
+}"""
 _COVER_JS = r"""e => {
     const r = e.getBoundingClientRect();
     const top = e.getRootNode().elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
@@ -134,10 +208,12 @@ class Step:
         line, args = self.line, list(self.args)
         if self.verb == "type":
             line, args = f'type {self.target} "…"' + (" enter" if self.args[1] else ""), []
+        elif self.verb == "replace":
+            line, args = f'replace {self.target} "…" "…"', []
         elif self.verb == "dialog" and self.args[1] is not None:
             line, args = 'dialog accept "…"', self.args[:1]
         return {"index": self.index, "line": line, "verb": self.verb, "args": args,
-                "types": self.verb == "type" or (self.verb == "dialog" and self.args[1] is not None),
+                "types": self.verb in ("type", "replace") or (self.verb == "dialog" and self.args[1] is not None),
                 "enter": self.verb == "type" and self.args[1], "expect": self.expect}
 
 
@@ -177,6 +253,17 @@ def _target(tokens, texts_after=0):
     raise StepError(f'{value!r} is neither a ref like e12 nor a name in quotes')
 
 
+def _is_element(tokens):
+    """Whether what ``press`` was given is an element to click: a key has no quotes. After an element's name a key in
+    quotes is understood too, and so is one that no element can be called, such as " "."""
+    if not tokens:
+        return False
+    kind, value = tokens[-1]
+    if kind == "word":
+        return bool(_REF.match(value))
+    return bool(value.strip()) and sum(kind == "text" for kind, _ in tokens) == 1
+
+
 def parse(text):
     """The steps of a run. Raises StepError for the first line that makes no sense, before anything is done."""
     steps = []
@@ -197,11 +284,12 @@ def parse(text):
 
 def _parse(line):
     tokens = _tokens(line)
-    kind, verb = tokens.pop(0)
-    verb = verb.lower()
+    kind, said = tokens.pop(0)
+    said = said.lower()
+    verb = _ALSO.get(said, said)
     if kind != "word" or verb not in _VERBS:
-        near = difflib.get_close_matches(verb, _VERBS, 2)
-        raise StepError(f"{verb[:40]!r} is not a step, " + (f"there is {' and '.join(near)}" if near else
+        near = difflib.get_close_matches(said, _VERBS, 2)
+        raise StepError(f"{said[:40]!r} is not a step, " + (f"there is {' and '.join(near)}" if near else
                                                             f"the steps are {', '.join(sorted(_VERBS))}"))
     expect = None
     if ("arrow", "=>") in tokens:
@@ -210,6 +298,13 @@ def _parse(line):
         if len(rest) != 1 or rest[0][0] != "text":
             raise StepError('=> takes one text in quotes')
         expect, tokens = rest[0][1], tokens[:at]
+    if said == "toggle":
+        state = tokens.pop()[1].lower() if tokens else ""
+        if state not in ("on", "off"):
+            raise StepError("toggle takes an element and then on or off")
+        verb = "check" if state == "on" else "uncheck"
+    elif said == "press" and _is_element(tokens):
+        verb = "click"
     step = Step(line, verb, expect=expect)
 
     def texts(least, most=None):
@@ -245,6 +340,11 @@ def _parse(line):
             tokens.pop()
         step.target = _target(tokens, 1)
         step.args = [texts(1)[0], enter]
+    elif verb == "replace":
+        step.target = _target(tokens, 2)
+        step.args = texts(2)
+        if not step.args[0].strip() or "\n" in step.args[0]:
+            raise StepError("replace takes the words to change, all of one line, and then the new ones")
     elif verb == "select":
         step.target = _target(tokens, 1)
         step.args = texts(1)
@@ -569,7 +669,12 @@ class Run:
     async def _click(self, step):
         tab = self.s._require_page()
         self.s._guard_action_host(tab)
-        node = await self.resolve(step.target)
+        try:
+            node = await self.resolve(step.target)
+        except StepError as exc:
+            if step.line[:5].lower() == "press":
+                raise StepError(f"{exc}\n(a key is written without quotes, such as press Enter)") from None
+            raise
         self.s._file_chooser = None
         await self._press_it(step, tab, node)
         return _CLICKED
@@ -649,6 +754,20 @@ class Run:
             self._page = None
             return _CLICKED
         return _SUGGESTS if kind["suggests"] else _TYPED
+
+    async def _replace(self, step):
+        """Changes a part of a field's text the way a person does it: marks it and writes over it, so that everything
+        around it keeps its format and the page's own undo works."""
+        ref = await self._ref(step)
+        tab = self.s._require_page()
+        old, new = step.args
+        await self.s._fillable_gate(tab, self.s._at(ref), ref)
+        r = await self.s._on(tab, self.s._at(ref), _REPLACE_JS, [old, new if self.raw else self.s._secret(new, tab)])
+        if r.get("no"):
+            raise StepError(r["no"].replace("OLD", json.dumps(old, ensure_ascii=False)) + ", so nothing was changed")
+        if not r["kept"]:
+            self.said.append(f"note: {step.target} holds something else than expected after the change; look at it")
+        return _TYPED
 
     async def _keep_typed(self):
         """A page can clear a field a moment after it was filled. Looks at every field typed into since the last look

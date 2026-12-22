@@ -39,6 +39,15 @@ _PAGES = {
     "/chat": """<input aria-label=Message id=m><button onclick="log.textContent += '[' + m.value + ']'; m.value = ''">Send</button>
         <p id=log></p><script>let once = 0; m.oninput = () => { if (!once++) setTimeout(() => m.value = '', 60) }</script>""",
     "/part": "<main aria-label=Main><button>In</button></main><button onclick=\"document.title='out'\">Out</button>",
+    "/letter": """<div contenteditable id=body role=textbox aria-label=Letter><p>Dear <b>Mira Vogt</b>, the cat&nbsp;sat
+        on the mat.</p><p>The category is <i>open</i>. See you on Monday,<br>and on Monday again.</p></div>
+        <label>Notes <textarea id=notes>one two\nthree one-two</textarea></label>
+        <label>Mail <input id=mail type=email value="mira@old.example"></label>
+        <label>Pass <input id=pass type=password value="open door"></label> <label>Fixed <input value="a b" readonly></label>
+        <label>Tame <input id=tame value="ten men"></label> <script>tame.oninput = () => { tame.value = 'ten men' };
+        window.inputs = []; addEventListener('input', e => inputs.push([e.target.id, e.inputType, e.isTrusted]))</script>""",
+    "/keys": """<title>none</title><button onclick="document.title='clicked'">Enter</button> <label><input type=checkbox id=c> News</label>
+        <label>Title <input id=t></label><script>addEventListener('keydown', e => document.title = 'key ' + e.key)</script>""",
     "/swap": "<div id=x><button onclick=\"x.innerHTML = '<button>Other</button>'\">First</button></div>",
 }
 
@@ -63,10 +72,24 @@ def test_lines_are_read():
     assert _one('wait gone "Loading" 20').args == ["Loading", 20.0, True]
     assert _one("look 40-200").args == [40, 200]
     assert _one("press Control+a").args == ["Control+a"]
+    s = _one('replace e4 "Body" "old words" "new"')
+    assert (s.verb, s.target.ref, s.target.name, s.args) == ("replace", "e4", "Body", ["old words", "new"])
+
+
+@pytest.mark.parametrize("line,verb,args", [
+    ("press Enter", "press", ["Enter"]), ("press e1 Enter", "press", ["Enter"]), ('press "Title" "Enter"', "press", ["Enter"]),
+    ('press " "', "press", [" "]), ("key Tab", "press", ["Tab"]), ('key "Tab"', "press", ["Tab"]), ('key "Title" a', "press", ["a"]),
+    ('press "Enter"', "click", []), ('press e1', "click", []), ('press button "Save" => "Saved"', "click", []),
+    ('press e1 "Save"', "click", []), ('set "Title" "x"', "type", ["x", False]), ("toggle e1 on", "check", []),
+    ('toggle "News" off', "uncheck", [])])
+def test_the_words_agents_know_from_programs_mean_the_same_here(line, verb, args):
+    s = _one(line)
+    assert (s.verb, s.args) == (verb, args)
 
 
 @pytest.mark.parametrize("line", ["", "jump e1", "click", "click Save", 'click e1 "a" "b"', 'type "Name"', "open",
-                                  'click e1 =>', "dialog", "tab first", 'drag "A" "B"', "look e1 e2"])
+                                  'click e1 =>', "dialog", "tab first", 'drag "A" "B"', "look e1 e2",
+                                  "toggle e1", 'toggle e1 "on" now', 'replace e1 "a"', 'replace e1 "" "b"', 'replace e1 "a\\nb" "c"'])
 def test_a_line_that_makes_no_sense_stops_everything(line):
     with pytest.raises(steps.StepError, match="Nothing was done"):
         steps.parse(line and "back\n" + line)
@@ -298,3 +321,53 @@ async def test_back_and_forward_to_a_page_chrome_kept_in_memory(session, site):
     assert (await session.go_forward())["url"].endswith("/late")
     assert (await session.go_back(wait_until="domcontentloaded"))["url"].endswith("/form")
     assert time.monotonic() - started < 15
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_a_part_of_a_text_is_replaced_and_the_rest_stays_as_it_was(session, site):
+    r = await session.do(f"""open {site}/letter
+        replace "Letter" "Vogt" "Vogel"
+        replace "Letter" "cat sat" "dog lay"
+        replace "Letter" "on Monday again" ""
+        replace "Notes" "one two" "1"
+        replace "Mail" "old" "new\"""")
+    assert r["ok"], r["error"]
+    page = session._active_page()
+    assert await page.inner_html("#body b") == "Mira Vogel"
+    text = " ".join((await page.inner_text("#body")).split())
+    assert text == "Dear Mira Vogel, the dog lay on the mat. The category is open. See you on Monday, and ."
+    assert await page.input_value("#notes") == "1\nthree one-two" and await page.input_value("#mail") == "mira@new.example"
+    seen = await page.evaluate("inputs", isolated_context=False)
+    assert {s[0] for s in seen} == {"body", "notes", "mail"} and all(s[2] for s in seen), seen
+    await page.keyboard.press("ControlOrMeta+z")  # the page's own undo knows the last change
+    assert await page.input_value("#mail") == "mira@old.example"
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("line,why", [
+    ('"Letter" "cat" "dog"', None), ('"Letter" "categor" "x"', "longer words"), ('"Letter" "Monday" "Friday"', "2 times"),
+    ('"Letter" "mat. The" "x"', "not in it"), ('"Notes" "four" "x"', "not in it"), ('"Pass" "open" "x"', "typed whole"),
+    ('"Fixed" "a" "x"', "can't be changed"), ('"Tame" "ten" "six"', "did not take")])
+async def test_a_part_that_is_not_there_just_once_changes_nothing(session, site, line, why):
+    await session.do(f"open {site}/letter")
+    page = session._active_page()
+    values = "[body.innerText, ...[...document.querySelectorAll('input, textarea')].map(e => e.value)].join('|')"
+    was = await page.evaluate(values)
+    r = await session.do("replace " + line)
+    if why is None:
+        assert r["ok"] and "dog\u00a0sat" in await page.evaluate(values)
+    else:
+        assert not r["ok"] and why in r["error"] and "open door" not in r["error"] and await page.evaluate(values) == was
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_a_key_has_no_quotes_and_an_element_has(session, site):
+    title = lambda: session._active_page().title()
+    await session.do(f'open {site}/keys\nclick "Title"\npress Enter')
+    assert await title() == "key Enter"
+    assert (await session.do('press "Enter"'))["ok"] and await title() == "clicked"
+    r = await session.do('press "Tab"')
+    assert not r["ok"] and "without quotes" in r["error"]
+    for state in ("on", "on", "off", "off"):
+        assert (await session.do(f'toggle "News" {state}'))["ok"]
+        assert await session._active_page().is_checked("#c") == (state == "on")

@@ -178,7 +178,9 @@ click "Create account" => "Welcome"
 `=> "text"` waits until that text shows. A step waits up to 5 s for the element it names, never guesses between two
 of one name, and says what covers a control. The first line that cannot be done ends the run. Pages come back as the
 text a person would read, with a ref on what can be used; a long list loses its middle, `find "words"` searches it and
-`look 40-200` prints it. From Python it is `await session.do(steps)`, from a shell `hutch call <name> do '<steps>'`.
+`look 40-200` prints it. `replace "Letter" "old words" "new words"` changes one part of a text and leaves its format
+and the page's undo alone; it does nothing unless the words are there exactly once. `press Enter` is a key, `press
+"Enter"` an element of that name. From Python it is `await session.do(steps)`, from a shell `hutch call <name> do '<steps>'`.
 
 A program that drives Hutch can be asked before each step: `session.do(steps, before=callback)` awaits
 `callback(step, element)` right before the step acts, with the element's role, name, link, frame and the button a form

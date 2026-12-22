@@ -116,8 +116,8 @@ async def test_enter_names_the_button_it_sends_with(session, site, key):
     ask = Caller(press=False)
     await session.do(f'open {site}/form\npress "Title" "{key}"', before=ask)
     assert ask.asked[-1][1]["form_button"] == "Preview"
-    await session.do('click "Title"\npress "Tab"\npress "Tab"', before=Caller())
-    await session.do(f'press "{key}"', before=ask)  # goes to what has the focus now
+    await session.do('click "Title"\npress Tab\npress Tab', before=Caller())
+    await session.do(f'key "{key}"', before=ask)  # goes to what has the focus now
     assert (ask.asked[-1][1]["form_button"], ask.asked[-1][1]["name"]) == ("Preview", "Preview")
     assert await session._require_page().title() == "quiet"
 
