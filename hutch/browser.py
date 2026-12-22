@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -727,6 +728,9 @@ def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, execut
         with contextlib.suppress(Exception):
             _kill_with_parent(proc)
     log.close()
+    if os.name == "posix":
+        # one that ended stays in the process table, and counts as running, until its starter has asked for its result
+        threading.Thread(target=proc.wait, name=f"hutch-browser-{proc.pid}", daemon=True).start()
     with open(os.path.join(user_data_dir, _STATE_FILE), "w") as f:
         json.dump({"pid": proc.pid, "headless": headless, "browser": browser, "executable": executable,
                    "debug": debug, "proxy": kw.get("proxy"), "started": time.time(),

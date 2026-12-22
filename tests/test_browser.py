@@ -1,8 +1,10 @@
 import http.server
 import os
 import re
+import signal
 import sys
 import threading
+import time
 
 import pytest
 import pytest_asyncio
@@ -73,6 +75,17 @@ async def test_native_session_is_real_browser(base, site):
         ref = re.search(r'button "go" \[ref=(\w+)\]', state["dom"]).group(1)
         await s.click(ref)
     assert browser.status(os.path.join(base, "real")) is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="only there does a program that ended wait for its starter")
+def test_a_browser_that_ended_is_gone_from_the_process_table(tmp_path):
+    pid = browser.spawn(str(tmp_path / "ended"), headless=True)["pid"]
+    os.kill(pid, signal.SIGKILL)
+    end = time.monotonic() + 5
+    with pytest.raises(ProcessLookupError):
+        while time.monotonic() < end:
+            os.kill(pid, 0)
+            time.sleep(0.02)
 
 
 @pytest.mark.asyncio
