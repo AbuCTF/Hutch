@@ -3029,7 +3029,9 @@ class Session:
         return got, entry
 
     @_retry_on_disconnect
-    async def evaluate(self, expression):
+    async def evaluate(self, expression, *, read_only=False):
+        """Run JavaScript in the page and return its result. With ``read_only`` V8 stops it at the first thing that
+        could change the page, its storage or a server, so it needs nobody's yes; it can't wait for promises then."""
         page = self._active_page()
         if not page:
             raise self._detached_error()
@@ -3038,13 +3040,33 @@ class Session:
         await self._remember_masked(page)
         try:
             result = await asyncio.wait_for(
-                page.evaluate(expression, **_driver.main_world(page)), _EVAL_TIMEOUT)
+                self._look_up(page, expression) if read_only else page.evaluate(expression, **_driver.main_world(page)),
+                _EVAL_TIMEOUT)
         except asyncio.TimeoutError:
             raise RuntimeError(
                 f"session '{self.name}': evaluate did not return after {_EVAL_TIMEOUT}s; the tab is likely "
                 f"navigating or its handle detached. Check `hutch tabs {self.name}` and reattach or reload."
             ) from None
         return self.redact(result)
+
+    async def _look_up(self, page, expression):
+        cdp = await page.context.new_cdp_session(page)
+        try:
+            for script in (expression, f"({expression})()"):
+                found = await cdp.send("Runtime.evaluate", {
+                    "expression": script, "throwOnSideEffect": True, "returnByValue": True, "timeout": 5000})
+                wrong = found.get("exceptionDetails")
+                if wrong:
+                    said = str((wrong.get("exception") or {}).get("description") or wrong.get("text")).splitlines()[0][:300]
+                    if "side-effect" in said:
+                        said = ("this could change something, so it was stopped before it did. Reading properties, elements, "
+                                "text and styles works; storage, requests, promises and new elements do not")
+                    raise UsageError(said)
+                if found["result"].get("type") != "function":
+                    return found["result"].get("value", found["result"].get("unserializableValue"))
+        finally:
+            with contextlib.suppress(Exception):
+                await cdp.detach()
 
     async def read_challenge(self):
         """The challenge parameters an external solver needs, or None when no challenge is present.

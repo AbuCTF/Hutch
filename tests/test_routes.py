@@ -185,3 +185,12 @@ def test_a_name_that_means_one_element(ref, means):
     if means:
         page = reader.lines(_PAGE)
         assert [n.ref for n in reader.beside(_PAGE, page, reader.match(page, means[1], means[0]), means[2])] == [ref]
+
+
+@pytest.mark.asyncio
+async def test_a_route_can_bring_back_data(session, site):
+    await session.do(f"open {site.url}\nread [...document.querySelectorAll('tr')].map(({{cells}}) => cells[0].innerText)\nnews")
+    route = await session.save_route("list")
+    assert route["steps"][1].startswith("read [...") and route["steps"][2] == "news" and route["needs"] == []
+    r = await session.do("route list")
+    assert r["said"][0] == '["INV-1","INV-12","INV-3"]' and "nothing new since" in r["said"][1]

@@ -56,7 +56,6 @@ NOTES = {
     "delete_cookies": "Delete every cookie of the profile.",
     "diff": "New requests, errors, navigations and cookie changes since the last diff, or since a seq.",
     "dispatch_event": "Fire a DOM event on an element, with event_init as its properties.",
-    "evaluate": "Run JavaScript in the page and return its result.",
     "expect_download": "Click something and wait for the file it downloads.",
     "expect_popup": "Click something and wait for the tab it opens.",
     "get_attribute": "One attribute of an element.",

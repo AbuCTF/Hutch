@@ -184,6 +184,10 @@ and the page's undo alone; it does nothing unless the words are there exactly on
 
 `click "Delete" in "INV-12"` picks the one of many that shares a row, a card or a section with those words.
 
+`news` shows only what is new on a page since the last `news`, also when that was yesterday or another program. `read
+[...document.links].map(a => a.href)` answers with what the JavaScript gives, and Chrome's own engine stops it at the
+first thing that could change the page, its storage or a server.
+
 **A job done once runs again without a model.** `save_route new-invoice` keeps the steps an agent has just carried out,
 with elements by name instead of by ref and a `{word}` in place of everything it typed:
 

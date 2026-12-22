@@ -41,8 +41,12 @@ def host_of(url):
     return urllib.parse.urlsplit(url or "").netloc.rsplit("@", 1)[-1].lower()
 
 
+def _is_script(step):
+    return step.split(None, 1)[0].lower() == "read"  # there {a} is JavaScript
+
+
 def needs(steps):
-    return list(dict.fromkeys(_WORD.findall("\n".join(steps))))
+    return list(dict.fromkeys(_WORD.findall("\n".join(s for s in steps if not _is_script(s)))))
 
 
 def load(profile_dir, name):
@@ -101,6 +105,8 @@ def filled(route, given):
         raise UsageError("a value can't name a stored secret; write {{name}} in the route's own step")
 
     def fill(step):
+        if _is_script(step):
+            return step
         out, at = [], 0
         for text in re.finditer(r'"(?:[^"\\]|\\.)*"', step):
             out += [_WORD.sub(lambda m: urllib.parse.quote(str(given[m[1]]), safe=""), step[at:text.start()]),
@@ -133,6 +139,9 @@ def compose(done):
     steps, words, hosts = [], {}, []   # words: {word: what was typed}
     for note in done:
         step = note["step"]
+        if step.verb == "read":
+            steps.append(step.line)
+            continue
         for host in map(host_of, (note["url"], note["after"])):
             if host and host not in hosts:
                 hosts.append(host)
@@ -160,7 +169,7 @@ def compose(done):
             line += (["gone"] if gone else []) + [_quote(text), f"{seconds:g}"]
         else:
             line += [_quote(a) if step.verb in ("select", "upload") else str(a) for a in step.args]
-        expect = step.expect or (_outcome(note, words) if note is done[-1] else None)
+        expect = step.expect or (_outcome(note, words) if note is done[-1] and step.verb not in ("news", "dialog") else None)
         if expect:
             line += ["=>", _quote(expect)]
         steps.append(_general(" ".join(line), known))

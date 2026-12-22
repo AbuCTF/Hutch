@@ -18,6 +18,7 @@ import os
 import re
 import time
 
+from . import news as _news
 from . import reader
 from . import routes as _routes
 from .errors import NotFound, UsageError
@@ -27,6 +28,8 @@ HELP = '''One step a line. TARGET is a ref (e12), a ref with its name (e12 "Save
 open URL | back | forward | reload
 look | look TARGET | look 40-200 (lines of a long page)
 find "words"   the lines of the page that hold them, with refs
+news | news TARGET   only what is new there since the last news, also from an earlier day
+read EXPRESSION   what this JavaScript gives, such as document.links.length; it can't change anything
 click TARGET | doubleclick TARGET | rightclick TARGET | hover TARGET
 type TARGET "text" [enter]   replaces the field's text; dates as 2027-03-01
 replace TARGET "old words" "new words"   changes only that part of the field's text
@@ -43,14 +46,15 @@ route NAME word="value"   runs a job kept with save_route'''
 STEPS_MAX = 40
 FIND_WAIT = 5.0       # s a step waits for the element it names
 EXPECT_WAIT = 10.0
+READ_MAX = 12_000     # characters of what read gives
 RUN_MAX = 150.0
 _TOKEN = re.compile(r'\s*(?:"((?:[^"\\]|\\.)*)"|(=>)|(\S+))')
 _REF = re.compile(r"^(?:f\d+)?e\d+$")
 _RANGE = re.compile(r"^(\d+)-(\d+)$")
-_VERBS = frozenset({"open", "back", "forward", "reload", "look", "find", "click", "doubleclick", "rightclick", "hover",
+_VERBS = frozenset({"open", "back", "forward", "reload", "look", "find", "news", "read", "click", "doubleclick", "rightclick", "hover",
                     "type", "replace", "select", "check", "uncheck", "press", "scroll", "drag", "upload", "wait", "dialog", "tab"})
 _ALSO = {"set": "type", "key": "press", "toggle": "check"}   # understood as well, for agents that know them from programs
-_READS = frozenset({"look", "find", "dialog"})
+_READS = frozenset({"look", "find", "news", "read", "dialog"})
 _QUIET = frozenset({"type", "replace"})   # leaves names and refs as they were
 
 _KIND_JS = """e => ({tag: e.tagName, type: (e.type || '').toLowerCase(),
@@ -326,6 +330,14 @@ def prepare(profile_dir, text):
 
 
 def _parse(line):
+    if line.split(None, 1)[0].lower() == "read":
+        expression = line[4:].strip()
+        if expression[:1] == expression[-1:] == '"':
+            with contextlib.suppress(ValueError):  # else it only starts and ends with a text
+                expression = json.loads(expression, strict=False)
+        if not expression:
+            raise StepError("read takes a JavaScript expression")
+        return Step(line, "read", args=[expression])
     tokens = _tokens(line)
     kind, said = tokens.pop(0)
     said = said.lower()
@@ -371,6 +383,10 @@ def _parse(line):
             step.target = _target(tokens)
         if tokens:
             raise StepError("look takes one element or one range of lines")
+    elif verb == "news":
+        step.target = _target(tokens) if tokens else None
+        if tokens:
+            raise StepError("news takes at most one element")
     elif verb == "find":
         step.args = texts(1)
     elif verb in ("click", "doubleclick", "rightclick", "hover", "check", "uncheck"):
@@ -579,7 +595,7 @@ class Run:
             tab = self.s._active_page()
             if tab is not None:
                 await self.s._quick_settle(tab, "networkidle", before, stirred, idle)
-        if step.verb not in ("look", "find"):
+        if step.verb not in ("look", "find"):  # those are for whoever thinks, a route does not
             tab = self.s._active_page()
             self.s._journal.append({**note, "after": tab.url if tab else ""})
 
@@ -726,6 +742,26 @@ class Run:
         else:
             node = await self.resolve(step.target)
             self.said.append(reader.shorten(reader.lines(reader.part(self._raw[2], node.ref)), reader.PART))
+
+    async def _news(self, step):
+        page = await self.page(fresh=True)
+        where = str(step.target) if step.target else ""
+        if step.target is not None:
+            node = await self.resolve(step.target)
+            where = f"{node.role} {node.name}"
+            page = reader.lines(reader.part(self._raw[2], node.ref))
+        fresh, since = _news.update(self.s.profile_dir, self._raw[1], where, page)
+        if since is None:
+            self.said.append(f"first look: {len(page)} lines noted, the next news says what is new since now")
+        elif not fresh:
+            self.said.append(f"nothing new since {since}")
+        else:
+            self.said.append(f"{len(fresh)} new since {since}:\n" + reader.shorten(fresh, numbered=False))
+
+    async def _read(self, step):
+        found = await self.s.evaluate(step.args[0], read_only=True)
+        said = found if isinstance(found, str) else json.dumps(found, ensure_ascii=False, separators=(",", ":"), default=str)
+        self.said.append(said if len(said) <= READ_MAX else said[:READ_MAX] + f"… {len(said) - READ_MAX} more characters")
 
     async def _find(self, step):
         found, count = reader.find(await self.page(fresh=True), step.args[0])

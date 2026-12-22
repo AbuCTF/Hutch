@@ -371,3 +371,46 @@ async def test_a_key_has_no_quotes_and_an_element_has(session, site):
     for state in ("on", "on", "off", "off"):
         assert (await session.do(f'toggle "News" {state}'))["ok"]
         assert await session._active_page().is_checked("#c") == (state == "on")
+
+
+@pytest.mark.parametrize("line,expression", [
+    ('read document.title', "document.title"), ('read "document.title"', "document.title"), ('read "a" + "b"', '"a" + "b"'),
+    ("read [...document.links].map(a => a.href)", "[...document.links].map(a => a.href)")])
+def test_read_takes_the_rest_of_its_line_as_it_is(line, expression):
+    assert _one(line).args == [expression]
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_a_question_to_the_page_can_not_change_it(session, site):
+    await session.do(f"open {site}/form")
+    r = await session.do("""read document.title
+        read [...document.querySelectorAll('label')].map(l => l.innerText.trim())
+        read () => ({options: country.options.length, box: terms.checked})
+        read document.getElementById('nothing')""")
+    assert r["ok"], r["error"]
+    assert r["said"] == ["Form", '["Name","Start","Country \\nIndia\\nSwitzerland","Terms"]', '{"options":2,"box":false}', "null"]
+    before = await session._active_page().content()
+    for change in ("document.title = 'x'", "terms.click()", "fetch('/x')", "localStorage.setItem('a', 'b')", "country.remove()",
+                   "window.q = 1", "setTimeout(() => 1)", "location.hash = 'x'", "document.cookie = 'a=b'", "new Image().src = '/x'"):
+        r = await session.do("read " + change)
+        assert not r["ok"] and "stopped before it did" in r["error"], change
+    assert await session._active_page().content() == before and await session.evaluate("[document.cookie, localStorage.length]") == ["", 0]
+    r = await session.do("read nothing.at.all")
+    assert "ReferenceError" in r["error"]
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_news_are_told_once_also_to_the_next_program(session, site):
+    await session.do(f"open {site}/part")
+    page = session._active_page()
+    add = lambda text: page.evaluate("t => document.body.insertAdjacentHTML('beforeend', `<p>${t}</p>`)", text)
+    r = await session.do("news")
+    assert "first look" in r["said"][0]
+    await add("Order 7 shipped, 3 minutes ago")
+    r = await session.do("news")
+    assert "1 new since" in r["said"][0] and r["said"][0].endswith("Order 7 shipped, 3 minutes ago"), r["said"]
+    await page.evaluate("document.body.lastElementChild.textContent = 'Order 7 shipped, 5 minutes ago'")
+    assert "nothing new since" in (await session.do("news"))["said"][0]
+    assert "first look" in (await session.do('news "Main"'))["said"][0]  # a part of the page counts for itself
+    kept = [os.path.join(session.profile_dir, "hutch_news", f) for f in os.listdir(os.path.join(session.profile_dir, "hutch_news"))]
+    assert kept and not any("Order" in open(f).read() for f in kept)
