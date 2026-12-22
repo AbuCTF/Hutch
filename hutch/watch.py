@@ -92,9 +92,9 @@ _CHOOSE_JS = """(index) => {
 class View:
     """What ``Session.watch`` returns. ``width``, ``height`` and ``scale`` are what the page has now."""
 
-    def __init__(self, session, on_frame, on_page=None, *, width=None, height=None, scale=1, quality=70, fps=30):
+    def __init__(self, session, on_frame, on_page=None, *, width=None, height=None, scale=1, quality=70, fps=30, bars=True):
         self._s, self._on_frame, self._on_page = session, on_frame, on_page
-        self._asked = self._checked(width, height, scale)
+        self._asked, self._bars = self._checked(width, height, scale), bool(bars)
         self.quality, self.fps = max(1, min(100, int(quality))), max(1, min(60, fps))
         self.width = self.height = None
         self.scale = 1
@@ -114,7 +114,8 @@ class View:
         self._pointer = "default"
         self._looking = None
         self._no_up = False     # the press was answered with a menu, so the page gets no release either
-        self._last = None       # the picture shown last
+        self._shot = None       # the newest picture Chrome sent: (data, metadata)
+        self._last = None       # what the viewer got last: that picture's data with the tab, address and title beside it
         self._turn = asyncio.Lock()
         self._work = set()
 
@@ -164,11 +165,13 @@ class View:
             self._paused = False
             await self._cast(True)
 
-    async def resize(self, width, height, scale=1):
-        """Gives the page another size, in CSS pixels, with ``scale`` real pixels for each. A browser with a window on
-        a screen keeps the size its person gave it."""
+    async def resize(self, width, height, scale=1, bars=None):
+        """Gives the page another size, in CSS pixels, with ``scale`` real pixels for each, and with ``bars`` its
+        scrollbars or none, as on a phone. A browser with a window on a screen keeps what its person gave it."""
         async with self._turn:
             self._asked = self._checked(width, height, scale)
+            if bars is not None:
+                self._bars = bool(bars)
             await self._fit()
             if self._casting:  # a page that rests often sends no picture of its new size
                 await self._cast(False)
@@ -226,14 +229,18 @@ class View:
                 except RuntimeError:
                     self._on = None  # closed in the meantime
         self._page, self._target = page, target
-        self._last = None
+        self._shot = self._last = None
         await self._ask()
 
     async def _fit(self):
         width, height, scale = self._asked
-        if width is None or self._on is None or not self._s.headless:
+        if self._on is None or not self._s.headless:
             return
         send = self._wire.send
+        with contextlib.suppress(RuntimeError):
+            await send("Emulation.setScrollbarsHidden", {"hidden": not self._bars}, self._on)
+        if width is None:
+            return
         try:
             screen = next(s for s in (await send("Emulation.getScreenInfos", session=self._on))["screenInfos"] if s["isPrimary"])
             wide, high = max(screen["width"], width), max(screen["height"], height)
@@ -294,8 +301,14 @@ class View:
     def _note(self, **news):
         now = {**self.info, **news}
         if now != self.info:
+            named = self._named()
             self.info = now
             self._told.set()
+            if self._named() != named:  # the picture the viewer has says where the page was
+                self._news.set()
+
+    def _named(self):
+        return tuple(self.info.get(key) for key in ("tab", "url", "title"))
 
     async def _ask(self):
         target = self._target
@@ -342,12 +355,12 @@ class View:
             self._news.clear()
             taken, on, run = list(self._waiting), self._on, self._run
             self._waiting.clear()
-            if not taken:
-                continue
-            last = time.monotonic()
-            data, meta, _ = taken[-1]
-            if data != self._last:
-                self._last, jpeg = data, base64.b64decode(data)
+            if taken:
+                self._shot = taken[-1][:2]
+            if self._shot and (self._shot[0], *self._named()) != self._last:
+                last = time.monotonic()
+                data, meta = self._shot
+                self._last, jpeg = (data, *self._named()), base64.b64decode(data)
                 wide = _width(jpeg)
                 self.width, self.height = round(meta["deviceWidth"]), round(meta["deviceHeight"])
                 self.scale = round(wide / self.width, 3) if wide and self.width else 1

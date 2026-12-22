@@ -226,8 +226,8 @@ something.
 **A person can watch and take over.** `view = await session.watch(on_frame, on_page, width=1280, height=800, scale=2)`
 hands a program the tab as pictures while it changes, sharp on fine screens, and follows the session from tab to tab, also
 while a page load waits for an answer. `view.send(event)` passes on the person's mouse, keys, pasted text and back or
-forward, `on_page` tells address, title and an opened list. A page that rests costs nothing, and a slow viewer never sees
-old pictures.
+forward, `on_page` tells address, title and an opened list. A page that rests costs nothing, a slow viewer never sees
+old pictures, and `bars=False` shows pages without scrollbars, as a phone does.
 
 **Who can drive the browser.** Hutch's browser listens on a control port of this computer, so that the command line,
 an agent and a person's window can share it. That port has no password: any program here, also one of another user, can

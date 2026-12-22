@@ -124,7 +124,7 @@ _REFS_JS = """() => {
   return globalThis[key].name;
 }"""
 # The document's name, given here if it has none yet: ``mine`` if that is free, else the next free one.
-_DOCUMENT_JS = "(e, [mine, taken]) => { (" + _REFS_JS + """)();
+_NAME_JS = "([mine, taken]) => { (" + _REFS_JS + """)();
   const s = globalThis[Symbol.for('hutch.refs')];
   for (let n = 1; s.name === null; n++) {
     if (!taken.includes(mine)) s.name = mine;
@@ -132,6 +132,7 @@ _DOCUMENT_JS = "(e, [mine, taken]) => { (" + _REFS_JS + """)();
   }
   return s.name;
 }"""
+_DOCUMENT_JS = f"(e, given) => ({_NAME_JS})(given)"
 
 _ANNOTATE_JS = """items => {
   const root = document.createElement("div");
@@ -190,11 +191,13 @@ _WS_FRAME_CAP = 200    # max frames stored per WebSocket connection
 _WS_PAYLOAD_MAX = 4096  # truncation limit for individual frame payloads
 _WS_CONN_CAP = 100    # connections kept; reconnecting SPAs open many
 _MANY_TABS = 15       # more open tabs than this make an attach slow; say so
+_OPENING = 30         # seconds after which a tab that was said to be on its way is no longer waited for
 _QUIET_MAX = 10_000   # ms; a page holding a connection open (a listen channel, a chat widget) never goes quiet
 _DOM_QUIET_MS = 400
 _DOM_QUIET_MAX = 2_000
 _SETTLE_QUIET = 0.4       # s with no DOM change and no network event, once the action stirred the page
 _SETTLE_QUIET_IDLE = 0.15  # s after an action that changed nothing and sent nothing
+_SETTLE_NET_QUIET = 0.05   # s after the last answer from the network: what a page then sends shows within 20 ms
 _SETTLE_CAP = 2.0
 _SETTLE_NAV_CAP = 5.0      # s once a document is loading
 _NAV_KINDS = frozenset({"goto", "reload", "back", "forward", "set_content"})
@@ -624,6 +627,11 @@ _FRAME_POINT_JS = r"""(f, [x, y]) => {
   return {x: px, y: py, hit: f.getRootNode().elementFromPoint(px, py) === f};
 }"""
 
+# Whether the mouse arrives in a frame: armed before the move, asked after it, in a world the page has no part in.
+_MOVE_ARM_JS = """() => { window.__hutch_moved = new Promise(done =>
+  addEventListener('mousemove', () => done(true), {capture: true, once: true})); }"""
+_MOVE_SEEN_JS = "(ms) => Promise.race([window.__hutch_moved, new Promise(done => setTimeout(done, ms, false))])"
+
 # Whether a click would actually reach this element. is_visible() is not enough: an sr-only control is
 # 1px with opacity 0 and pointer-events:none, which Playwright still calls visible, yet a click lands behind it.
 # Whether a fill can reach this field. A field revealed only after a click (display:none / zero box) or a
@@ -835,6 +843,8 @@ class Session:
         self._target_ids = weakref.WeakKeyDictionary()
         self._target_jobs = weakref.WeakKeyDictionary()
         self._watched = weakref.WeakSet()
+        self._mine = weakref.WeakSet()  # tabs this session opened or was told to take, and those its own browser started with
+        self._openers = weakref.WeakKeyDictionary()  # a tab that a page opened -> the tab of that page
         self._seen = weakref.WeakKeyDictionary()
         self._load_rule = None    # (callback, frames) of hold_loads
         self._write_rule = None   # (callback, what goes without a question) of hold_writes
@@ -1098,6 +1108,8 @@ class Session:
         self._browser = await playwright.chromium.connect_over_cdp(info["ws"], no_defaults=True)
         self._context = self._browser.contexts[0]
         self._owned = owned
+        if owned:  # nobody else is in yet: the start of a browser is one program's at a time
+            self._mine.update(self._context.pages)
         self._pid = info.get("pid")
         if info.get("headless") is not None:
             self.headless = info["headless"]
@@ -1444,14 +1456,56 @@ class Session:
             raise RuntimeError(f"session '{self.name}' not launched")
         # _on_new_page handler (registered in launch()) appends the page
         # to self._pages and calls _setup_page -- no explicit append here
-        page = await self._context.new_page()
-        self._focus = page
-        self._claim(page)
-        if (job := self._target_jobs.get(page)):
-            await job
+        with self._opening():
+            page = await self._context.new_page()
+            self._focus = page
+            self._take(page)
+            if (job := self._target_jobs.get(page)):
+                await job
+            self._lease(page)
         self._mark_opened(self._target_ids.get(page))
         self._last_activity = time.time()
         return page
+
+    def _take(self, page):
+        """A tab that is this session's by more than being there: it opened it or was told to drive it."""
+        self._mine.add(page)
+        self._claim(page)
+
+    def _opening_dir(self):
+        return os.path.join(self.profile_dir, "hutch_opening")
+
+    @contextlib.contextmanager
+    def _opening(self):
+        """Tells the other agents in this browser that a tab is on its way. A new tab has no lease until its
+        opener knows its id, and the others see it before that."""
+        mark = os.path.join(self._opening_dir(), self._owner)
+        with contextlib.suppress(OSError):
+            os.makedirs(self._opening_dir(), exist_ok=True)
+            open(mark, "w").close()
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(mark)
+
+    def _another_opens(self):
+        """Whether another agent is opening a tab in this browser right now."""
+        try:
+            marks = os.listdir(self._opening_dir())
+        except OSError:
+            return False
+        found = False
+        for mark in marks:
+            if mark == self._owner:
+                continue
+            path, pid = os.path.join(self._opening_dir(), mark), mark.partition("-")[0]
+            with contextlib.suppress(OSError):
+                if pid.isdigit() and _browser._pid_alive(int(pid)) and time.time() - os.path.getmtime(path) < _OPENING:
+                    found = True
+                else:  # left by a program that ended in the middle
+                    os.remove(path)
+        return found
 
     def _opened_dir(self):
         return os.path.join(self.profile_dir, "hutch_tabs")
@@ -1471,7 +1525,7 @@ class Session:
         for page in [p for p in self._pages if not p.is_closed()][::-1]:
             tid = self._target_ids.get(page)
             if tid in opened and self._holder(tid) in (None, "me"):
-                self._claim(page)
+                self._take(page)
                 if self._lease(page):
                     self._focus = page
                     return page
@@ -1495,10 +1549,13 @@ class Session:
             self._release(tid)
 
     def _follow_popup(self, opener, popup):
+        self._openers[popup] = opener
+        if self._held_elsewhere(opener):  # what another agent's tab opens is that agent's
+            return
         if self._focus is None or self._focus is opener:
             self._focus = popup
         if self._is_agent_page(opener):
-            self._claim(popup)
+            (self._take if opener in self._mine or self._target_ids.get(opener) in self._leased else self._claim)(popup)
         elif opener in self._watched:
             self._watch(popup)
         asyncio.ensure_future(self._report_popup(opener, popup))
@@ -1513,7 +1570,7 @@ class Session:
         if page.url.startswith(_hold.SETTINGS):  # the hold's own, there for a moment
             return
         self._follow_new_tab_until = 0.0  # consume: just the first tab this action opened
-        self._claim(page)
+        self._take(page)
         self._focus = page
 
         async def _bring_front():
@@ -1638,24 +1695,27 @@ class Session:
         info["by"] = "caller"
         return answer is not None and answer is not False, answer if isinstance(answer, str) else None
 
-    async def watch(self, on_frame, on_page=None, *, width=None, height=None, scale=1, quality=70, fps=30):
+    async def watch(self, on_frame, on_page=None, *, width=None, height=None, scale=1, quality=70, fps=30, bars=True):
         """Show the tab this session drives to a person, live. Returns a View with send(), resize(), pause(), resume()
         and stop().
 
         ``on_frame`` is awaited with {jpeg, width, height, scale, scroll_x, scroll_y, url, title, tab} whenever the page
-        looks different, at most ``fps`` times a second and never before it has returned from the last picture.
+        looks different or is another one, at most ``fps`` times a second and never before it has returned from the
+        last picture, so the newest picture always says where the page is.
         ``width`` and ``height`` are CSS pixels, ``scale`` the picture's pixels for each of them. ``on_page`` is awaited
         with {url, title, tab, loading, back, forward, menu} when one of these changes: ``back`` and ``forward`` say
         whether there is a page to go to, ``menu`` is a list box the person opened, which no picture shows.
 
-        ``width``, ``height`` and ``scale`` give a headless browser a window of that size, which it keeps afterwards. A
-        browser with a window on a screen keeps its own. The view follows the session to another tab, and goes on
+        ``width``, ``height`` and ``scale`` give a headless browser a window of that size, which it keeps afterwards,
+        and ``bars=False`` shows its pages without scrollbars, as a phone does. A browser with a window on a screen
+        keeps its own. The view follows the session to another tab, and goes on
         while a page load waits for an answer. ``View.send`` is for the person's own hands: it asks nobody."""
         for callback in (on_frame, on_page):
             if callback is not None and not callable(callback):
                 raise ValueError("on_frame and on_page must be async functions")
         self._require_active()
-        view = _watch.View(self, on_frame, on_page, width=width, height=height, scale=scale, quality=quality, fps=fps)
+        view = _watch.View(self, on_frame, on_page, width=width, height=height, scale=scale, quality=quality, fps=fps,
+                           bars=bars)
         self._views.add(view)
         try:
             return await view.start()
@@ -2063,15 +2123,23 @@ class Session:
             return "me"
         return lease if _browser._pid_alive(lease.get("pid")) else None
 
+    def _held_elsewhere(self, page):
+        tid = self._target_ids.get(page) if page is not None and not page.is_closed() else None
+        return bool(tid) and tid not in self._leased and self._holder(tid) not in (None, "me")
+
     def _lease(self, page):
         """Take the tab unless another agent holds it. In a browser this session started, what it drives is its own;
         in a person's browser their tabs are read without a lease."""
         tid = self._target_ids.get(page)
-        if tid is None or tid in self._leased:
+        if tid in self._leased:
             return True
-        holder = self._holder(tid)
+        holder = self._holder(tid) if tid else None
         if holder and holder != "me":
             return False
+        if holder is None and page not in self._mine and (self._held_elsewhere(self._openers.get(page)) or self._another_opens()):
+            return False  # another agent's tab opened it, or it may be the one such an agent is opening right now
+        if tid is None:
+            return True
         if not self._is_agent_page(page):
             if not self._owned:
                 return True
@@ -2108,7 +2176,7 @@ class Session:
         page = next((p for p in self._pages if not p.is_closed() and self._target_ids.get(p) == target_id), None)
         if page is None:
             raise RuntimeError(f"session '{self.name}' has no tab {target_id}")
-        self._claim(page)
+        self._take(page)
         if not self._lease(page):
             self._leased[target_id] = page
         self._focus = page
@@ -2382,10 +2450,12 @@ class Session:
         }
 
     async def _quick_settle(self, page, wait_after, before, stirred_for=_SETTLE_QUIET, idle_for=_SETTLE_QUIET_IDLE):
-        """Wait until nothing has changed in the DOM or on the network for ``_SETTLE_QUIET``, with no request
-        younger than 1.5 s still open (a long poll ages out). Quiet counts from the last change the action caused,
-        or from its end when it caused none, since a debounce stays silent. A click that changed nothing and sent
-        nothing, or any step inside ``brisk()``, needs only ``_SETTLE_QUIET_IDLE``. ``do`` passes shorter times."""
+        """Wait until nothing has changed in the DOM for ``_SETTLE_QUIET``, with no request younger than 1.5 s still
+        open (a long poll ages out). Quiet counts from the last change the action caused, or from its end when it
+        caused none, since a debounce stays silent. A click that changed nothing and sent nothing, or any step inside
+        ``brisk()``, needs only ``_SETTLE_QUIET_IDLE``. ``do`` passes shorter times. After the network's last answer
+        ``_SETTLE_NET_QUIET`` is enough: what the page changes on it starts the quiet again, and what it sends on it
+        shows as an open request."""
         started = self._clock()
         since = before["started"]
         cap = _SETTLE_NAV_CAP if before["kind"] in _NAV_KINDS else _SETTLE_CAP
@@ -2408,10 +2478,16 @@ class Session:
             need = idle_for if (brief or self._brisk) and not (stirred or sent) else stirred_for
             quiet = idle / 1000 if stirred else min(idle / 1000, elapsed)
             dom_ok = ready != "loading" and quiet >= need
-            net_ok = net is None or (not net.busy() and (time.time() - net.last_activity if sent else elapsed) >= need)
+            busy = net is not None and net.busy()
+            calm, calm_for = (time.time() - net.last_activity, min(need, _SETTLE_NET_QUIET)) if sent else (elapsed, need)
+            net_ok = not busy and calm >= calm_for
             if (dom_ok and net_ok) or elapsed >= cap:
                 break
-            await asyncio.sleep(max(0.02, min(0.1, need - quiet)) if not dom_ok and ready != "loading" else 0.03)
+            if busy or ready == "loading":
+                left = 0.03  # until something ends
+            else:
+                left = max(need - quiet if not dom_ok else 0, calm_for - calm if not net_ok else 0)
+            await asyncio.sleep(max(0.005, min(0.1, left)))
         reasons = [error] if error else []
         if not error and not dom_ok:
             reasons.append("dom_quiet_timeout")
@@ -2763,6 +2839,7 @@ class Session:
         if not spot["clickable"]:
             # a visually hidden form control (a Radix role=checkbox's sr-only input) does nothing when
             # clicked; click the visible control it stands for instead (a single dispatch)
+            await self._reaches(page, spot)
             await page.mouse.click(spot["x"], spot["y"])
         else:
             await self._coord_click(page, ref, loc, spot)
@@ -2800,18 +2877,22 @@ class Session:
         to its visible proxy, see _PROXY_POINT_JS) and the click is a page.mouse click, so it lands without
         Playwright actionability -- which some pages stall for 30s even on visible elements."""
         pt = await self._click_point(page, ref)
+        await self._reaches(page, pt)
         await page.mouse.click(pt["x"], pt["y"])
 
     async def _click_point(self, page, ref):
         """_PROXY_POINT_JS's point in the page's own viewport. Inside a frame the script only knows the frame's
         coordinates, so the offset is added, and ``hit`` also needs every frame around it to be uncovered there.
-        ``clickable`` says whether a click could land on ``ref`` itself: an sr-only control reads as visible but is not."""
+        ``clickable`` says whether a click could land on ``ref`` itself: an sr-only control reads as visible but is not.
+        ``frame`` is the frame the point is in, when that is not the page itself."""
         handle = await self._handle(page, ref)
         try:
             pt = await handle.evaluate(_PROXY_POINT_JS)
             frame = await handle.owner_frame()
         finally:
             await _quietly(handle.dispose(), None)
+        if frame is not None and frame.parent_frame is not None:
+            pt["frame"] = frame
         while frame is not None and frame.parent_frame is not None:
             owner = await frame.frame_element()
             try:
@@ -2821,6 +2902,23 @@ class Session:
             pt = {**pt, "x": around["x"], "y": around["y"], "hit": pt["hit"] and around["hit"]}
             frame = frame.parent_frame
         return pt
+
+    async def _reaches(self, page, pt):
+        """Moves the mouse to a point in a frame until the frame sees it there. Chrome sends what the mouse does to
+        the frame that lay under it in the last picture it drew, so a click right after a scroll can go to the page
+        around a frame of another site, which drops it. False when the frame never saw the mouse."""
+        frame = pt.get("frame")
+        if frame is None:
+            return True
+        try:
+            for near in (1, 0) * 4:  # a mouse that is moved to where it is tells the page nothing
+                await frame.evaluate(_MOVE_ARM_JS)
+                await page.mouse.move(pt["x"] + near, pt["y"] + near)
+                if await frame.evaluate(_MOVE_SEEN_JS, 120):
+                    return True
+        except _driver.ERRORS:  # the frame is gone or busy: the click says what is wrong
+            return True
+        return False
 
     async def _coord_click(self, page, ref, loc, pt):
         """Primary click: one raw pointer click at the element's elementFromPoint-confirmed centre -- the point
@@ -2840,8 +2938,10 @@ class Session:
             await page.mouse.down()
             await asyncio.sleep(random.uniform(0.055, 0.13))  # a human press-hold, not an instant bot click
             await page.mouse.up()
-        else:
+        elif await self._reaches(page, pt):
             await page.mouse.click(pt["x"], pt["y"])
+        else:
+            await page.click(ref, timeout=5000)
 
     async def _took_value(self, root, ref, min_len=1):
         """Whether a field holds at least ``min_len`` chars that are not white space: a React controlled input can
@@ -3430,20 +3530,25 @@ class Session:
         named = await self._past_loads(lambda: self._remember_masked(page))
         snap = await self._past_loads(lambda: (target or page).aria_snapshot(mode="ai", **kwargs))
         if self.driver == "patchright":  # the other driver keeps its refs where the next program can't see them
-            snap = await self._name_documents(page, snap, named)
+            snap = await self._name_documents(page, snap, named, whole=target is None)
         return self.redact(snap)
 
-    async def _name_documents(self, page, snap, named):
+    async def _name_documents(self, page, snap, named, whole=False):
         """``snap`` with each ref as every program on this page knows it: the driver names a document by how many it
-        has met itself, so the f2e3 of one program is the f1e3 of another."""
+        has met itself, so the f2e3 of one program is the f1e3 of another. The first ref of a ``whole`` page is of the
+        page's own document, which can be asked without finding an element in it first: 3 ms and not 40."""
         names = self._documents.setdefault(page, {})
         first = {}
         for m in _SNAP_REF.finditer(snap):
             first.setdefault(m[2] or "", (m[2] or "") + m[3])
+        own = next(iter(first), None) if whole else None
         for mine in [d for d in first if d not in names]:
             taken = [*names.values(), *(n for n in named if n is not None)]
             with contextlib.suppress(*_driver.ERRORS):  # that document has just gone: its refs with it
-                names[mine] = await self._on(page, f"aria-ref={first[mine]}", _DOCUMENT_JS, [mine, taken])
+                if mine == own:
+                    names[mine] = await page.main_frame.evaluate(_NAME_JS, [mine, taken])
+                else:
+                    names[mine] = await self._on(page, f"aria-ref={first[mine]}", _DOCUMENT_JS, [mine, taken])
         if any(names.get(d, d) != d for d in first):
             snap = _SNAP_REF.sub(lambda m: m[1] + names.get(m[2] or "", m[2] or "") + m[3], snap)
         return snap
@@ -4175,7 +4280,7 @@ class Session:
         self._pages.remove(target)
         self._pages.append(target)
         self._focus = target
-        self._claim(target)
+        self._take(target)
         await target.bring_to_front()
         return await self.page_state()
 
@@ -5273,6 +5378,8 @@ class Session:
             self._target_ids = weakref.WeakKeyDictionary()
             self._target_jobs = weakref.WeakKeyDictionary()
             self._watched = weakref.WeakSet()
+            self._mine = weakref.WeakSet()
+            self._openers = weakref.WeakKeyDictionary()
             self._seen = weakref.WeakKeyDictionary()
             self._read_at = weakref.WeakKeyDictionary()
             self._documents = weakref.WeakKeyDictionary()

@@ -49,7 +49,7 @@ class Relay:
         from aiohttp import web
         self._loop = asyncio.get_running_loop()
         self._path = "/" + secrets.token_urlsafe(32)
-        self._runner = web.ServerRunner(web.Server(self._connected))
+        self._runner = web.ServerRunner(web.Server(self._connected, access_log=None))  # it would write the secret
         await self._runner.setup()
         site = web.TCPSite(self._runner, "127.0.0.1", 0)
         await site.start()

@@ -49,6 +49,10 @@ _PAGES = {
     "/keys": """<title>none</title><button onclick="document.title='clicked'">Enter</button> <label><input type=checkbox id=c> News</label>
         <label>Title <input id=t></label><script>addEventListener('keydown', e => document.title = 'key ' + e.key)</script>""",
     "/swap": "<div id=x><button onclick=\"x.innerHTML = '<button>Other</button>'\">First</button></div>",
+    "/then": """<title>Start</title><button onclick="fetch('/answer').then(r => r.text()).then(() => { location = '/arrived' })">Go</button>
+        <button onclick="fetch('/answer').then(r => r.text()).then(() => fetch('/answer')).then(r => r.text())
+            .then(text => { out.textContent = 'Second ' + text })">Twice</button><p id=out></p>""",
+    "/arrived": "<title>Arrived</title><h1>Arrived</h1>", "/answer": "answer",
 }
 
 
@@ -123,6 +127,15 @@ def site():
 
 
 live = pytest.mark.asyncio(loop_scope="module")
+
+
+@live
+async def test_what_a_page_does_with_an_answer_is_waited_for(session, site):
+    for _ in range(8):  # the wait after the network's answer is short: the page that follows it must still be the one shown
+        r = await session.do(f'open {site}/then\nclick "Go"')
+        assert r["ok"] and r["title"] == "Arrived" and "Arrived" in r["page"], r
+    r = await session.do(f'open {site}/then\nclick "Twice"')
+    assert "Second answer" in r["page"]
 
 
 @live

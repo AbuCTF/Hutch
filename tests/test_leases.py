@@ -76,6 +76,66 @@ async def test_agents_in_one_window_keep_to_their_own_tab(base, windows):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("window", [True, False])
+async def test_a_tab_another_agent_is_just_opening_is_left_to_it(base, monkeypatch, request, window, named):
+    """The agent that started the browser acts between the first moment of another agent's tab and its lease."""
+    if window:
+        request.getfixturevalue("windows")
+    async with Pool(base_dir=base) as one:
+        a = await one.create("shared", headless=not window)
+        start = a._active_page()
+        two = Pool(base_dir=base)
+        await two.start()
+        b = await two.get("shared", launch=True)
+        known, remember = asyncio.Event(), a._remember_target
+
+        async def later(page):
+            if not named:  # the first agent does not know yet which tab this is
+                await known.wait()
+            await remember(page)
+        monkeypatch.setattr(a, "_remember_target", later)
+        make, took = b._context.new_page, []
+
+        async def opened():
+            page = await make()
+            for _ in range(300):
+                if len(a._pages) == 2 and (not named or a._pages[1] in a._target_ids):
+                    break
+                await asyncio.sleep(0.01)
+            took.append(a._active_page())
+            known.set()
+            return page
+        monkeypatch.setattr(b._context, "new_page", opened)
+        await b.goto(_PAGE.format("b"))
+        assert took == [start]
+        await a.goto(_PAGE.format("a"))
+        assert await b.evaluate("document.title") == "b" and await a.evaluate("document.title") == "a"
+        assert len(await a.pages()) == 2 and len(os.listdir(os.path.join(a.profile_dir, "hutch_leases"))) == 2
+        assert not os.listdir(os.path.join(a.profile_dir, "hutch_opening"))
+        await two.stop()
+
+
+@pytest.mark.asyncio
+async def test_what_another_agents_tab_opens_is_left_to_that_agent(base):
+    async with Pool(base_dir=base) as one:
+        a = await one.create("shared", headless=True)
+        await a.goto(_PAGE.format("a"))
+        mine = a._active_page()
+        async with Pool(base_dir=base) as two:
+            b = await two.get("shared", launch=True)
+            await b.goto(_PAGE.format("b") + "<button onclick='window.open().document.title = `opened`'>Open</button>")
+            await b._active_page().click("button")  # the page does it, the agent has not looked yet
+            for _ in range(300):
+                if len(a._pages) == 3 and a._pages[2] in a._target_ids and b._focus is not b._pages[1]:
+                    break
+                await asyncio.sleep(0.01)
+            assert a._active_page() is mine and await a.evaluate("document.title") == "a"
+            assert await b.evaluate("document.title") == "opened"
+            assert {t["title"]: t["held"][:5] for t in await a.pages()} == {"a": "me", "b": "agent", "opened": "agent"}
+
+
+@pytest.mark.asyncio
 async def test_a_question_in_a_window_is_the_agents_until_a_person_takes_over(base, windows):
     async with Pool(base_dir=base) as pool:
         s = await pool.create("asks")

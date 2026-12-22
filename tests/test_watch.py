@@ -26,6 +26,8 @@ _PAGES = {
             else box.style.background = 'rgb(0,255,0)'; }; next(); };</script>""",
     "/two": "<title>Second</title><h1>Second page</h1>",
     "/popup": "<title>Popup</title><h1>Popup</h1>",
+    "/white": "<title>White</title>",
+    "/white2": "<title>Other</title>",
 }
 
 
@@ -109,6 +111,40 @@ async def test_a_fine_screen_gets_a_sharp_picture_and_clicks_stay_where_they_bel
 
 @pytest.mark.asyncio
 @pytest.mark.windowless
+async def test_a_picture_says_where_the_page_is_also_when_it_looks_the_same(shown, site):
+    session, view, viewer = shown
+    await session.goto(site + "/white")
+    await until(lambda: viewer.pictures[-1]["url"] == site + "/white")
+    await session.goto(site + "/white2")  # it looks the same, and is another page
+    await until(lambda: (viewer.pictures[-1]["url"], viewer.pictures[-1]["title"]) == (site + "/white2", "Other"))
+    assert viewer.pictures[-1]["jpeg"] == viewer.pictures[-2]["jpeg"]
+    await _in_page(session, "document.title = 'Renamed'")
+    await until(lambda: viewer.pictures[-1]["title"] == "Renamed")
+    count = len(viewer.pictures)
+    await asyncio.sleep(0.5)
+    assert len(viewer.pictures) == count, "a page that rests and stays where it is sends nothing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.windowless
+async def test_a_phone_has_no_scrollbars(shown):
+    session, view, viewer = shown
+    widths = "[innerWidth, document.documentElement.clientWidth]"
+    with_bars = await _in_page(session, widths)
+    await view.resize(400, 700, 2, bars=False)
+    await until(lambda: viewer.pictures[-1]["width"] == 400)
+    assert await _in_page(session, widths) == [400, 400]
+    await session.new_page()  # the next tab it shows is a phone's too
+    await session.goto("data:text/html,<title>Next</title><div style='height:3000px'>")
+    await until(lambda: viewer.pictures[-1]["title"] == "Next")
+    assert await _in_page(session, widths) == [400, 400]
+    await view.resize(1000, 600, bars=True)
+    await until(lambda: viewer.pictures[-1]["width"] == 1000)
+    assert (await _in_page(session, widths))[1] == 1000 - (with_bars[0] - with_bars[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.windowless
 @pytest.mark.parametrize("slow", [0, 0.25])
 async def test_the_last_picture_is_the_page_as_it_ended(shown, slow):
     session, view, viewer = shown
@@ -183,8 +219,12 @@ async def test_the_persons_hands(shown):
     await view.send({"type": "keydown", "key": "Shift", "code": "ShiftRight", "location": 2, "modifiers": ["shift"]})
     await view.send({"type": "wheel", "x": 500, "y": 300, "dy": 200})
     await until(lambda: viewer.pictures[-1]["scroll_y"] > 150)
-    seen = await _in_page(session, "seen")
-    kinds = [s[0] for s in seen]
+    for _ in range(40):  # the page scrolls before its script hears of the wheel
+        seen = await _in_page(session, "seen")
+        kinds = [s[0] for s in seen]
+        if "wheel" in kinds:
+            break
+        await asyncio.sleep(0.05)
     assert kinds.count("mousedown") == 3 and "dblclick" in kinds and "contextmenu" in kinds and "wheel" in kinds, seen
     assert all(s[-1] for s in seen) and seen[kinds.index("contextmenu")][4]
     assert ["keydown", "Shift", "ShiftRight", 0, True, 2, False, True] in seen

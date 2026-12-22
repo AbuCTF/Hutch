@@ -99,6 +99,17 @@ async def test_the_address_needs_its_secret_and_no_page_gets_in(relay):
             await http.ws_connect(url, headers=headers)
 
 
+async def test_the_secret_is_not_written_to_a_log(relay, caplog):
+    _, made, http = relay
+    with caplog.at_level("DEBUG"):
+        async with http.ws_connect(made.url, max_msg_size=0) as ws:
+            await _ask(ws, 1)
+        with pytest.raises(aiohttp.WSServerHandshakeError):
+            await http.ws_connect(made.url, headers={"Origin": "https://example.com"})
+        await asyncio.sleep(0.2)
+    assert made.url.rsplit("/", 1)[1] not in caplog.text
+
+
 async def test_the_end_of_the_browser_ends_every_connection(relay):
     chrome, made, http = relay
     async with http.ws_connect(made.url) as ws:

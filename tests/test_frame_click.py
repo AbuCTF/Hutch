@@ -71,6 +71,25 @@ async def test_click_lands_inside_nested_cross_origin_frames(session, site, top)
 
 
 @pytest.mark.asyncio
+async def test_a_click_waits_until_the_frame_sees_the_mouse(session, site, monkeypatch):
+    """Right after a scroll Chrome can send the mouse to where the frame was, and the page around a frame of another
+    site drops a click it gets that way: here 3 of 70 on a busy machine. The first move of this test goes nowhere."""
+    await session.goto(f"{site}?3000")
+    snap = await session.aria_snapshot()
+    ref = next(line for line in snap.splitlines() if '"Pay"' in line).split("[ref=")[1].split("]")[0]
+    mouse = session._active_page().mouse
+    move, moves = mouse.move, []
+
+    async def lost(x, y, **more):
+        moves.append((x, y))
+        if len(moves) > 1:
+            await move(x, y, **more)
+    monkeypatch.setattr(mouse, "move", lost)
+    state = await session.click(ref)
+    assert '"pressed"' in state["dom"] and len(moves) == 2
+
+
+@pytest.mark.asyncio
 async def test_drag_passes_through_the_way_there(session, site):
     await session.goto(site + "board")
     assert (await session.drag_and_drop("#card", "#done"))["title"] == "dropped"

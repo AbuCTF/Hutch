@@ -9,7 +9,7 @@ on:
       only:
         description: What to run
         type: choice
-        options: [everything, smoke]
+        options: [everything, smoke, published]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -21,7 +21,7 @@ permissions:
 jobs:
   build:
     name: build + import
-    if: inputs.only != 'smoke'
+    if: inputs.only != 'smoke' && inputs.only != 'published'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -49,7 +49,7 @@ jobs:
 
   test:
     name: test (ubuntu, py${{ matrix.python }})
-    if: inputs.only != 'smoke'
+    if: inputs.only != 'smoke' && inputs.only != 'published'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -73,6 +73,7 @@ jobs:
 
   smoke:
     name: smoke (${{ matrix.os }})
+    if: inputs.only != 'published'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -121,7 +122,7 @@ jobs:
           HUTCH_TEST_WINDOWS: ${{ runner.os == 'Linux' && '1' || '' }}
 
   installer:
-    if: inputs.only != 'smoke'
+    if: inputs.only != 'smoke' && inputs.only != 'published'
     name: installer (${{ matrix.os }}${{ matrix.shell && ', ' }}${{ matrix.shell }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -143,3 +144,48 @@ jobs:
       - run: python -m pip install build
       - name: Install, use, update, go back, uninstall
         run: python scripts/try_installer.py ${{ matrix.shell }}
+
+  # What a stranger gets today: the installer of the latest release, from GitHub, on a machine that never saw Hutch.
+  # Only by hand, after a release.
+  published:
+    name: published release (${{ matrix.os }})
+    if: inputs.only == 'published'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Which release is the latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "LATEST=$(gh api repos/${{ github.repository }}/releases/latest -q .tag_name)" >> "$GITHUB_ENV"
+      - name: Install it and ask for an update
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.sh" | HUTCH_YES=1 sh
+          got="$("$HOME/.local/bin/hutch" --version)"
+          echo "$got, and the latest release is $LATEST"
+          test "$got" = "hutch ${LATEST#v}"
+          "$HOME/.local/bin/hutch" update
+      - name: Install it and ask for an update (PowerShell)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:HUTCH_YES = '1'
+          irm "https://github.com/${{ github.repository }}/releases/latest/download/install.ps1" | iex
+          $hutch = Join-Path $HOME '.hutch\venv\bin\hutch.exe'
+          $got = & $hutch --version
+          Write-Host "$got, and the latest release is $env:LATEST"
+          if ($got -ne "hutch $($env:LATEST.TrimStart('v'))") { exit 1 }
+          & $hutch update
+          exit $LASTEXITCODE
+      - name: The address in the README hands out the same installer
+        shell: bash
+        run: |
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.sh" > released.sh
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/install.ps1" > released.ps1
+          curl -fsSL https://hutch.abu.rocks | cmp - released.sh
+          curl -fsSL https://hutch.abu.rocks/ps1 | cmp - released.ps1

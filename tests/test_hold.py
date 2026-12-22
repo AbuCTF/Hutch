@@ -44,7 +44,8 @@ def site():
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def answer(self):
-            seen.append(f"{self.command} {self.path}")
+            if self.path != "/favicon.ico":  # the browser asks for it when it likes, not when a step does
+                seen.append(f"{self.command} {self.path}")
             hop = {"/hop": "/hop2", "/hop2": "/end"}.get(self.path)
             body = _PAGES.get(self.path.split("?")[0], "").encode()
             self.send_response(302 if hop else 200 if body else 404)
