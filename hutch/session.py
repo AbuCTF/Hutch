@@ -537,6 +537,21 @@ _PROXY_POINT_JS = r"""(e) => {
   return {x: x, y: y, hit: hit};
 }"""
 
+# A point inside a frame, as the document around the frame sees it: past the border and padding, and scaled as the
+# frame is. Scrolls the point into view there first.
+_FRAME_POINT_JS = r"""(f, [x, y]) => {
+  const at = () => { const r = f.getBoundingClientRect(), s = getComputedStyle(f);
+    const kx = f.offsetWidth ? r.width / f.offsetWidth : 1, ky = f.offsetHeight ? r.height / f.offsetHeight : 1;
+    return [r.left + (f.clientLeft + parseFloat(s.paddingLeft) + x) * kx,
+            r.top + (f.clientTop + parseFloat(s.paddingTop) + y) * ky]; };
+  let [px, py] = at();
+  if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) {
+    scrollBy({left: px - innerWidth / 2, top: py - innerHeight / 2, behavior: 'instant'});
+    [px, py] = at();
+  }
+  return {x: px, y: py, hit: f.getRootNode().elementFromPoint(px, py) === f};
+}"""
+
 # Whether a click would actually reach this element. is_visible() is not enough: an sr-only control is
 # 1px with opacity 0 and pointer-events:none, which Playwright still calls visible, yet a click lands behind it.
 _CLICKABLE_JS = ("e => { const s = getComputedStyle(e), r = e.getBoundingClientRect();"
@@ -556,6 +571,12 @@ _NATIVE_SET_JS = (
     " const d = Object.getOwnPropertyDescriptor(p, 'value'); (d && d.set ? d.set.call(e, v) : (e.value = v));"
     " e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); }"
 )
+
+
+
+def _solid(text):
+    return len(re.sub(r"[\s\ufeff]", "", text))
+
 
 # visible toast / inline-error text, for diagnosing why a signup step failed
 _TOAST_JS = """() => {
@@ -1415,8 +1436,8 @@ class Session:
 
     def _on_file_chooser(self, page, chooser):
         self._file_chooser = chooser
-        self.events.emit("filechooser", tab=self._tab(page), url=page.url,
-                         multiple=chooser.is_multiple())
+        self._chooser_event = self.events.emit("filechooser", tab=self._tab(page), url=page.url,
+                                               multiple=chooser.is_multiple())
 
     async def set_files(self, files):
         """Answer the file chooser an agent tab opened (see the 'filechooser' event)."""
@@ -1424,6 +1445,7 @@ class Session:
         if chooser is None:
             raise RuntimeError("no file chooser is open")
         await chooser.set_files(files)
+        self._chooser_event["answered"] = True
         return {"files": files if isinstance(files, list) else [files]}
 
     def _secret(self, value, page):
@@ -1861,7 +1883,7 @@ class Session:
             "reason": ", ".join(reasons) if reasons else None,
         }
 
-    async def _quick_settle(self, page, wait_after, before):
+    async def _quick_settle(self, page, wait_after, before, stirred_for=_SETTLE_QUIET, idle_for=_SETTLE_QUIET_IDLE):
         """Wait until nothing has changed in the DOM or on the network for ``_SETTLE_QUIET``, with no request
         younger than 1.5 s still open (a long poll ages out). Quiet counts from the last change the action caused,
         or from its end when it caused none, since a debounce stays silent. A click that changed nothing and sent
@@ -1885,7 +1907,7 @@ class Session:
             if ready == "loading":
                 cap = max(cap, _SETTLE_NAV_CAP)
             sent = net is not None and net.last_activity >= since
-            need = _SETTLE_QUIET_IDLE if (brief or self._brisk) and not (stirred or sent) else _SETTLE_QUIET
+            need = idle_for if (brief or self._brisk) and not (stirred or sent) else stirred_for
             quiet = idle / 1000 if stirred else min(idle / 1000, elapsed)
             dom_ok = ready != "loading" and quiet >= need
             net_ok = net is None or (not net.busy() and (time.time() - net.last_activity if sent else elapsed) >= need)
@@ -2067,15 +2089,8 @@ class Session:
                 tabs["active"] = tabs[key]
         return tabs
 
-    @_retry_on_disconnect
-    async def goto(self, url, *, wait_until="load", timeout=None, retries=1):
-        """Open ``url`` and wait for ``wait_until``.
-
-        ``timeout`` (milliseconds, default the session's ``nav_timeout``) bounds each attempt. A page
-        that does not get there in time is loaded again up to ``retries`` times, since a stalled first
-        response is often a one-off, and only then is the timeout raised.
-        """
-        self._require_active()
+    async def _goto_tab(self):
+        """The tab a goto may use, opened if there is none."""
         # attached to someone's visible browser: work in our own tab, never theirs
         shared = self._browser is not None and not self._owned and not self.headless and self._focus is None
         page = self._spare_tab() if shared else self._active_page()
@@ -2097,7 +2112,9 @@ class Session:
             if off_list:
                 self._focus = page  # drive our own tab, not the restored/front one
                 self._claim(page)
-        before = await self._effect_start("goto", page, url)
+        return page
+
+    async def _load(self, page, url, wait_until="load", timeout=None, retries=1):
         self._last_activity = time.time()
         self._last_url = url
         for attempt in range(max(0, retries) + 1):
@@ -2108,6 +2125,19 @@ class Session:
                 if attempt >= retries:
                     raise
                 _log.warning("session '%s': %s did not load (%s), trying again", self.name, url, exc)
+
+    @_retry_on_disconnect
+    async def goto(self, url, *, wait_until="load", timeout=None, retries=1):
+        """Open ``url`` and wait for ``wait_until``.
+
+        ``timeout`` (milliseconds, default the session's ``nav_timeout``) bounds each attempt. A page
+        that does not get there in time is loaded again up to ``retries`` times, since a stalled first
+        response is often a one-off, and only then is the timeout raised.
+        """
+        self._require_active()
+        page = await self._goto_tab()
+        before = await self._effect_start("goto", page, url)
+        await self._load(page, url, wait_until, timeout, retries)
         explicit_idle = wait_until == "networkidle"
         limit = min(timeout or self.nav_timeout, _QUIET_MAX) if explicit_idle else _DOM_QUIET_MAX
         return await self._effect_result(
@@ -2122,16 +2152,19 @@ class Session:
         self._last_activity = time.time()
         self._guard_action_host(page)
         before = await self._effect_start("click", page, selector)
+        await self._click(page, selector)
+        return await self._effect_result(before, wait_after=wait_after, timeout=timeout)
+
+    async def _click(self, page, selector, clickable=None):
         self._follow_new_tab_until = time.time() + 2.0  # follow a tab this click opens (e.g. a verify link)
         ref = _ref(selector)
         loc = page.locator(ref).first
-        if not await self._clickable(page, ref):
+        if not (await self._clickable(page, ref) if clickable is None else clickable):
             # a visually hidden form control (a Radix role=checkbox's sr-only input) does nothing when
             # clicked; click the visible control it stands for instead (a single dispatch)
             await self._click_proxy(page, ref)
         else:
             await self._coord_click(page, ref, loc)
-        return await self._effect_result(before, wait_after=wait_after, timeout=timeout)
 
     async def missing_refs(self, selectors):
         """Refs among ``selectors`` that match no element on the active tab."""
@@ -2151,8 +2184,27 @@ class Session:
         """Click ``ref`` over CDP: the target point comes from evaluate (which also resolves a hidden control
         to its visible proxy, see _PROXY_POINT_JS) and the click is a page.mouse click, so it lands without
         Playwright actionability -- which some pages stall for 30s even on visible elements."""
-        pt = await page.eval_on_selector(ref, _PROXY_POINT_JS)
+        pt = await self._click_point(page, ref)
         await page.mouse.click(pt["x"], pt["y"])
+
+    async def _click_point(self, page, ref):
+        """_PROXY_POINT_JS's point in the page's own viewport. Inside a frame the script only knows the frame's
+        coordinates, so the offset is added, and ``hit`` also needs every frame around it to be uncovered there."""
+        handle = await page.wait_for_selector(ref, state="attached", timeout=5000)
+        try:
+            pt = await handle.evaluate(_PROXY_POINT_JS)
+            frame = await handle.owner_frame()
+        finally:
+            await _quietly(handle.dispose(), None)
+        while frame is not None and frame.parent_frame is not None:
+            owner = await frame.frame_element()
+            try:
+                around = await owner.evaluate(_FRAME_POINT_JS, [pt["x"], pt["y"]])
+            finally:
+                await _quietly(owner.dispose(), None)
+            pt = {"x": around["x"], "y": around["y"], "hit": pt["hit"] and around["hit"]}
+            frame = frame.parent_frame
+        return pt
 
     async def _coord_click(self, page, ref, loc):
         """Primary click: one raw pointer click at the element's elementFromPoint-confirmed centre -- the point
@@ -2160,7 +2212,7 @@ class Session:
         tines, front). 'Confirmed' means the centre actually lands on the target or a descendant, so an overlay
         is never mis-clicked; a covered or off-screen target defers to the actionability-aware path. ONE dispatch
         only -- never re-clicked (a second submit once made duplicate accounts)."""
-        pt = await page.eval_on_selector(ref, _PROXY_POINT_JS)
+        pt = await self._click_point(page, ref)
         if not pt.get("hit"):  # centre covered/off-screen: let the actionability path wait + report
             if self.humanize:
                 await asyncio.wait_for(_human.click(page, loc), 10)
@@ -2177,12 +2229,13 @@ class Session:
             await page.mouse.click(pt["x"], pt["y"])
 
     async def _took_value(self, root, ref, min_len=1):
-        """Whether a field holds at least ``min_len`` chars: a React controlled input can drop a programmatic
-        set (ends empty), and a locator op cut short mid-type leaves a partial value -- both fall short.
+        """Whether a field holds at least ``min_len`` chars that are not white space: a React controlled input can
+        drop a programmatic set (ends empty), and a locator op cut short mid-type leaves a partial value -- both fall
+        short. White space doesn't count, since a page may trim it and an editor keeps line breaks as elements.
         ``root`` is a page or a frame (both resolve ``ref`` the same way)."""
         try:
             return bool(await root.eval_on_selector(
-                ref, "(e, n) => (('value' in e ? e.value : e.textContent) || '').length >= n", min_len))
+                ref, "(e, n) => (('value' in e ? e.value : e.textContent) || '').replace(/\\s/g, '').length >= n", min_len))
         except Exception:
             return True  # an odd target we cannot read: do not force a retype
 
@@ -2190,11 +2243,24 @@ class Session:
         """Focus a field over evaluate (not a locator op that can stall) and type the real keystrokes a
         controlled input accepts; select-all first so an existing value is replaced, not appended. ``root``
         is the page or frame that owns the field, ``keyboard`` the page keyboard (frames share it)."""
+        one_line = False
         try:
-            await root.eval_on_selector(ref, "e => { e.focus(); if (e.select) e.select(); }")
+            one_line = await root.eval_on_selector(ref, """e => { e.focus();
+                if (e.select) e.select(); else getSelection().selectAllChildren(e);
+                return e.tagName === 'INPUT'; }""")
         except Exception:
             pass
-        await keyboard.type(value)
+        await self._type_lines(keyboard, value, keyboard.type, one_line)
+
+    @staticmethod
+    async def _type_lines(keyboard, value, type_line, one_line=False):
+        """Types text without ever pressing Enter or Tab, which would send a message or leave the field: line breaks
+        and tabs go in as text, and as spaces in a field of one line."""
+        for piece in re.split(r"(\r\n|[\r\n\t])", value):
+            if piece and piece in "\r\n\t":
+                await keyboard.insert_text(" " if one_line else "\t" if piece == "\t" else "\n")
+            elif piece:
+                await type_line(piece)
 
     async def _fillable_gate(self, root, ref, selector):
         """Fail loud instead of silently no-op'ing on a fill target that cannot take text: a selector that
@@ -2223,16 +2289,18 @@ class Session:
         except Exception:
             pass
 
-    async def _ensure_filled(self, root, ref, val, keyboard):
+    async def _ensure_filled(self, root, ref, val, keyboard, pause=0.15):
         """After a fill, make sure the value actually stuck, and fail loud if it never does -- a silent empty
         fill is the worst failure mode. A React controlled input can drop a programmatic set outright or clear
         it a tick later. Re-check (by length, never by content) after a settle; if the field falls short,
         retype real keystrokes, then the native setter + input/change; if it is still empty, raise."""
         if not val:
             return
-        need = len(val)
+        need = _solid(val)
         if await self._took_value(root, ref, need):
-            await asyncio.sleep(0.15)  # a controlled input can clear a programmatic set a tick later
+            if not pause:
+                return
+            await asyncio.sleep(pause)  # a controlled input can clear a programmatic set a tick later
             if await self._took_value(root, ref, need):
                 return
         await self._type_into(root, ref, val, keyboard)  # real keystrokes a controlled input keeps
@@ -2253,6 +2321,11 @@ class Session:
         self._last_activity = time.time()
         self._guard_action_host(page)
         before = await self._effect_start("fill", page, selector)
+        await self._fill(page, selector, value, press_enter)
+        return await self._effect_result(before)
+
+    async def _fill(self, page, selector, value, press_enter=False, pause=0.15):
+        """Fills a field and returns how many characters, white space aside, it should hold."""
         ref = _ref(selector)
         val = self._secret(value, page)
 
@@ -2261,10 +2334,12 @@ class Session:
                 field = page.locator(ref).first
                 await _human.click(page, field)
                 try:
-                    await page.eval_on_selector(ref, "e => { if (e.select) e.select(); }")
+                    await page.eval_on_selector(
+                        ref, "e => { if (e.select) e.select(); else getSelection().selectAllChildren(e); }")
                 except Exception:
                     pass
-                await _human.type_text(page, val)
+                one_line = await page.eval_on_selector(ref, "e => e.tagName === 'INPUT'")
+                await self._type_lines(page.keyboard, val, functools.partial(_human.type_text, page), one_line)
             else:
                 await page.fill(ref, val, timeout=4000)
 
@@ -2275,14 +2350,14 @@ class Session:
             pass
         # make sure the value stuck -- a React controlled input can drop it or clear it a tick later; the
         # retype (evaluate focus + keyboard) succeeds even where locator actionability stalls
-        await self._ensure_filled(page, ref, val, page.keyboard)
+        await self._ensure_filled(page, ref, val, page.keyboard, pause)
         if press_enter:
             try:
                 await page.eval_on_selector(ref, "e => e.focus()")  # target the field without a locator op
             except Exception:
                 pass
             await page.keyboard.press("Enter")
-        return await self._effect_result(before)
+        return _solid(val)
 
     @_retry_on_disconnect(retry=False)
     async def type_text(self, selector, text, *, delay=50):
@@ -2676,6 +2751,7 @@ class Session:
         page = self._require_page()
         if selector:
             snap = await self._aria(page, page.locator(_ref(selector)))
+            await _quietly(page.aria_snapshot(mode="ai"), None)  # a part's snapshot drops every ref outside it
         else:
             taken = time.monotonic()
             snap = await self._aria(page)
@@ -2930,8 +3006,23 @@ class Session:
     async def drag_and_drop(self, source, target):
         page = self._require_page()
         before = await self._effect_start("drag", page, f"{source} -> {target}")
-        await page.drag_and_drop(_ref(source), _ref(target))
+        await self._drag_to(page, source, target)
         return await self._effect_result(before)
+
+    async def _drag_to(self, page, source, target):
+        # several moves on the way: a board that starts a drag after some distance never sees a single jump
+        await page.hover(_ref(source))
+        await page.mouse.down()
+        try:
+            await page.locator(_ref(target)).first.scroll_into_view_if_needed(timeout=5000)
+            box = await page.locator(_ref(target)).first.bounding_box(timeout=5000)
+            if not box:
+                raise RuntimeError(f"'{target}' is not visible, so nothing was dropped")
+            x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+            await page.mouse.move(x, y, steps=8)
+            await page.mouse.move(x, y)
+        finally:
+            await page.mouse.up()
 
     @_retry_on_disconnect
     async def tap(self, selector):

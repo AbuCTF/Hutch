@@ -10,14 +10,21 @@ INTERACTIVE = frozenset({
 })
 
 _LINE = re.compile(r'^(?P<indent>\s*)- (?P<role>[\w-]+)(?: "(?P<name>(?:[^"\\]|\\.)*)")?(?P<rest>.*)$')
+_QUOTED = re.compile(r"^(\s*)- '((?:[^']|'')*)'(:?.*)$")
 _REF = re.compile(r"\[ref=([^\]]+)\]")
 _BOX = re.compile(r" ?\[box=(-?\d+),(-?\d+),(\d+),(\d+)\]")
 _NOISE = re.compile(r" \[(?:active|box=[^\]]*)\]")
 _POINTER = " [cursor=pointer]"
 
 
+def _plain(line):
+    """A line whose name holds ": ", " #" and the like comes in YAML's single quotes; without them it reads as any other."""
+    m = _QUOTED.match(line)
+    return f"{m[1]}- {m[2].replace(chr(39) * 2, chr(39))}{m[3]}" if m else line
+
+
 def _parse(line):
-    m = _LINE.match(line)
+    m = _LINE.match(_plain(line))
     if not m:
         return None
     ref = _REF.search(m["rest"])
@@ -39,9 +46,9 @@ def interactive(snapshot):
         if not p:
             continue
         if p["ref"] and p["role"] == "heading":
-            out.append(_NOISE.sub("", line.strip()))
+            out.append(_NOISE.sub("", _plain(line).strip()))
         elif _actionable(p):
-            entry = _NOISE.sub("", line.strip()).rstrip(":")
+            entry = _NOISE.sub("", _plain(line).strip()).rstrip(":")
             if p["role"] in INTERACTIVE:
                 entry = entry.replace(_POINTER, "")
             if not p["name"] and "]: " not in p["rest"] and near:

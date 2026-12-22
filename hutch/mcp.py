@@ -160,6 +160,8 @@ def create_mcp_server():
             target = e.get("path") or e.get("url")
             return f"#{e['seq']} download {e['state']}: {e.get('filename')} {target or ''}".rstrip()
         if t == "filechooser":
+            if e.get("answered"):
+                return f"#{e['seq']} file chooser on{where}, answered"
             return (f"#{e['seq']} file chooser on{where}, answer with hutch_events action=files"
                     + (" (multiple)" if e.get("multiple") else ""))
         if t == "popup":

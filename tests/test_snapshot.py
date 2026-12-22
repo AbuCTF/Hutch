@@ -20,6 +20,12 @@ _SNAP = '''- generic [active] [ref=e1]:
     - button "inner" [ref=f1e2] [box=8,8,46,21]
   - button "Save" [ref=e11] [box=359,85,46,21]'''
 
+
+def test_a_control_whose_name_yaml_quotes_is_listed():
+    text = snapshot.interactive("""- 'button "Delete: all" [ref=e14]'\n- 'link "It''s #1" [ref=e15]'""")
+    assert 'button "Delete: all" [ref=e14]' in text and 'link "It\'s #1" [ref=e15]' in text
+
+
 _PAGE = b"""<title>shop</title><h1>Shop</h1>
 <nav><a href="/next">Next page</a></nav>
 <label>Email <input id=email></label>
