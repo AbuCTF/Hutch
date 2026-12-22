@@ -145,7 +145,10 @@ def main():
     settings, secrets = HOME / ".cursor/mcp.json", HOME / ".hutch/secrets.json"
 
     print(f"Hutch {old}, with its own installer", flush=True)
-    install(old, HUTCH_REF=f"v{old}", HUTCH_SRC=f"{RELEASES}/download/v{old}/hutch-{old}.tar.gz")
+    # without the old release's vision extra: on GitHub's Windows machine pip found no onnxruntime for the Python
+    # that installer picks, and it then installs nothing
+    install(old, HUTCH_REF=f"v{old}", HUTCH_SRC=f"{RELEASES}/download/v{old}/hutch-{old}.tar.gz",
+            HUTCH_EXTRAS="mcp,patchright")
     hutch("create", "work", "--url", f"{site}/login")
     time.sleep(2)
     hutch("stop", "work")
