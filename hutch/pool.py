@@ -144,15 +144,20 @@ class Pool:
         self._sessions[name] = session
         return session
 
-    async def get(self, name, *, launch=False, headless=None):
-        """A stopped profile starts in the mode asked for, else the one it was saved with; a running
-        browser keeps its mode."""
+    async def get(self, name, *, launch=False, headless=None, private=None):
+        """A stopped profile starts in the mode asked for, else the one it was saved with; a running browser keeps its
+        mode, so asking for a private one is refused while an open one runs."""
         session = self._sessions.get(name)
         if not session:
             raise NotFound(f"no session named '{name}'")
         if launch and not session.is_alive:
-            if headless is not None and session.launcher == "native" and not _browser.status(session.profile_dir):
-                session.headless = headless
+            running = _browser.status(session.profile_dir) if session.launcher == "native" else None
+            if session.launcher == "native" and not running:
+                session.headless = session.headless if headless is None else headless
+                session.private = session.private if private is None else private
+            elif private and not (running and running["owner"]):
+                raise NotReady(f"the browser of session '{name}' already runs with an open control port; end it first "
+                               f"with: hutch stop {name}")
             self._launching += 1
             try:
                 alive_count = sum(1 for s in self._sessions.values() if s.is_alive)

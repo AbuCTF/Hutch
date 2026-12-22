@@ -142,6 +142,30 @@ async def test_a_private_browser_has_no_port_and_nobody_joins_it(tmp_path):
         async with Pool(base_dir=str(tmp_path)) as later:
             again = await later.get("p", launch=True)
             assert again.private and browser.status(again.profile_dir)["ws"] is None
+            assert again.cdp_endpoint() == again._relay.url and other._sessions["p"].cdp_endpoint() is None
+
+
+@live
+async def test_a_profile_that_had_a_port_can_become_private(tmp_path):
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        await pool.create("old", headless=True)
+        async with Pool(base_dir=str(tmp_path)) as other:
+            with pytest.raises(NotReady, match="already runs with an open control port"):
+                await other.get("old", launch=True, private=True)
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        session = await pool.get("old", launch=True, private=True)
+        assert session.private and browser.status(session.profile_dir)["ws"] is None
+
+
+@live
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="only Linux has /proc")
+async def test_another_program_finds_no_way_in_through_proc(tmp_path):
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        session = await pool.create("p", headless=True, private=True)
+        for pid, ends in ((session._pid, (3, 4)), (os.getpid(), (session._relay._reader, session._relay._writer))):
+            for end in ends:
+                with pytest.raises(OSError):
+                    os.open(f"/proc/{pid}/fd/{end}", os.O_RDWR | os.O_NONBLOCK)
 
 
 @live

@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -252,7 +253,6 @@ def read_endpoint(user_data_dir):
 
 def free_port():
     """A loopback port nothing is listening on right now."""
-    import socket
     with contextlib.closing(socket.socket()) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
@@ -276,7 +276,6 @@ def publish_endpoint(user_data_dir, port):
 
 
 def _port_open(port):
-    import socket
     with contextlib.closing(socket.socket()) as s:
         s.settimeout(0.5)
         return s.connect_ex(("127.0.0.1", port)) == 0
@@ -546,7 +545,6 @@ def _require_proxy(proxy):
     from urllib.parse import urlparse
     u = urlparse(proxy if "://" in proxy else f"http://{proxy}")
     port = u.port or {"http": 80, "https": 443, "socks5": 1080, "socks4": 1080}.get(u.scheme, 8080)
-    import socket
     try:
         with socket.create_connection((u.hostname or "127.0.0.1", port), timeout=3):
             pass
@@ -688,15 +686,17 @@ def keep_private(user_data_dir):
 def _pipes(args, popen):
     """Puts a pair of pipes between this process and the browser. Returns the arguments, what to close here once it
     runs, and the two ends that stay."""
-    (take, commands), (events, give) = os.pipe(), os.pipe()
     if sys.platform == "win32":
         import msvcrt
+        (take, commands), (events, give) = os.pipe(), os.pipe()
         handles = [msvcrt.get_osfhandle(fd) for fd in (take, give)]
         for handle in handles:
             os.set_handle_inheritable(handle, True)
         popen["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
         args = [args[0], f"--remote-debugging-io-pipes={handles[0]},{handles[1]}", *args[1:]]
     else:
+        # sockets, because every program of the same user can open a pipe of another one through /proc/PID/fd
+        take, commands, events, give = (end.detach() for _ in range(2) for end in socket.socketpair())
         popen["pass_fds"] = (take, give)
         args = [sys.executable, "-I", "-S", "-c", _pipe.CHILD, str(take), str(give), *args]
     return args, (take, give), (events, commands)

@@ -1740,7 +1740,7 @@ class Session:
             yield
         except asyncio.CancelledError:
             if self._load_rule:
-                self._load_drop = time.monotonic() + 1.0  # one may be on its way to us
+                self._load_drop = time.monotonic() + 5.5  # the driver goes on with a click for up to 5 s
                 for asker in list(self._load_askers):
                     asker.cancel()
             raise
@@ -2114,7 +2114,10 @@ class Session:
         self._front = pages[best[1]] if best[0][0] or _is_web(pages[best[1]]) else None
 
     def cdp_endpoint(self):
-        """The browser-level CDP websocket URL, or None when the browser is not running."""
+        """The browser-level CDP websocket URL, or None when the browser is not running. The one of a private browser
+        lets everybody in who knows it, so keep it out of logs and files; other programs get None."""
+        if self._relay and not self._relay.gone:
+            return self._relay.url
         if self.endpoint:
             return _browser.resolve_endpoint(self.endpoint)
         ep = _browser.read_endpoint(self.profile_dir)
@@ -4488,6 +4491,7 @@ class Session:
         self.state = SessionState.PAUSED
         self.pause_reason = reason
         self._resume_event.clear()
+        self._load_drop = 0.0
         if not self.headless:
             for page in list(self._agent_pages):
                 with contextlib.suppress(KeyError):  # with nobody listening Chrome shows its own window again

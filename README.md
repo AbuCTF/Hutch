@@ -222,9 +222,11 @@ old pictures.
 **Who can drive the browser.** Hutch's browser listens on a control port of this computer, so that the command line,
 an agent and a person's window can share it. That port has no password: any program here, also one of another user, can
 find it, read the profile's sign-ins and act in it. `Pool.create(name, private=True)` leaves the port out. Then only the
-program that started the browser can drive it, and the browser ends with that program. `hutch open` still opens such a
-profile for a person, without a way in for agents. Pages can tell: `navigator.webdriver` is true. On Linux the cookie
-file of any Hutch profile can be read by programs of the same user, private or not.
+program that started the browser can drive it, and the browser ends with that program; `Pool.get(name, launch=True,
+private=True)` does so for a profile that had a port before. `hutch open` still opens such a profile for a person,
+without a way in for agents. Pages can tell: `navigator.webdriver` is true. It keeps out programs that look for a way in,
+not one that may debug your other programs or read your files: on Linux any program of the same user can read the cookie
+file of a profile, private or not.
 
 `HUTCH_TOOLS=lean` in the server's environment offers only `hutch_do`, `hutch_screenshot` and `hutch_call`, which
 reach everything the full list does for about a tenth of its tokens: `hutch connect --few-tools`. Single tools can be
