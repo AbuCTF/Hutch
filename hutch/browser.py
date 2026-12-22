@@ -14,6 +14,8 @@ import urllib.parse
 import urllib.request
 import warnings
 
+from . import pipe as _pipe
+
 # browsers are detached on purpose and outlive the Popen object that started them
 warnings.filterwarnings("ignore", message="subprocess .* is still running", category=ResourceWarning)
 
@@ -397,7 +399,9 @@ def status(user_data_dir):
         "proxy": state.get("proxy") if state.get("pid") == pid else None,
         "agent_access": bool(ep),
         # one for agents that does not answer is starting or closing; one without debugging is a person signing in
-        "changing": not ep and state.get("pid") == pid and bool(state.get("debug")),
+        "changing": not ep and state.get("pid") == pid and bool(state.get("debug")) and not state.get("owner"),
+        # the program that holds its pipe, when no other can drive it
+        "owner": state.get("owner") if state.get("pid") == pid else None,
     }
 
 
@@ -436,29 +440,36 @@ def headless_display(screen, desktop, *, touch=False, window_size=None):
     return [f"--screen-info={{0,0 {width}x{height} {edge}={inset}}}", _POINTER[bool(touch)]], window
 
 
-def forget_tabs(user_data_dir):
-    """Delete the saved session so Chrome has no tabs to reopen, whatever its startup setting says.
+def saved_tabs(user_data_dir):
+    """The files Chrome would reopen tabs from.
 
-    Chrome keeps it in Sessions/ and, when its encrypted-session field trial is on, in Sessions_Encrypted/ too;
-    it restores from either, so every Sessions* folder is emptied.
+    Chrome keeps them in Sessions/ and, when its encrypted-session field trial is on, in Sessions_Encrypted/ too;
+    it restores from either, so every Sessions* folder counts.
     """
+    found = []
     if not os.path.isdir(user_data_dir):
-        return
+        return found
     for profile in ("Default", *(d for d in os.listdir(user_data_dir) if d.startswith("Profile "))):
         root = os.path.join(user_data_dir, profile)
         if not os.path.isdir(root):
             continue
         folders = [os.path.join(root, d) for d in os.listdir(root) if d.startswith("Sessions")]
         saved = [os.path.join(d, f) for d in folders if os.path.isdir(d) for f in os.listdir(d)]
-        for path in saved + [os.path.join(root, n) for n in ("Current Session", "Current Tabs", "Last Session",
-                                                             "Last Tabs")]:
-            with contextlib.suppress(FileNotFoundError, IsADirectoryError):
-                os.remove(path)
+        found += saved + [os.path.join(root, n) for n in ("Current Session", "Current Tabs", "Last Session", "Last Tabs")
+                          if os.path.isfile(os.path.join(root, n))]
+    return found
+
+
+def forget_tabs(user_data_dir):
+    """Delete the saved session so Chrome has no tabs to reopen, whatever its startup setting says."""
+    for path in saved_tabs(user_data_dir):
+        with contextlib.suppress(FileNotFoundError, IsADirectoryError):
+            os.remove(path)
 
 
 def build_args(user_data_dir, *, headless=False, debug=True, restore=True, url=None,
                proxy=None, proxy_bypass=None, strict_proxy=True, window_size=None, user_agent=None,
-               window_class=None, maximize=True, screen=None, touch=False, port=None, extra=()):
+               window_class=None, maximize=True, screen=None, touch=False, port=None, pipe=False, extra=()):
     """Chrome's command line: the profile, a debugging port, and nothing that changes how it looks.
 
     Headed Chrome gets no flag a page can notice and none that paints a warning bar. Headless
@@ -470,7 +481,9 @@ def build_args(user_data_dir, *, headless=False, debug=True, restore=True, url=N
         "--no-default-browser-check",
         *_COMPAT_ARGS,
     ]
-    if debug:
+    if pipe:
+        args.append("--remote-debugging-pipe")
+    elif debug:
         # never port 0: Chromium turns navigator.webdriver on for exactly that value
         args.append(f"--remote-debugging-port={port or free_port()}")
     if restore:
@@ -594,30 +607,37 @@ def external_extensions():
     return found
 
 
-def refuse_external_extensions(user_data_dir):
-    """Mark system-pushed extensions as uninstalled in the profile, so they never inject into pages."""
-    ids = external_extensions()
-    if not ids:
-        return
+def set_preference(user_data_dir, group, name, change):
+    """Rewrite one setting in the file of a browser that is not running. ``change`` gets the value it has, or None, and
+    returns the new one. Returns the value it had."""
     path = os.path.join(user_data_dir, "Default", "Preferences")
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             prefs = json.load(f)
     except (OSError, ValueError):
         prefs = {}
-    extensions = prefs.setdefault("extensions", {})
-    refused = set(extensions.get("external_uninstalls") or [])
-    if ids <= refused:
-        return
-    extensions["external_uninstalls"] = sorted(refused | ids)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(prefs, f)
+    before = prefs.setdefault(group, {}).get(name)
+    after = change(before)
+    if after != before:
+        prefs[group][name] = after
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(prefs, f)
+    return before
+
+
+def refuse_external_extensions(user_data_dir):
+    """Mark system-pushed extensions as uninstalled in the profile, so they never inject into pages."""
+    ids = external_extensions()
+    if ids:
+        set_preference(user_data_dir, "extensions", "external_uninstalls",
+                       lambda refused: refused if ids <= set(refused or []) else sorted(set(refused or []) | ids))
 
 
 def spawn(user_data_dir, *, browser=None, headless=False, debug=True, tie_to_parent=False,
-          env=None, timeout=20.0, **kw):
-    """Start a detached browser on the profile. Returns status() once it is reachable.
+          env=None, timeout=20.0, pipe=False, **kw):
+    """Start a detached browser on the profile. Returns status() once it is reachable, or with ``pipe`` at once, with
+    the two descriptors for hutch.pipe.Relay under "pipe".
 
     If the profile is already open, chromium hands the request to the running instance
     (new window / url) and the existing browser is returned instead.
@@ -626,7 +646,7 @@ def spawn(user_data_dir, *, browser=None, headless=False, debug=True, tie_to_par
     if (taken := main_profile(user_data_dir)):
         raise BrowserError(f"{user_data_dir} is the everyday {taken} profile, hutch only launches a browser "
                            f"on a profile of its own (use 'hutch attach {taken}' to borrow that browser)")
-    os.makedirs(user_data_dir, exist_ok=True)
+    keep_private(user_data_dir)
     running = status(user_data_dir)
     if running:
         return running
@@ -648,16 +668,45 @@ def spawn(user_data_dir, *, browser=None, headless=False, debug=True, tie_to_par
     if not kw.get("url") and not os.path.isdir(os.path.join(user_data_dir, "Default", "Sessions")):
         # first launch: blank tab instead of the new-tab page and its google fetches
         kw["url"] = "about:blank"
-    port = free_port() if debug else None
-    args = [executable] + build_args(user_data_dir, headless=headless, debug=debug, port=port, **kw)
+    port = free_port() if debug and not pipe else None
+    args = [executable] + build_args(user_data_dir, headless=headless, debug=debug, port=port, pipe=pipe, **kw)
     log = open(os.path.join(user_data_dir, _LOG_FILE), "wb")
     popen = {"stdout": log, "stderr": log, "stdin": subprocess.DEVNULL, "env": {**os.environ, **(env or {})}}
     return _launch(user_data_dir, args, popen, log, headless=headless, debug=debug, browser=browser,
-                   executable=executable, tie_to_parent=tie_to_parent, timeout=timeout, kw=kw, port=port)
+                   executable=executable, tie_to_parent=tie_to_parent, timeout=timeout, kw=kw, port=port, pipe=pipe)
+
+
+def keep_private(user_data_dir):
+    """Make the profile's folder, open to its user only: sign-ins are in it, and the address that controls the browser."""
+    os.makedirs(user_data_dir, exist_ok=True)
+    if sys.platform != "win32":
+        with contextlib.suppress(OSError):  # somebody else's folder
+            os.chmod(user_data_dir, 0o700)
+
+
+def _pipes(args, popen):
+    """Puts a pair of pipes between this process and the browser. Returns the arguments, what to close here once it
+    runs, and the two ends that stay."""
+    (take, commands), (events, give) = os.pipe(), os.pipe()
+    if sys.platform == "win32":
+        import msvcrt
+        handles = [msvcrt.get_osfhandle(fd) for fd in (take, give)]
+        for handle in handles:
+            os.set_handle_inheritable(handle, True)
+        popen["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
+        args = [args[0], f"--remote-debugging-io-pipes={handles[0]},{handles[1]}", *args[1:]]
+    else:
+        popen["pass_fds"] = (take, give)
+        args = [sys.executable, "-I", "-S", "-c", _pipe.CHILD, str(take), str(give), *args]
+    return args, (take, give), (events, commands)
 
 
 def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, executable, tie_to_parent,
-            timeout, kw, port=None):
+            timeout, kw, port=None, pipe=False):
+    tabs = saved_tabs(user_data_dir)
+    theirs = ours = ()
+    if pipe:
+        args, theirs, ours = _pipes(args, popen)
     if sys.platform == "win32":
         popen["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
         if not tie_to_parent:
@@ -672,21 +721,28 @@ def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, execut
         # the parent's job forbids breakaway; the browser then shares its lifetime
         popen["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
         proc = subprocess.Popen(args, **popen)
+    for fd in theirs:
+        os.close(fd)
     if tie_to_parent and sys.platform == "win32":
         with contextlib.suppress(Exception):
             _kill_with_parent(proc)
     log.close()
     with open(os.path.join(user_data_dir, _STATE_FILE), "w") as f:
         json.dump({"pid": proc.pid, "headless": headless, "browser": browser, "executable": executable,
-                   "debug": debug, "proxy": kw.get("proxy"), "started": time.time()}, f)
+                   "debug": debug, "proxy": kw.get("proxy"), "started": time.time(),
+                   **({"owner": os.getpid()} if pipe else {})}, f)
+    if pipe:
+        return {"pid": proc.pid, "port": None, "ws": None, "headless": headless, "browser": browser,
+                "agent_access": False, "process": proc, "pipe": ours}
     if not debug:
         return {"pid": proc.pid, "port": None, "ws": None, "headless": headless,
                 "browser": browser, "agent_access": False, "process": proc}
+    reopens = kw.get("restore") and bool(tabs)
     deadline = time.time() + timeout
     while time.time() < deadline:
         ep = read_endpoint(user_data_dir) or (publish_endpoint(user_data_dir, port) if port else None)
         if ep:
-            _settle(ep[0])
+            _settle(ep[0], 3 if reopens else 0)
             return {"pid": proc.pid, "port": ep[0], "ws": ep[1], "headless": headless,
                     "browser": browser, "agent_access": True, "process": proc}
         if proc.poll() is not None:
@@ -700,8 +756,8 @@ def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, execut
     raise BrowserError(f"browser did not expose a debugging port within {timeout:.0f}s")
 
 
-def _settle(port, timeout=3.0):
-    """Wait for session-restore to finish creating tabs; attaching earlier misses them."""
+def _settle(port, rounds, timeout=3.0):
+    """Wait for the first tab, and for session-restore to finish creating tabs: attaching earlier misses them."""
     last, stable, deadline = None, 0, time.time() + timeout
     while time.time() < deadline:
         try:
@@ -709,10 +765,10 @@ def _settle(port, timeout=3.0):
         except Exception:
             return
         stable = stable + 1 if count == last and count > 0 else 0
-        if stable >= 3:
+        if stable >= rounds and count > 0:
             return
         last = count
-        time.sleep(0.1)
+        time.sleep(0.1 if rounds else 0.02)
 
 
 async def cdp_call(ws_url, method, params=None, timeout=5.0):

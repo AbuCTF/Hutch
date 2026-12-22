@@ -23,6 +23,7 @@ from . import devtools as _devtools
 from . import driver as _driver
 from . import hold as _hold
 from . import human as _human
+from . import pipe as _pipe
 from . import config as _config
 from . import reader as _reader
 from . import secrets as _secrets
@@ -748,9 +749,12 @@ class Session:
                  proxy=None, headless=False, ignore_https_errors=False, tags=None,
                  capture=True, browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
                  block_private=False, driver="patchright", humanize=False, nav_timeout=None, restore=False,
-                 observe_responses=None, effects="standard", auto_clear=False, chrome_args=None):
+                 observe_responses=None, effects="standard", auto_clear=False, chrome_args=None, private=False):
         self.name = name
         self.chrome_args = _browser.check_extra_args(chrome_args)
+        # no other program can drive the browser, and it ends with this one; sticks to the profile (hutch/pipe.py)
+        self.private = bool(private)
+        self._relay = None
         # how long goto() waits for a page to load before it gives up (milliseconds); sticks to the profile
         self.nav_timeout = int(nav_timeout or DEFAULT_NAV_TIMEOUT)
         # move, click, type and scroll with a person's timing instead of teleporting; sticks to the profile
@@ -879,6 +883,7 @@ class Session:
             "require_proxy": self.require_proxy,
             "noise": self.noise,
             "block_private": self.block_private,
+            "private": self.private,
             "restore": self.restore,
             "driver": self.driver,
             "humanize": self.humanize,
@@ -916,6 +921,7 @@ class Session:
             strict_proxy=meta.get("strict_proxy", True),
             require_proxy=meta.get("require_proxy", False),
             block_private=meta.get("block_private", False),
+            private=meta.get("private", False),
             driver=meta.get("driver") or "patchright",
             humanize=meta.get("humanize", False),
             nav_timeout=meta.get("nav_timeout"),
@@ -980,6 +986,11 @@ class Session:
                                    f"end it with: hutch stop {self.name}")
             await asyncio.sleep(0.1)
             running = _browser.status(self.profile_dir)
+        if running and running["owner"]:
+            raise NotReady(f"the browser of session '{self.name}' is private to the program that started it "
+                           f"(pid {running['owner']})")
+        if running and self.private:
+            raise NotReady(f"session '{self.name}' is private and its browser is open to other programs; close it first")
         if running and self.proxy and running.get("proxy") != self.proxy.server:
             raise NotReady(f"session '{self.name}' is open without its proxy {self.proxy.server} "
                                f"(running with {running.get('proxy') or 'none'}); stop it first")
@@ -1031,17 +1042,42 @@ class Session:
         if not self.restore or self._load_rule:  # tabs would load before anyone can be asked about them
             await asyncio.to_thread(_browser.forget_tabs, self.profile_dir)
         kw = await asyncio.to_thread(self.spawn_options, restore=True)
+        ahead = await asyncio.to_thread(_hold.LoadHold.turn_off_ahead, self.profile_dir) if self._load_rule else None
         if not self.restore or self._load_rule:
             kw["url"] = "about:blank"  # instead of Chrome's New Tab page, which nobody asked for
         # headed browsers outlive their launcher; headless ones die with it
         info = await asyncio.to_thread(_browser.spawn, self.profile_dir,
-                                       tie_to_parent=self.headless, **kw)
-        await self._connect(playwright, info, owned=True)
+                                       tie_to_parent=self.headless, pipe=self.private, **kw)
+        if self.private:
+            if "pipe" not in info:
+                raise NotReady(f"the browser of session '{self.name}' was started by another program just now")
+            self._relay = _pipe.Relay(*info.pop("pipe"))
+            try:
+                info["ws"] = (await self._relay.start()).url
+                await self._tabs_settled(self._relay, info)
+            except BaseException:
+                await self._relay.stop()
+                raise
+        await self._connect(playwright, info, owned=True, ahead=ahead)
 
-    async def _connect(self, playwright, info, *, owned):
+    async def _tabs_settled(self, relay, info):
+        """Waits until a private browser answers and has opened its tabs; attaching earlier misses some."""
+        last, same = 0, 0
+        while same < (3 if self.restore else 1):
+            try:
+                found = await relay.call("Target.getTargets", timeout=20)
+            except (ConnectionError, asyncio.TimeoutError):
+                raise _browser.BrowserError(f"the browser did not start (exit code {info['process'].poll()}), see "
+                                            f"{os.path.join(self.profile_dir, 'hutch_browser.log')}") from None
+            count = sum(t["type"] == "page" for t in found["targetInfos"])
+            same = same + 1 if count and count == last else 0
+            last = count
+            await asyncio.sleep(0.05)
+
+    async def _connect(self, playwright, info, *, owned, ahead=None):
         self._ws = info["ws"]
         if self._load_rule:
-            await self._start_load_hold()
+            await self._start_load_hold(ahead)
         self._browser = await playwright.chromium.connect_over_cdp(info["ws"], no_defaults=True)
         self._context = self._browser.contexts[0]
         self._owned = owned
@@ -1120,8 +1156,10 @@ class Session:
         _log.info("session '%s': browser gone, hibernating", self.name)
         self._stop_watchdog()
         hold, self._load_hold, self._unheld = self._load_hold, None, False
-        if hold:
-            asyncio.ensure_future(hold.stop())
+        relay, self._relay = self._relay, None
+        for part in (hold, relay):
+            if part:
+                asyncio.ensure_future(part.stop())
         hook = self._response_hook
         self._response_hook = None
         if self.context:
@@ -1455,6 +1493,8 @@ class Session:
         human or background tab never steals the agent's focus."""
         if not self._follow_new_tab_until or time.time() >= self._follow_new_tab_until:
             return
+        if page.url.startswith(_hold.SETTINGS):  # the hold's own, there for a moment
+            return
         self._follow_new_tab_until = 0.0  # consume: just the first tab this action opened
         self._claim(page)
         self._focus = page
@@ -1608,17 +1648,17 @@ class Session:
         if before:
             await before.stop()
 
-    async def _start_load_hold(self):
+    async def _start_load_hold(self, ahead=None):
         callback, frames = self._load_rule
         self._load_hold = await _hold.LoadHold(
             self._ws, functools.partial(self._ask_about_load, callback), frames=frames, lost=self._on_hold_lost,
-            aside=self._settings_tab).start()
+            aside=self._settings_tab, ahead=ahead).start()
 
     async def _settings_tab(self, close):
         """Closes the tab the hold needed for a moment, once the driver has seen it, so that nothing drives it."""
         page = None
         for _ in range(50 if self._browser else 0):
-            page = next((p for p in self._pages if p.url.startswith(_hold.SETTINGS)), None)
+            page = next((p for p in self._pages if not p.is_closed() and p.url.startswith(_hold.SETTINGS)), None)
             if page:
                 break
             await asyncio.sleep(0.02)
@@ -4945,7 +4985,7 @@ class Session:
             await cdp.send("Browser.close")
         except Exception:
             pass
-        await _browser.wait_closed(self.profile_dir, self._pid)
+        await _browser.wait_closed(self.profile_dir, self._pid, linger=15.0 if self._relay else 3.0)
 
     async def _teardown(self, *, keep_browser=False, clear_capture=True):
         self._closing = True
@@ -4983,6 +5023,10 @@ class Session:
             hold, self._load_hold, self._unheld = self._load_hold, None, False
             if hold:
                 await hold.stop()
+                await hold.put_back(self.profile_dir)
+            relay, self._relay = self._relay, None
+            if relay:
+                await relay.stop()
             self._agent_pages = weakref.WeakSet()
             self._target_ids = weakref.WeakKeyDictionary()
             self._target_jobs = weakref.WeakKeyDictionary()
@@ -5055,6 +5099,7 @@ class Session:
             "browser": self.browser,
             "driver": self.driver,
             "block_private": self.block_private,
+            "private": self.private,
             "humanize": self.humanize,
             "nav_timeout": self.nav_timeout,
             "effects": self.effects,

@@ -67,7 +67,7 @@ jobs:
   smoke:
     name: smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -103,6 +103,11 @@ jobs:
         continue-on-error: true
       - name: End-to-end smoke (create, launch, screenshot, destroy)
         run: python scripts/smoke.py
+      - name: What an agent does, on a real Chrome (macOS, Windows; Linux runs every test above)
+        if: runner.os != 'Linux'
+        run: |
+          python -m pip install -e ".[all,dev]"
+          python -m pytest -q tests/test_private.py tests/test_mcp.py tests/test_steps.py tests/test_approval.py tests/test_hold.py tests/test_refs.py tests/test_browser.py
 
   installer:
     name: installer (${{ matrix.os }}${{ matrix.shell && ', ' }}${{ matrix.shell }})

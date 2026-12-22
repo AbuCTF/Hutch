@@ -2,6 +2,8 @@
 
 import asyncio
 import http.server
+import json
+import os
 import threading
 import time
 
@@ -222,6 +224,15 @@ class Waiting(Asked):
             raise
 
 
+@pytest.mark.asyncio
+async def test_the_settings_tab_of_a_hold_is_never_the_one_that_is_driven(held, site):
+    session, asked = held
+    for _ in range(3):
+        await session.click("h1")  # a tab that opens right after a click is followed
+        await session.hold_loads(asked)
+        assert session._active_page().url == site.url + "/" and await session.evaluate("document.title") == "Home"
+
+
 async def _until(true, seconds=3):
     end = time.monotonic() + seconds
     while not true():
@@ -319,3 +330,27 @@ async def test_a_lost_connection_ends_the_browser(held, site):
     assert session.events.since(0, {"hold_lost"})
     done = (await asyncio.gather(going, return_exceptions=True))[0]
     assert isinstance(done, Exception) or "connection" in done["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_browser_started_with_a_hold_fetches_nothing_ahead_and_gets_its_setting_back(site, tmp_path):
+    def setting(profile):
+        with open(os.path.join(profile, "Default", "Preferences"), encoding="utf-8") as f:
+            return json.load(f).get("net", {}).get("network_prediction_options")
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        session = await pool.create("early", headless=True, launch=False)
+        asked = []
+
+        async def ask(load):
+            asked.append(load["url"])
+            return True
+        await session.hold_loads(ask)
+        await pool.get("early", launch=True)
+        assert [p["url"] for p in await session.pages()] == ["about:blank"]
+        assert setting(session.profile_dir) == 2
+        site.seen.clear()
+        await session.goto(site.url + "/ahead")
+        await asyncio.sleep(1.5)
+        assert asked == [site.url + "/ahead"] and not [s for s in site.seen if s.split()[1] in ("/two", "/end", "/pop", "/post")]
+        await session.close()
+        assert setting(session.profile_dir) != 2

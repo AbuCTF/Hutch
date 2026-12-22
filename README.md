@@ -190,6 +190,13 @@ of a redirect, a new tab, a download, an address the person typed. Chrome waits 
 answers. Only `True` lets it go; a refused load leaves the page as it is and the agent reads the reason. Chrome's
 "Preload pages" is off meanwhile, because a site could otherwise have pages fetched ahead without a question.
 
+**Who can drive the browser.** Hutch's browser listens on a control port of this computer, so that the command line,
+an agent and a person's window can share it. That port has no password: any program here, also one of another user, can
+find it, read the profile's sign-ins and act in it. `Pool.create(name, private=True)` leaves the port out. Then only the
+program that started the browser can drive it, and the browser ends with that program. `hutch open` still opens such a
+profile for a person, without a way in for agents. Pages can tell: `navigator.webdriver` is true. On Linux the cookie
+file of any Hutch profile can be read by programs of the same user, private or not.
+
 `HUTCH_TOOLS=lean` in the server's environment offers only `hutch_do`, `hutch_screenshot` and `hutch_call`, which
 reach everything the full list does for about a tenth of its tokens: `hutch connect --few-tools`. Single tools can be
 added by name, as in `HUTCH_TOOLS=lean,network,request`. With less than the full list the agent need not name a session:

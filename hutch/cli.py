@@ -151,7 +151,7 @@ def _launch(s, *, headless=None, url=None, debug=True):
         ui.note(f"{ui.mark('warn', sys.stderr)} No screen here, so {s.name} runs without a window.")
         s.headless = True
     try:
-        return browser.spawn(s.profile_dir, debug=debug, url=url, **s.spawn_options())
+        return browser.spawn(s.profile_dir, debug=debug and not s.private, url=url, **s.spawn_options())
     except browser.BrowserError as e:
         raise _browser_fail(e, s) from None
 

@@ -17,6 +17,8 @@ import functools
 import json
 import logging
 
+from . import browser as _browser
+
 _log = logging.getLogger(__name__)
 
 _ANSWER_TIMEOUT = 10.0
@@ -39,7 +41,7 @@ class LoadHold:
     ``lost`` is called once when the connection ends without stop(). ``aside`` is awaited with a function that closes
     the settings tab this opens for a moment, so that whoever watches the tabs can see it come and go."""
 
-    def __init__(self, ws_url, decide, *, frames=False, lost=None, aside=None):
+    def __init__(self, ws_url, decide, *, frames=False, lost=None, aside=None, ahead=None):
         self.ws_url, self.decide, self.frames, self.lost, self.aside = ws_url, decide, frames, lost, aside
         self._http = self._ws = self._reader = None
         self._answers = {}
@@ -48,7 +50,8 @@ class LoadHold:
         self._opening = {}   # a new tab whose first load has not come yet: the tab that opened it
         self._hops = {}      # Chrome's id of a load: the address it was last sent to
         self._asking = {}    # task: (frame, Chrome's id of the load) it is about, None for other work
-        self._ahead = None   # what "Preload pages" was before
+        self._ahead = ahead  # what "Preload pages" was before
+        self._off = ahead is not None  # it was turned off before the browser started
         self._stopped = False
 
     @property
@@ -70,7 +73,7 @@ class LoadHold:
             await self._send("Target.setAutoAttach", {
                 "autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True,
                 "filter": [{"type": "page"}, {"exclude": True}]})
-            before = await self._preload_pages(2)
+            before = self._ahead if self._off else await self._preload_pages(2)
             self._ahead = before if before != 2 else None
         except BaseException:
             await self.stop()
@@ -90,6 +93,7 @@ class LoadHold:
         if self._ahead is not None and self._ws is not None and not self._ws.closed:
             with contextlib.suppress(Exception):
                 await self._preload_pages(self._ahead)
+                self._ahead = None
         if self._ws is not None:
             with contextlib.suppress(Exception):
                 await self._ws.close()
@@ -164,6 +168,19 @@ class LoadHold:
         for task, about in self._asking.items():
             if about and is_it(*about):
                 task.cancel()
+
+    @staticmethod
+    def turn_off_ahead(user_data_dir):
+        """Turns "Preload pages" off in a profile whose browser is not running, which needs no settings page. Returns
+        what it was; 1 is Chrome's own choice."""
+        before = _browser.set_preference(user_data_dir, *_AHEAD.split("."), lambda _: 2)
+        return 1 if before is None else before
+
+    async def put_back(self, user_data_dir):
+        """Gives "Preload pages" its old value when the browser closed before that could be done in it."""
+        if self._ahead is not None and _browser.status(user_data_dir) is None:
+            _browser.set_preference(user_data_dir, *_AHEAD.split("."), lambda _: self._ahead)
+            self._ahead = None
 
     async def _preload_pages(self, value):
         """Sets "Preload pages" on Chrome's own settings page, in a tab that is there for a moment, since that is the
