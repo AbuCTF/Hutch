@@ -36,6 +36,8 @@ _PAGES = {
     "/popup": "<a href=/form target=_blank>Open form</a>",
     "/file": """<input type=file id=f hidden onchange="document.title=f.files[0].name"><button onclick="f.click()">Attach</button>""",
     "/clears": """<input aria-label=Code id=c><script>let once = 0; c.oninput = () => { if (!once++) setTimeout(() => c.value = '', 60) }</script>""",
+    "/chat": """<input aria-label=Message id=m><button onclick="log.textContent += '[' + m.value + ']'; m.value = ''">Send</button>
+        <p id=log></p><script>let once = 0; m.oninput = () => { if (!once++) setTimeout(() => m.value = '', 60) }</script>""",
     "/part": "<main aria-label=Main><button>In</button></main><button onclick=\"document.title='out'\">Out</button>",
     "/swap": "<div id=x><button onclick=\"x.innerHTML = '<button>Other</button>'\">First</button></div>",
 }
@@ -210,6 +212,14 @@ async def test_upload_through_a_button(session, site, tmp_path):
 async def test_a_field_the_page_clears_is_filled_again(session, site):
     r = await session.do(f'open {site}/clears\ntype "Code" "4711"')
     assert await session._require_page().evaluate("c.value") == "4711", r
+
+
+@live
+@pytest.mark.parametrize("send", ['click "Send"', 'press "Send" Enter'])
+async def test_a_field_is_checked_before_it_is_sent_and_left_empty_after(session, site, send):
+    r = await session.do(f'open {site}/chat\ntype "Message" "hi"\n{send}')
+    page = session._require_page()
+    assert await page.evaluate("[m.value, log.textContent]") == ["", "[hi]"], r
 
 
 @live

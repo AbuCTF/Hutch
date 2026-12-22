@@ -304,6 +304,9 @@ class Run:
 
     async def step(self, step, last):
         tab = self.s._active_page()
+        if step.verb != "type":
+            # before the step and never after it: a page empties a field on purpose once its text is sent
+            await self._keep_typed()
         before = {"kind": "click", "started": time.time()}
         if step.verb not in _READS and tab is not None:
             with contextlib.suppress(Exception):
@@ -314,7 +317,7 @@ class Run:
         settle = await getattr(self, f"_{step.verb}")(step)
         if step.verb not in _READS | _QUIET:
             self._page = None
-        if step.verb != "type" or last:
+        if last:
             await self._keep_typed()
         if step.expect is not None:
             await self._wait_text(step.expect, EXPECT_WAIT, False)
@@ -493,7 +496,6 @@ class Run:
     async def _press(self, step):
         tab = self.s._require_page()
         self.s._guard_action_host(tab)
-        await self._keep_typed()
         if step.target is not None:
             await tab.focus(f"aria-ref={await self._ref(step.target)}", timeout=5000)
         try:
