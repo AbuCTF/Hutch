@@ -320,7 +320,7 @@ async def test_a_lost_connection_ends_the_browser(held, site):
     await asyncio.sleep(1)
     assert asked
     pid = session._pid
-    await session._load_hold._ws.close()
+    await session._load_hold._wire._ws.close()
     for _ in range(60):
         await asyncio.sleep(0.1)
         if not __import__("hutch.browser").browser._pid_alive(pid):

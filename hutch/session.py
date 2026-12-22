@@ -30,6 +30,7 @@ from . import secrets as _secrets
 from . import snapshot as _snapshot
 from . import solver as _solver
 from . import steps as _steps
+from . import watch as _watch
 from .context import Context, Snapshot
 from .errors import NotReady
 from .events import EventLog
@@ -831,6 +832,7 @@ class Session:
         self._loads_decided = asyncio.Event()
         self._load_askers = set()
         self._load_drop = 0.0     # until when a load is refused because the step that caused it was stopped
+        self._views = set()       # live views, see watch()
         self._ws = None           # the browser's DevTools address
         self._read_at = weakref.WeakKeyDictionary()  # page: when hutch_do last read it, by the page's own clock
         self._documents = weakref.WeakKeyDictionary()  # page: {the driver's name of a document: the page's own}
@@ -1157,7 +1159,7 @@ class Session:
         self._stop_watchdog()
         hold, self._load_hold, self._unheld = self._load_hold, None, False
         relay, self._relay = self._relay, None
-        for part in (hold, relay):
+        for part in (hold, relay, *self._views):
             if part:
                 asyncio.ensure_future(part.stop())
         hook = self._response_hook
@@ -1620,6 +1622,31 @@ class Session:
         info["by"] = "caller"
         return answer is not None and answer is not False, answer if isinstance(answer, str) else None
 
+    async def watch(self, on_frame, on_page=None, *, width=None, height=None, scale=1, quality=70, fps=30):
+        """Show the tab this session drives to a person, live. Returns a View with send(), resize(), pause(), resume()
+        and stop().
+
+        ``on_frame`` is awaited with {jpeg, width, height, scale, scroll_x, scroll_y, url, title, tab} whenever the page
+        looks different, at most ``fps`` times a second and never before it has returned from the last picture.
+        ``width`` and ``height`` are CSS pixels, ``scale`` the picture's pixels for each of them. ``on_page`` is awaited
+        with {url, title, tab, loading, back, forward, menu} when one of these changes: ``back`` and ``forward`` say
+        whether there is a page to go to, ``menu`` is a list box the person opened, which no picture shows.
+
+        ``width``, ``height`` and ``scale`` give a headless browser a window of that size, which it keeps afterwards. A
+        browser with a window on a screen keeps its own. The view follows the session to another tab, and goes on
+        while a page load waits for an answer. ``View.send`` is for the person's own hands: it asks nobody."""
+        for callback in (on_frame, on_page):
+            if callback is not None and not callable(callback):
+                raise ValueError("on_frame and on_page must be async functions")
+        self._require_active()
+        view = _watch.View(self, on_frame, on_page, width=width, height=height, scale=scale, quality=quality, fps=fps)
+        self._views.add(view)
+        try:
+            return await view.start()
+        except BaseException:
+            self._views.discard(view)
+            raise
+
     async def hold_loads(self, callback, *, frames=False):
         """Have ``callback`` decide about every page load in this browser before it leaves; None stops that.
 
@@ -1918,11 +1945,24 @@ class Session:
         if not self._context:
             return None
         self._sync_pages()
+        for page in self._by_rank():
+            if self._lease(page):
+                self._watch(page)
+                return page
+        return None
+
+    def _by_rank(self):
         pages = [p for p in self._pages if not p.is_closed()]
         newest = [p for p in pages[::-1] if _is_web(p)] + [p for p in pages[::-1] if not _is_web(p)]
-        for page in [self._focus, self._front] + newest:
-            if page is not None and not page.is_closed() and self._lease(page):
-                self._watch(page)
+        return [p for p in [self._focus, self._front] + newest if p is not None and not p.is_closed()]
+
+    def _shown_page(self):
+        """The tab a viewer sees: the one this session drives, without taking a free one for that."""
+        if not self._context:
+            return None
+        for page in self._by_rank():
+            tid = self._target_ids.get(page)
+            if tid is None or tid in self._leased or self._holder(tid) in (None, "me"):
                 return page
         return None
 
@@ -3141,7 +3181,7 @@ class Session:
             await self._unmask_secrets(page)
 
     async def screenshot(self, *, full_page=False, path=None, mask_secrets=True):
-        kwargs = {"full_page": full_page}
+        kwargs = {"full_page": full_page, "scale": "css"}  # a place in the picture is that place for a click, on any screen
         if path:
             kwargs["path"] = path
 
@@ -3301,7 +3341,7 @@ class Session:
         if mask_secrets:
             await self._mask_secrets(page)
         try:
-            image = await page.screenshot(path=path)
+            image = await page.screenshot(path=path, scale="css")
         finally:
             if mask_secrets:
                 await self._unmask_secrets(page)
@@ -5020,6 +5060,8 @@ class Session:
             self._websockets = deque(maxlen=_WS_CONN_CAP)
             self._file_chooser = None
             self._browser_cdp = None
+            for view in list(self._views):
+                await view.stop()
             hold, self._load_hold, self._unheld = self._load_hold, None, False
             if hold:
                 await hold.stop()

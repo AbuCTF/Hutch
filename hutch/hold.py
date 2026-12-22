@@ -18,10 +18,10 @@ import json
 import logging
 
 from . import browser as _browser
+from .wire import Wire
 
 _log = logging.getLogger(__name__)
 
-_ANSWER_TIMEOUT = 10.0
 _AHEAD = "net.network_prediction_options"  # Chrome's setting "Preload pages"; 2 is off
 SETTINGS = "chrome://settings/performance"
 _OPENING = 1.0  # seconds a new tab has to start its load
@@ -42,10 +42,9 @@ class LoadHold:
     the settings tab this opens for a moment, so that whoever watches the tabs can see it come and go."""
 
     def __init__(self, ws_url, decide, *, frames=False, lost=None, aside=None, ahead=None):
-        self.ws_url, self.decide, self.frames, self.lost, self.aside = ws_url, decide, frames, lost, aside
-        self._http = self._ws = self._reader = None
-        self._answers = {}
-        self._last = 0
+        self.decide, self.frames, self.lost, self.aside = decide, frames, lost, aside
+        self._wire = Wire(ws_url, self._event, self._ended)
+        self._send = self._wire.send
         self._tabs = {}      # target: the DevTools session of that tab
         self._opening = {}   # a new tab whose first load has not come yet: the tab that opened it
         self._hops = {}      # Chrome's id of a load: the address it was last sent to
@@ -56,18 +55,15 @@ class LoadHold:
 
     @property
     def alive(self):
-        return self._ws is not None and not self._ws.closed and not self._stopped
+        return self._wire.alive and not self._stopped
 
     def opening(self, target):
         """Whether ``target`` has just opened a tab that has not started its load."""
         return target is not None and target in self._opening.values()
 
     async def start(self):
-        import aiohttp
-        self._http = aiohttp.ClientSession()
         try:
-            self._ws = await self._http.ws_connect(self.ws_url, max_msg_size=0, autoping=True)
-            self._reader = asyncio.ensure_future(self._read())
+            await self._wire.open()
             await self._send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]})
             # a new tab waits until its service workers are out of the way
             await self._send("Target.setAutoAttach", {
@@ -90,73 +86,34 @@ class LoadHold:
             task.cancel()
         if asking:
             await asyncio.wait(asking, timeout=2)
-        if self._ahead is not None and self._ws is not None and not self._ws.closed:
+        if self._ahead is not None and self._wire.alive:
             with contextlib.suppress(Exception):
                 await self._preload_pages(self._ahead)
                 self._ahead = None
-        if self._ws is not None:
-            with contextlib.suppress(Exception):
-                await self._ws.close()
-        if self._reader is not None and self._reader is not asyncio.current_task():
-            self._reader.cancel()
-            await asyncio.wait({self._reader})
-        if self._http is not None:
-            await self._http.close()
+        await self._wire.close()
 
     # --- the connection ---
 
-    async def _send(self, method, params=None, session=None):
-        self._last += 1
-        message = {"id": self._last, "method": method, "params": params or {}}
-        if session:
-            message["sessionId"] = session
-        answer = self._answers[self._last] = asyncio.get_running_loop().create_future()
-        try:
-            await self._ws.send_json(message)
-            return await asyncio.wait_for(answer, _ANSWER_TIMEOUT)
-        finally:
-            self._answers.pop(message["id"], None)
+    def _event(self, method, event, session):
+        if method == "Fetch.requestPaused":
+            load = event.get("networkId") or event["requestId"]
+            self._over(lambda frame, other: frame == event["frameId"] and other != load)
+            self._start(self._about(event), (event["frameId"], load))
+        elif method == "Network.loadingFailed":
+            self._over(lambda frame, load: load == event["requestId"])
+        elif method == "Target.attachedToTarget":
+            self._start(self._new_tab(event))
+        elif method == "Target.detachedFromTarget":
+            for target in [t for t, s in self._tabs.items() if s == event["sessionId"]]:
+                del self._tabs[target]
+                self._over(lambda frame, load: frame == target)
 
-    async def _read(self):
-        try:
-            async for message in self._ws:
-                data = json.loads(message.data)
-                if "id" in data:
-                    answer = self._answers.get(data["id"])
-                    if answer is not None and not answer.done():
-                        if "error" in data:
-                            answer.set_exception(RuntimeError(data["error"].get("message", "cdp error")))
-                        else:
-                            answer.set_result(data.get("result", {}))
-                    continue
-                event = data["params"]
-                if data["method"] == "Fetch.requestPaused":
-                    load = event.get("networkId") or event["requestId"]
-                    self._over(lambda frame, other: frame == event["frameId"] and other != load)
-                    self._start(self._about(event), (event["frameId"], load))
-                elif data["method"] == "Network.loadingFailed":
-                    self._over(lambda frame, load: load == event["requestId"])
-                elif data["method"] == "Target.attachedToTarget":
-                    self._start(self._new_tab(event))
-                elif data["method"] == "Target.detachedFromTarget":
-                    for target in [t for t, s in self._tabs.items() if s == event["sessionId"]]:
-                        del self._tabs[target]
-                        self._over(lambda frame, load: frame == target)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            _log.exception("the connection that holds page loads failed")
-        finally:
-            for answer in self._answers.values():
-                if not answer.done():
-                    answer.set_exception(ConnectionError("the connection to the browser ended"))
-            if not self._stopped:
-                self._stopped = True
-                self._over(lambda frame, load: True)
-                with contextlib.suppress(Exception):
-                    await self._http.close()
-                if self.lost:
-                    self.lost()
+    def _ended(self):
+        if not self._stopped:
+            self._stopped = True
+            self._over(lambda frame, load: True)
+            if self.lost:
+                self.lost()
 
     def _start(self, work, about=None):
         task = asyncio.ensure_future(work)

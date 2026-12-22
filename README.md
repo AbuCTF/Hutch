@@ -192,6 +192,12 @@ of a redirect, a new tab, a download, an address the person typed. Chrome waits 
 answers. Only `True` lets it go; a refused load leaves the page as it is and the agent reads the reason. Chrome's
 "Preload pages" is off meanwhile, because a site could otherwise have pages fetched ahead without a question.
 
+**A person can watch and take over.** `view = await session.watch(on_frame, on_page, width=1280, height=800, scale=2)`
+hands a program the tab as pictures while it changes, sharp on fine screens, and follows the session from tab to tab, also
+while a page load waits for an answer. `view.send(event)` passes on the person's mouse, keys, pasted text and back or
+forward, `on_page` tells address, title and an opened list. A page that rests costs nothing, and a slow viewer never sees
+old pictures.
+
 **Who can drive the browser.** Hutch's browser listens on a control port of this computer, so that the command line,
 an agent and a person's window can share it. That port has no password: any program here, also one of another user, can
 find it, read the profile's sign-ins and act in it. `Pool.create(name, private=True)` leaves the port out. Then only the
