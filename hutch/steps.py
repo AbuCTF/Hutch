@@ -631,8 +631,11 @@ class Run:
             answer = asyncio.ensure_future(self._answer(told, element))
             try:
                 await asyncio.wait({answer})
-            finally:
+            except asyncio.CancelledError:
+                # A late yes or a cleanup error must never replace cancellation.
                 answer.cancel()
+                await asyncio.gather(answer, return_exceptions=True)
+                raise
         if answer.cancelled() or answer.exception():
             why = "it was cancelled" if answer.cancelled() else type(answer.exception()).__name__
             raise StepError(f"nobody approved it ({why})")

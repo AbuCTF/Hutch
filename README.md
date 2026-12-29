@@ -267,6 +267,10 @@ another profile or on another machine, with its sites. An agent hears of a site'
 A program that drives Hutch can be asked before each step: `session.do(steps, before=callback)` awaits
 `callback(step, element)` right before the step acts, with the element's role, name, link, frame and the button a form
 would be sent with, and stops when the answer is not True, or when the page changed in the meantime.
+If the batch is cancelled during approval, Hutch cancels the pending callback and waits for its cleanup
+before propagating cancellation. A late approval cannot authorize the cancelled action. Callbacks should
+release resources promptly in `finally` and propagate cancellation. A callback that never returns can
+delay cancellation indefinitely.
 `session.answer_dialogs(callback)` does the same for a site's own dialogs.
 
 `session.hold_loads(callback)` asks before any page loads, in every tab and whoever started it: a link, a form, each hop

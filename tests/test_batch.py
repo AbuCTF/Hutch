@@ -137,3 +137,37 @@ async def test_report_distinguishes_policy_stop_from_unstarted_line(tmp_path):
         assert row["status"] == "stopped" and row["reason"] == "dialog_dismissed"
         events = await s.observations(stream_id=row["start"]["stream_id"], after=row["start"]["cursor"])
         assert any(e.type == "dialog" and e.seq <= row["end"]["cursor"] for e in events.items)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_cancel_waits_for_approval_cleanup_and_ignores_late_answer(tmp_path, cleanup_fails):
+    s = Session("local", str(tmp_path))
+    entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    callbacks = []
+
+    async def approve(step, element):
+        callbacks.append(asyncio.current_task())
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await release.wait()
+            if cleanup_fails:
+                raise RuntimeError("cleanup failed")
+            return True
+
+    runner = steps.Run(s, before=approve)
+    step, = steps.prepare(s.profile_dir, "reload")
+    pending = asyncio.create_task(runner.ask(step))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        pending.cancel()
+        await asyncio.wait_for(cleaning.wait(), 2)
+        assert not pending.done()
+        assert s._held[1] == 1
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(pending, *callbacks, return_exceptions=True), 2)
+    assert pending.cancelled() and callbacks[0].done() and not s._held[1]
