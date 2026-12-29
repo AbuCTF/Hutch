@@ -120,6 +120,11 @@ failed update changes nothing. `hutch update --back` returns to the version befo
 release, and so does the installer: `curl -fsSL https://hutch.abu.rocks | HUTCH_REF=v0.47.20 sh`, or in PowerShell
 `$env:HUTCH_REF='v0.47.20'; irm https://hutch.abu.rocks/ps1 | iex`.
 
+On Linux and macOS, a second installer that detects a running installation exits with code 1.
+Wait for the first installer to finish. Its log stays in `$HUTCH_HOME/logs/install.log`
+(default `~/.hutch/logs/install.log`). The installer removes its temporary release metadata on exit,
+including when it cannot fetch a release or you decline the installation.
+
 **Removing.** `hutch uninstall` takes Hutch out of your agents, your PATH and `~/.hutch`. Profiles, sign-ins and
 secrets stay, unless you add `--profiles`.
 

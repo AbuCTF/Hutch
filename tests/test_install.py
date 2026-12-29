@@ -193,6 +193,8 @@ def machine(tmp_path):
     uv = tools / "uv"
     uv.write_text(_UV.format(python=sys.executable, paths=[str(ROOT), *(p for p in sys.path if p.endswith("site-packages"))]))
     uv.chmod(0o755)
+    temp = tmp_path / "temp"
+    temp.mkdir()
     releases = tmp_path / "releases"
     user = tmp_path / "user"
     user.mkdir()
@@ -216,10 +218,12 @@ def machine(tmp_path):
     def run(*command, **env):
         return subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, cwd=started_in, env={
             "HOME": str(user), "PATH": f"{user}/.local/bin:{tools}:/usr/bin:/bin", "LANG": "C.UTF-8", "SHELL": "/bin/bash",
+            "TMPDIR": str(temp), "XDG_CONFIG_HOME": str(user / ".config"),
+            "XDG_DATA_HOME": str(user / ".local/share"), "XDG_CACHE_HOME": str(user / ".cache"),
             "HUTCH_RELEASES": releases.as_uri(), "HUTCH_NO_CHROME": "1",
             "PLAYWRIGHT_BROWSERS_PATH": os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""), **env})
 
-    run.home, run.release = user, release
+    run.home, run.release, run.temp = user, release, temp
     return run
 
 
@@ -277,10 +281,21 @@ def test_a_second_installer_waits_for_nobody_but_does_not_interfere(machine):
     lock = machine.home / ".hutch" / ".installing"
     lock.mkdir(parents=True)
     (lock / "pid").write_text(str(os.getpid()))
+    log = lock.parent / "logs/install.log"
+    log.parent.mkdir()
+    log.write_text("in progress")
     done = machine("sh", SCRIPT)
     assert done.returncode == 1 and "another installation is running" in done.stderr and lock.exists()
+    assert log.read_text() == "in progress"
+    assert not list(machine.temp.iterdir())
 
 
 def test_no_connection_is_said_before_anything_is_written(machine):
     done = machine("sh", SCRIPT, HUTCH_RELEASES="http://127.0.0.1:9")
     assert done.returncode == 1 and "can't be fetched" in done.stderr and not (machine.home / ".hutch").exists()
+
+
+def test_missing_release_metadata_leaves_no_temporary_files(machine):
+    done = machine("sh", SCRIPT)
+    assert done.returncode == 1 and "can't be fetched" in done.stderr
+    assert not list(machine.temp.iterdir())

@@ -46,13 +46,13 @@ main() {
     fi
 
     check_computer
-    find_version
     before=""
+    trap 'stopped' INT TERM HUP
+    trap 'tidy' EXIT
+    find_version
     [ -x "$home/venv/bin/hutch" ] && before="$("$home/venv/bin/hutch" --version 2>/dev/null | awk '{print $2}')"
     if [ "${HUTCH_UPDATE:-0}" != 1 ]; then plan; fi
 
-    trap 'stopped' INT TERM HUP
-    trap 'tidy' EXIT
     start
     get_uv
     install_version
@@ -160,8 +160,6 @@ plan() {
 start() {
     [ -d "$home" ] || (umask 077 && mkdir -p "$home") || die "can't write to $home"  # sign-ins will live here
     mkdir -p "$home/versions" "$home/logs" || die "can't write to $home"
-    log="$home/logs/install.log"
-    : >"$log"
     if ! mkdir "$home/.installing" 2>/dev/null; then
         other="$(cat "$home/.installing/pid" 2>/dev/null || true)"
         if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then
@@ -170,6 +168,8 @@ start() {
     fi
     lock="$home/.installing"
     echo $$ >"$lock/pid"
+    log="$home/logs/install.log"
+    : >"$log"
     cd "$home"  # uv would read a pyproject.toml in the folder the person happens to be in
 }
 
