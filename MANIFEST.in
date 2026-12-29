@@ -1,0 +1,4 @@
+include install.sh install.ps1 WINDOWS_AGENT_PROMPT.md
+include scripts/windows_validation.py scripts/windows_fixtures.py scripts/windows_wheels.json
+include scripts/verify_release.py
+include docs/platforms.md docs/embedded.md docs/release-verification.md
