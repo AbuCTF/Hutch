@@ -1,7 +1,6 @@
 """A browser that only the program that started it can drive: hutch/pipe.py and Pool.create(private=True)."""
 
 import asyncio
-import contextlib
 import json
 import os
 import shutil
@@ -27,7 +26,8 @@ class _Chrome:
     def __init__(self):
         (self.take, self.commands), (self.events, self.give) = os.pipe(), os.pipe()
         self.got, self.sessions = [], 0
-        threading.Thread(target=self._run, daemon=True).start()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
 
     def _run(self):
         kept = b""
@@ -40,7 +40,8 @@ class _Chrome:
                     self.sessions += 1
                     result = {"sessionId": f"A{self.sessions}"}
                 self.say({"id": message["id"], "result": result}, message.get("sessionId"))
-        with contextlib.suppress(OSError):  # a test closed it
+        os.close(self.take)
+        if self.give is not None:
             os.close(self.give)
 
     def say(self, message, session=None):
@@ -58,6 +59,8 @@ async def relay():
     async with aiohttp.ClientSession() as http:
         yield chrome, made, http
     await made.stop()
+    await asyncio.to_thread(chrome.thread.join, 5)
+    assert not chrome.thread.is_alive()
 
 
 async def _ask(ws, number, method="X.y", **more):
@@ -115,6 +118,7 @@ async def test_the_end_of_the_browser_ends_every_connection(relay):
     async with http.ws_connect(made.url) as ws:
         await _ask(ws, 1)
         os.close(chrome.give)
+        chrome.give = None
         assert (await asyncio.wait_for(ws.receive(), 5)).type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
         with pytest.raises(ConnectionError):
             await made.call("X.y")

@@ -70,8 +70,11 @@ class Relay:
 
     async def call(self, method, params=None, session=None, timeout=10.0):
         answer = self._loop.create_future()
-        self._send(None, answer, method, params or {}, session)
-        return await asyncio.wait_for(answer, timeout)
+        number = self._send(None, answer, method, params or {}, session)
+        try:
+            return await asyncio.wait_for(answer, timeout)
+        finally:
+            self._waiting.pop(number, None)
 
     # --- the pipes, each in a thread: Windows has no other way to wait for them ---
 
@@ -120,11 +123,13 @@ class Relay:
         if self.gone:
             raise ConnectionError("the browser is gone")
         mine = next(self._numbers)
-        self._waiting[mine] = (client, number)
         message = {"id": mine, "method": method, "params": params}
         if session:
             message["sessionId"] = session
-        self._out.put(json.dumps(message, separators=(",", ":")).encode())
+        payload = json.dumps(message, separators=(",", ":")).encode()
+        self._waiting[mine] = (client, number)
+        self._out.put(payload)
+        return mine
 
     def _arrived(self, messages):
         for message in messages:
