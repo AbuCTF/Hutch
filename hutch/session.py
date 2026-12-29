@@ -940,8 +940,7 @@ class Session:
             "auto_clear": self.auto_clear,
             "chrome_args": self.chrome_args,
         }
-        with open(os.path.join(self.profile_dir, _META_FILE), "w") as f:
-            json.dump(meta, f, indent=2)
+        _browser._write_profile_json(self.profile_dir, _META_FILE, meta, indent=2)
 
     @classmethod
     def from_profile_dir(cls, profile_dir):

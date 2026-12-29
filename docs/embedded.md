@@ -54,6 +54,17 @@ termination and forced termination. A timeout does not prove the browser
 has exited. Check ownership and state before retrying on the same profile.
 A private pipe launch still needs a successful driver connection and probe.
 
+Hutch writes browser and session metadata to separate temporary files in
+the profile directory. It flushes and syncs each file before replacing the
+previous record. A failed save raises an error. Reopen the saved session
+before relying on changes that only existed in memory. Concurrent updates
+to the same record do not merge. The last successful replacement wins.
+
+An abrupt exit before replacement can leave a private staging file. Hutch
+excludes these files from profile copies and exports. Avoid sweeping the
+directory while another writer could be active. These safeguards do not
+guarantee durability across power loss or a transaction across both records.
+
 ## Proposed management interface
 
 This section is a host design. No installer service, managed endpoint or mutating JSON CLI is shipped.

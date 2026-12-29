@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -433,6 +434,28 @@ def _unlock(f):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+_WRITE_PREFIX = ".hutch-write-"
+
+
+def _write_profile_json(directory, name, record, *, indent=None):
+    """Publish a complete record on the same filesystem, closing it before replacement on Windows."""
+    fd, pending = tempfile.mkstemp(dir=directory, prefix=_WRITE_PREFIX, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(pending, os.path.join(directory, name))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(pending)
+        raise
+
+
+def _pending_write(name):
+    return name.startswith(_WRITE_PREFIX) and name.endswith(".tmp")
+
+
 def read_state(user_data_dir):
     try:
         with open(os.path.join(user_data_dir, _STATE_FILE)) as f:
@@ -804,10 +827,11 @@ def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, execut
         if os.name == "posix":
             # one that ended stays in the process table, and counts as running, until its starter has asked for its result
             threading.Thread(target=proc.wait, name=f"hutch-browser-{proc.pid}", daemon=True).start()
-        with open(os.path.join(user_data_dir, _STATE_FILE), "w") as f:
-            json.dump({"pid": proc.pid, "headless": headless, "browser": browser, "executable": executable,
-                       "debug": debug, "proxy": kw.get("proxy"), "started": time.time(),
-                       **({"owner": os.getpid()} if pipe else {})}, f)
+        _write_profile_json(user_data_dir, _STATE_FILE, {
+            "pid": proc.pid, "headless": headless, "browser": browser, "executable": executable,
+            "debug": debug, "proxy": kw.get("proxy"), "started": time.time(),
+            **({"owner": os.getpid()} if pipe else {}),
+        })
         if pipe:
             result = {"pid": proc.pid, "port": None, "ws": None, "headless": headless, "browser": browser,
                       "agent_access": False, "process": proc, "pipe": ours}
@@ -1037,7 +1061,7 @@ def clone_profile(src, dst):
         raise BrowserError(f"destination exists: {dst}")
 
     def ignore(_dir, names):
-        return [n for n in names if n in _CLONE_SKIP]
+        return [n for n in names if n in _CLONE_SKIP or (_dir == src and _pending_write(n))]
 
     shutil.copytree(src, dst, ignore=ignore, symlinks=True)
     for name in os.listdir(dst):
@@ -1064,6 +1088,8 @@ def export_profile(src, path):
 
     def keep(info):
         parts = info.name.split("/")[1:]
+        if parts and _pending_write(parts[0]):
+            return None
         if any(p in _EXPORT_SKIP or p.startswith("Singleton") for p in parts):
             return None
         if not (info.isfile() or info.isdir()):

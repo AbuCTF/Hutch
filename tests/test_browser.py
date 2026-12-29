@@ -266,9 +266,13 @@ def test_failed_pipe_launch_releases_handles(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(browser.threading, "Thread", Mock())
     if failure == "disk":
         monkeypatch.setattr(browser.json, "dump", Mock(side_effect=OSError(errno.ENOSPC, "no space")))
+    previous = tmp_path / "hutch_browser.json"
+    previous.write_text('{"browser":"prior"}')
     log = (tmp_path / "launch.log").open("wb")
     with pytest.raises(error):
         _attempt_launch(tmp_path, log, pipe=True)
+    assert browser.read_state(tmp_path) == {"browser": "prior"}
+    assert set(tmp_path.iterdir()) == {previous, tmp_path / "launch.log"}
     assert log.closed and closed.call_count == 4
     assert len({call.args[0] for call in closed.call_args_list}) == 4
     if failure == "disk":
@@ -311,3 +315,18 @@ def test_partial_pipe_allocation_is_released(tmp_path, monkeypatch):
     for fd in handles:
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+def test_interrupted_metadata_is_never_copied(tmp_path):
+    import tarfile
+
+    src = tmp_path / "generated"
+    src.mkdir()
+    (src / ".hutch-write-abcd.tmp").write_text("partial")
+    (src / "keep.tmp").write_text("other")
+    browser.clone_profile(str(src), str(tmp_path / "clone"))
+    assert [p.name for p in (tmp_path / "clone").iterdir()] == ["keep.tmp"]
+    archive = tmp_path / "local.tar.gz"
+    browser.export_profile(str(src), str(archive))
+    with tarfile.open(archive) as tar:
+        assert set(tar.getnames()) == {"hutch-profile", "hutch-profile/keep.tmp"}

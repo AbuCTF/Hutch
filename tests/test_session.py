@@ -74,3 +74,48 @@ def test_chrome_args_stick_to_the_profile(tmp_path):
     assert "extra" not in Session("p", str(tmp_path / "p")).spawn_options()
     with pytest.raises(ValueError):
         Session("x", str(tmp_path / "x"), chrome_args=["--proxy-server=http://h:1"])
+
+
+@pytest.mark.parametrize("failure", ["serialize", "replace", "interrupt"])
+def test_failed_metadata_write_preserves_previous_record(tmp_path, monkeypatch, failure):
+    import os
+
+    session = Session("synthetic", str(tmp_path))
+    path = tmp_path / "hutch_meta.json"
+    previous = path.read_bytes()
+    session.tags["label"] = "next"
+    if failure == "serialize":
+        session.tags["invalid"] = object()
+        error = TypeError
+    elif failure == "replace":
+        def deny(*args):
+            raise PermissionError("busy")
+        monkeypatch.setattr(os, "replace", deny)
+        error = PermissionError
+    else:
+        def interrupt(record, f, **kwargs):
+            f.write("{")
+            f.flush()
+            raise KeyboardInterrupt
+        monkeypatch.setattr(json, "dump", interrupt)
+        error = KeyboardInterrupt
+    with pytest.raises(error):
+        session._save_meta()
+    assert path.read_bytes() == previous
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_reader_sees_previous_record_until_publish(tmp_path, monkeypatch):
+    session = Session("synthetic", str(tmp_path))
+    path = tmp_path / "hutch_meta.json"
+    session.tags["label"] = "東京"
+    dump = json.dump
+
+    def observe(record, f, **kwargs):
+        dump(record, f, **kwargs)
+        f.flush()
+        assert json.loads(path.read_text())["tags"] == {}
+
+    monkeypatch.setattr(json, "dump", observe)
+    session._save_meta()
+    assert json.loads(path.read_text())["tags"] == {"label": "東京"}
