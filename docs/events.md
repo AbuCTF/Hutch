@@ -247,3 +247,15 @@ the application processed a request exactly once.
 Simple reads such as `content` still allow one automatic retry. Navigation
 with `goto` has its own retry policy. A normal controlled-input correction
 during `fill` remains configurable with `retype=False`.
+
+## Addressed keys
+
+A key addressed to an element, such as `press "Name" Enter`, checks that the
+element still has focus before sending the key. The same check applies to
+`type "Name" "Ada" enter` and to Enter after `Session.fill(..., press_enter=True)`.
+Fallback typing stops if it cannot focus the field. These checks also apply
+without an approval callback.
+
+If a handler redirects focus, the field can already contain the new text.
+Inspect the page before continuing. An unqualified `press Enter` still sends
+to the current focus. Focus checks cannot prevent page changes during dispatch.

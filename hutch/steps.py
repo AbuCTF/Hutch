@@ -931,8 +931,8 @@ class Run:
                 await self.s._fill(tab, ref, text, raw=self.raw)
 
     async def _still_focused(self, tab, ref):
-        """A key goes wherever the page put the focus, so with ``before`` it must be where it was agreed to."""
-        if self.before is None or await self.s._on(tab, self.s._at(ref), _FOCUSED_JS):
+        """A key addressed to a particular element must still go to that element."""
+        if await self.s._on(tab, self.s._at(ref), _FOCUSED_JS):
             return
         raise StepError("the page moved the focus to something else, so the key was not pressed")
 

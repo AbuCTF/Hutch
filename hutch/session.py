@@ -3028,18 +3028,24 @@ class Session:
         except Exception:
             return True  # an odd target we cannot read: do not force a retype
 
-    async def _type_into(self, root, ref, value, keyboard):
-        """Focus a field over evaluate (not a locator op that can stall) and type the real keystrokes a
-        controlled input accepts; select-all first so an existing value is replaced, not appended. ``root``
-        is the page or frame that owns the field, ``keyboard`` the page keyboard (frames share it)."""
-        one_line = False
-        try:
-            one_line = await self._on(root, ref, """e => { e.focus();
+    async def _focus_field(self, root, ref, *, select=False):
+        """Check the recipient after synchronous focus and selection handlers have run."""
+        tag = await self._on(root, ref, """(e, select) => {
+            e.focus();
+            if (select) {
                 if (e.select) e.select(); else getSelection().selectAllChildren(e);
-                return e.tagName === 'INPUT'; }""")
-        except Exception:
-            pass
-        await self._type_lines(keyboard, value, keyboard.type, one_line)
+            }
+            return e.getRootNode().activeElement === e ||
+                (e.isContentEditable && document.activeElement?.contains(e)) ? e.tagName : null;
+        }""", select)
+        if not tag:
+            raise RuntimeError("the field lost focus. Check the target before sending more keys.")
+        return tag
+
+    async def _type_into(self, root, ref, value, keyboard):
+        """Retype into a controlled field only after confirming the keyboard recipient."""
+        tag = await self._focus_field(root, ref, select=True)
+        await self._type_lines(keyboard, value, keyboard.type, tag == "INPUT")
 
     @staticmethod
     async def _type_lines(keyboard, value, type_line, one_line=False):
@@ -3134,7 +3140,7 @@ class Session:
             const solid = t => (t || '').replace(/\\s/g, ''), has = solid('value' in e ? e.value : e.textContent);
             return has === solid(given) ? 'given' : has ? 'different' : 'empty'; }""", val)
         if press_enter and held == "given":
-            await self._on(page, ref, "e => e.focus()")
+            await self._focus_field(page, ref)
             await page.keyboard.press("Enter")
         return held
 
@@ -3167,10 +3173,7 @@ class Session:
         # retype (evaluate focus + keyboard) succeeds even where locator actionability stalls
         await self._ensure_filled(page, ref, val, page.keyboard, pause)
         if press_enter:
-            try:
-                await self._on(page, ref, "e => e.focus()")  # target the field without a locator op
-            except Exception:
-                pass
+            await self._focus_field(page, ref)
             await page.keyboard.press("Enter")
         return _solid(val)
 
