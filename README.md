@@ -239,6 +239,9 @@ starting each line. Approval pauses, cleanup and final observation can extend el
 later lines and propagates to the caller. A timed-out click may already have submitted a form. Check the resulting
 state before retrying any unfinished action. Hutch does not replay the batch or undo earlier effects.
 
+Use `await session.do(steps, report=True)` or `hutch call work do 'click "Save"' report=true` to add
+a [per-step report](docs/events.md#action-boundaries) with status, target IDs and observation cursors.
+
 `click "Delete" in "INV-12"` picks the one of many that shares a row, a card or a section with those words.
 
 `news` shows only what is new on a page since the last `news`, also when that was yesterday or another program. `read

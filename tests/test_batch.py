@@ -25,7 +25,10 @@ async def test_expired_budget_never_starts_the_next_click(tmp_path):
 
     runner.step = act
     s._loads_over = finish_checks
-    done, error = await steps._steps(s, runner, steps.prepare(s.profile_dir, 'look\nclick "Submit"'), 2)
+    rows = []
+    done, error = await steps._steps(s, runner, steps.prepare(s.profile_dir, 'look\nclick "Submit"'), 2, rows)
+    assert [row["status"] for row in rows] == ["completed", "not_started"]
+    assert rows[-1]["reason"] == "deadline"
     assert executed == ["look"]
     assert done == 1 and "line 2" in error and "not started" in error
 
@@ -46,7 +49,9 @@ async def test_timeout_after_effect_never_advises_repeating_the_click(tmp_path):
         raise asyncio.TimeoutError
 
     runner.step = act
-    done, error = await steps._steps(s, runner, steps.prepare(s.profile_dir, 'click "Submit"\nlook'), 2)
+    rows = []
+    done, error = await steps._steps(s, runner, steps.prepare(s.profile_dir, 'click "Submit"\nlook'), 2, rows)
+    assert rows[0]["status"] == "uncertain" and rows[0]["reason"] == "timeout"
     assert executed == [0] and done == 0
     assert "check" in error.lower() and "go on from this line" not in error and "was not done" not in error
 
@@ -95,3 +100,40 @@ async def test_expiry_between_browser_steps_leaves_button_untouched(tmp_path, mo
         result = await s.do('look\nclick "Submit"', limit=2)
         assert not result["ok"] and result["done"] == 1 and "not started" in result["error"]
         assert await s.evaluate("document.title") == "ready"
+
+
+@pytest.mark.asyncio
+async def test_action_report_records_effect_before_failed_expectation(tmp_path, monkeypatch):
+    from hutch import Pool, commands
+
+    async with Pool(base_dir=str(tmp_path / "reports")) as pool:
+        s = await pool.create("worker", headless=True, private=True, driver="playwright")
+        await s.goto("""data:text/html,<title>0</title><button onclick="document.title=Number(document.title)+1">Send</button>""")
+        assert "report" not in await s.do("look")
+        monkeypatch.setattr(steps, "EXPECT_WAIT", 0)
+        result = await commands.call(s, "do", {
+            "steps": 'look\nclick "Send" => "missing"\nclick "Send"', "report": True,
+        })
+        assert result["done"] == 1 and not result["ok"]
+        assert await s.evaluate("document.title") == "1"
+        first, second = result["report"]
+        assert [first["status"], second["status"]] == ["completed", "uncertain"]
+        assert second["index"] == 1 and second["verb"] == "click"
+        assert first["end"] == second["start"]
+        assert second["start"]["target_id"] == await s.target_id()
+        assert "missing" not in str(result["report"]) and "Send" not in str(result["report"])
+
+
+@pytest.mark.asyncio
+async def test_report_distinguishes_policy_stop_from_unstarted_line(tmp_path):
+    from hutch import Pool
+
+    async with Pool(base_dir=str(tmp_path / "reports")) as pool:
+        s = await pool.create("worker", headless=True, private=True, driver="playwright")
+        await s.goto("""data:text/html,<button onclick="confirm('continue')">Ask</button>""")
+        result = await s.do('click "Ask"\nreload', report=True)
+        assert not result["ok"] and result["done"] == 1
+        row, = result["report"]
+        assert row["status"] == "stopped" and row["reason"] == "dialog_dismissed"
+        events = await s.observations(stream_id=row["start"]["stream_id"], after=row["start"]["cursor"])
+        assert any(e.type == "dialog" and e.seq <= row["end"]["cursor"] for e in events.items)

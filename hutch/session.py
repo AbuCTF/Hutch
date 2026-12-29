@@ -2804,13 +2804,13 @@ class Session:
             before, timeout=limit, timeout_note=explicit_idle)
 
     @_retry_on_disconnect(retry=False)
-    async def do(self, steps, *, before=None, raw=False, retype=True, limit=None):
+    async def do(self, steps, *, before=None, raw=False, retype=True, limit=None, report=False):
         """Run steps written one a line (click "Save" => "Saved") and return how far they got and what changed.
         See hutch/steps.py for the language, and its Run.ask for ``before``, which is awaited right before every step
         that acts and may refuse it. ``raw`` and ``retype`` are fill's, for the ``type`` steps. ``limit`` is how many
-        seconds the whole run may take."""
+        seconds the steps share. Set report=True for per-step status, target IDs and observation cursors."""
         with self._with_its_loads():
-            return await _steps.run(self, steps, before=before, raw=raw, retype=retype, limit=limit)
+            return await _steps.run(self, steps, before=before, raw=raw, retype=retype, limit=limit, report=report)
 
     async def save_route(self, name, about="", steps=None, last=None):
         """Keep a job that was just done as a route, which ``route NAME word="value"`` in do() runs again without a model.

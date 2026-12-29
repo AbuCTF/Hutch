@@ -1158,11 +1158,26 @@ async def within(now, work, deadline):
             await asyncio.wait({task})
 
 
-async def _steps(session, r, steps, limit):
+def _boundary(session):
+    """A read-only view of the target and stream. Never acquire a tab lease for a report."""
+    page = session._shown_page()
+    return {"stream_id": session.events.stream_id, "cursor": session.events.last,
+            "target_id": session._target_ids.get(page) if page is not None else None}
+
+
+async def _steps(session, r, steps, limit, report=None):
     """Carries the steps out in order: how many were done, and why it stopped."""
     done, error, deadline = 0, None, r.now() + limit
     for i, step in enumerate(steps):
+        start = _boundary(session) if report is not None else None
+
+        def record(status, reason=None):
+            if report is not None:
+                report.append({"index": i, "verb": step.verb, "status": status, "reason": reason,
+                               "start": start, "end": _boundary(session)})
+
         if r.now() >= deadline:
+            record("not_started", "deadline")
             error = f"{step.where()} was not started because the {limit:.0f} s for one run were over"
             break
         seq = session.events.last
@@ -1172,20 +1187,24 @@ async def _steps(session, r, steps, limit):
             if step.verb not in _READS:
                 r.acted, r._page = True, None
             why = str(exc) if isinstance(exc, StepError) else _reason(exc)
-            if await _closed(session, exc):
+            closed_browser = await _closed(session, exc)
+            if closed_browser:
                 why = "the browser was closed"
             elif isinstance(exc, asyncio.TimeoutError) and r.now() >= deadline:
                 why = f"the {limit:.0f} s for one run were over"
             if isinstance(exc, asyncio.TimeoutError):
+                record("uncertain", "timeout")
                 error = f"{step.where()} timed out ({why}). The action may have taken effect. Check the page before retrying."
             else:
-                error = f"{step.where()} ({step.line[:120]}) was not done: {why}"
+                record("uncertain", "browser_closed" if closed_browser else "step_error")
+                error = f"{step.where()} ({step.told()['line'][:120]}) stopped: {why}"
             break
         done += 1
         refused = [e for e in session.events.since(seq, {"dialog"})
                    if e["kind"] in ("confirm", "prompt") and e["handled"] == "dismissed"]
         r.dismissals -= len(refused)
         if refused and r.dismissals < 0:
+            record("stopped", "dialog_dismissed")
             error = (f"{step.where()} opened a {refused[-1]['kind']} dialog, which was dismissed"
                      + (" by whoever answers for this session" if refused[-1].get("by") == "caller"
                         else ". To accept it, write the line dialog accept before that step"))
@@ -1195,29 +1214,37 @@ async def _steps(session, r, steps, limit):
             await session._quick_settle(tab, "networkidle", {"kind": "click", "started": time.time()}, *_CLICKED)
             r._page = None
         if session.events.since(seq, {"hold_lost"}):
+            record("stopped", "hold_lost")
             error = f"{step.where()}: the connection that asks before anything leaves was lost, so nothing more was done"
             break
         if session._context is None:
+            record("stopped", "browser_closed")
             error = f"{step.where()}: the browser was closed"
             break
         closed = [e for e in session.events.since(seq, {"load_refused"}) if e["agent"]]
         if closed:
+            record("stopped", "load_refused")
             error = f"{step.where()} would have opened {closed[-1]['url'][:200]}, which was refused: {closed[-1]['reason']}"
             break
         kept = [e for e in session.events.since(seq, {"write_refused"}) if e["agent"] and e["reason"]]
         if kept:
+            record("stopped", "write_refused")
             error = f"{step.where()} would have sent {kept[-1]['told']}, which was refused: {kept[-1]['reason']}"
             break
+        record("completed")
     return done, error
 
 
-async def run(session, text, before=None, raw=False, retype=True, limit=None):
+async def run(session, text, before=None, raw=False, retype=True, limit=None, report=False):
     """Carries out the steps in ``text`` and says how far it got and what the page shows.
 
     Returns {ok, done, steps, error, url, title, said, page, notes}: ``said`` is what look and find read, ``page`` the
     page or its changes when a step may have changed it."""
     if before is not None and not callable(before):
         raise ValueError("before must be an async function")
+    if not isinstance(report, bool):
+        raise ValueError("report must be a boolean")
+    rows = [] if report else None
     steps = prepare(session.profile_dir, text)
     session._require_active()
     session._last_activity = time.time()
@@ -1234,7 +1261,7 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None):
     tab = session._active_page()
     frames = {f.url for f in tab.frames} if tab else set()
     try:
-        done, error = await _steps(session, r, steps, limit or RUN_MAX)
+        done, error = await _steps(session, r, steps, limit or RUN_MAX, rows)
     finally:  # also when the run was cancelled: an answer must not wait for somebody else's dialog
         session._step = None
         while len(session._dialog_plans) > plans:
@@ -1272,6 +1299,7 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None):
                   for e in failed[:3]]
         notes += [f"page error: {e.message[:200]}" for e in session.context.errors.since(cursor)[:2]]
     return session.redact({
+        **({"report": rows} if report else {}),
         "ok": error is None, "done": done, "steps": len(steps), "error": error, "url": tab.url if tab else "",
         "title": title, "said": r.said, "page": shown, "notes": notes, "since": started,
         "routes": _hints(session, steps[done] if error and done < len(steps) else None, tab)})

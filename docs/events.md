@@ -84,3 +84,37 @@ contracts inform the separate frame, load and socket notifications. [Python 3.14
 inform single resolution. [Tokio broadcast](https://docs.rs/tokio/latest/tokio/sync/broadcast/index.html)
 informs explicit lag reporting and bounded replay. Links without a fixed version
 refer to the rolling documentation on the consultation date.
+
+## Action boundaries
+
+`Session.do(steps, report=True)` adds a JSON-compatible `report` list. The default
+omits it. Use `hutch call work do 'click "Save"' report=true` or pass the boolean
+option through the generic `do` session command. The dedicated MCP `hutch_do`
+text format is unchanged.
+
+Each row contains the zero-based `index` in the expanded steps, `verb`, `status`,
+`reason`, `start` and `end`. Rows omit the step text, file names, typed text
+and approval details. Other fields of the legacy result can contain page content.
+
+| Status | Reason | How to proceed |
+| --- | --- | --- |
+| completed | null | The handler returned and post-step checks passed. Verify a business outcome separately. |
+| stopped | dialog_dismissed, hold_lost, browser_closed, load_refused or write_refused | The handler returned and counts toward done. Honor the stop. Resolve the policy or session state before proceeding. |
+| uncertain | step_error, timeout or browser_closed | The handler raised. Inspect state before deciding what to do. Even a failed expectation can follow a successful submission. |
+| not_started | deadline | This line did not run. Check the target and earlier effects before resuming. |
+
+The first stop ends the report. Later steps were never dispatched. A preflight
+exception, cancellation or lost response can leave the caller with no report.
+Cancellation propagates. It cannot recall input already delivered to a browser.
+Never automatically replay a batch on disconnect.
+
+Each boundary contains `stream_id`, `cursor` and the nullable `target_id` of
+the tab Hutch would show at that point. Observation does not claim a tab lease.
+A changed target can reflect an intentional tab switch, a popup or loss of the
+previous tab. Recheck identity before acting on old references.
+
+To inspect a step's interval, require matching stream IDs, read observations
+after the start cursor and keep rows through the end cursor. Reconcile gaps
+before making decisions. Events in that interval can come from other actors.
+Late delivery can fall outside it. Use the download ID for transfer identity.
+The report provides timing boundaries without attributing causality.
