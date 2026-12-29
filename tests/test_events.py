@@ -200,3 +200,21 @@ async def test_mcp_appends_events_to_tool_results(base, site):
         res = await client.call_tool("hutch_observe", {"session": "m"})
         assert "true" in res.content[0].text.splitlines()[1]
         await client.call_tool("hutch_sessions", {"action": "close", "name": "m"})
+
+
+@pytest.mark.asyncio
+async def test_quiet_log_releases_waiters_and_keeps_other_consumers():
+    log = EventLog()
+    cursor = log.last
+    consumer = asyncio.create_task(log.wait(cursor, {"download"}, timeout=5))
+    abandoned = asyncio.create_task(log.wait(cursor, {"popup"}, timeout=5))
+    await asyncio.sleep(0)
+    assert len(log._waiters) == 2
+    abandoned.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await abandoned
+    assert await log.wait(cursor, {"dialog"}, timeout=0.01) == []
+    assert len(log._waiters) == 1
+    event = log.emit("download", state="started", filename="report.txt")
+    assert await consumer == [event]
+    assert not log._waiters

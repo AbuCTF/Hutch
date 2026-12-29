@@ -9,7 +9,7 @@ class EventLog:
     def __init__(self, maxlen=500):
         self._items = deque(maxlen=maxlen)
         self._seq = 0
-        self._waiters = []
+        self._waiters = {}
 
     @property
     def last(self):
@@ -29,7 +29,7 @@ class EventLog:
         return [e for e in self._items if e["seq"] > seq and (not types or e["type"] in types)]
 
     async def wait(self, seq=0, types=None, timeout=30.0):
-        """Events after seq, waiting up to timeout for the first one to arrive."""
+        """Return retained matches after seq, or [] on timeout. Cancellation releases this wait."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
@@ -38,11 +38,13 @@ class EventLog:
             if found or remaining <= 0:
                 return found
             fut = loop.create_future()
-            self._waiters.append(fut)
+            self._waiters[fut] = None
             try:
                 await asyncio.wait_for(fut, remaining)
             except asyncio.TimeoutError:
                 pass
+            finally:
+                self._waiters.pop(fut, None)
 
     def clear(self):
         self._items.clear()
