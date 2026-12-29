@@ -210,10 +210,33 @@ async def test_a_name_that_is_not_there_brings_the_closest_ones(serve, site, mon
     assert "nothing to use is called" in text and 'link "Other invoices"' in text and '"Wait"' not in text
 
 
-async def test_a_run_ends_in_time_and_says_where(serve, site):
+async def test_a_run_ends_in_time_and_says_where(serve, site, monkeypatch):
+    from hutch import steps
+
+    # Real Chrome can spend the entire budget on the initial navigation.
+    # Charge one second per completed action, then time the actual wait.
+    class MeteredRun(steps.Run):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.elapsed = 0
+            self.started = None
+            clock = asyncio.get_running_loop().time
+            self.now = lambda: self.elapsed + (clock() - self.started if self.started is not None else 0)
+
+        async def step(self, step, last):
+            if step.verb == "wait":
+                self.started = asyncio.get_running_loop().time()
+            await super().step(step, last)
+            self.elapsed += 1
+
+    monkeypatch.setattr(steps, "Run", MeteredRun)
     async with Pool(base_dir=os.environ["HUTCH_BASE_DIR"]) as pool:
         session = await pool.create("t", headless=True)
-        result = await session.do(f'open {site}/save\nclick "Save"\nwait "never" 30', limit=2.5)
+        result = await asyncio.wait_for(
+            session.do(f'open {site}/save\nclick "Save"\nwait "never" 30', limit=2.5, report=True), 45)
+        assert result["title"] == "Save!"
+        assert [r["status"] for r in result["report"]] == ["completed", "completed", "uncertain"]
+        assert result["report"][-1]["reason"] == "timeout"
         assert result["done"] == 2 and "line 3" in result["error"] and "2 s for one run were over" in result["error"]
 
 
