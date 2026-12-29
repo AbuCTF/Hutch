@@ -120,6 +120,13 @@ failed update changes nothing. `hutch update --back` returns to the version befo
 release, and so does the installer: `curl -fsSL https://hutch.abu.rocks | HUTCH_REF=v0.47.20 sh`, or in PowerShell
 `$env:HUTCH_REF='v0.47.20'; irm https://hutch.abu.rocks/ps1 | iex`.
 
+The public shell and PowerShell URLs follow the current installer on `master`. Both installers use
+the latest GitHub Release by default. Starting in 0.65.3 a numbered `HUTCH_REF` requires a matching
+release wheel and checksum. If the release metadata is missing or inconsistent, check the version
+and connection before retrying. Branch names still select source archives. Clear `HUTCH_REF` in
+PowerShell with `Remove-Item Env:HUTCH_REF` to return to the default. See
+[offline release verification](docs/release-verification.md) for the limits of version pinning.
+
 On Linux and macOS, a second installer that detects a running installation exits with code 1.
 Wait for the first installer to finish. Its log stays in `$HUTCH_HOME/logs/install.log`
 (default `~/.hutch/logs/install.log`). The installer removes its temporary release metadata on exit,

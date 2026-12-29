@@ -299,3 +299,26 @@ def test_missing_release_metadata_leaves_no_temporary_files(machine):
     done = machine("sh", SCRIPT)
     assert done.returncode == 1 and "can't be fetched" in done.stderr
     assert not list(machine.temp.iterdir())
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong_version", "two_wheels", "unexpected_name", "bad_digest"])
+def test_numbered_install_requires_one_matching_release_wheel(machine, fault):
+    machine.release("9.0.0")
+    folder = machine.home.parent / "releases" / "download" / "v9.0.0"
+    sums = folder / "SHA256SUMS"
+    line = sums.read_text()
+    if fault == "missing":
+        sums.unlink()
+    elif fault == "wrong_version":
+        machine.release("9.1.0")
+        sums.write_text(line.replace("9.0.0", "9.1.0"))
+    elif fault == "two_wheels":
+        sums.write_text(line + line.replace("9.0.0", "9.1.0"))
+    elif fault == "unexpected_name":
+        sums.write_text(line.replace("hutch-", "other-"))
+    else:
+        sums.write_text(line[1:])
+    result = machine("sh", SCRIPT, HUTCH_REF="9.0.0")
+    assert result.returncode == 1 and "release metadata" in result.stderr
+    assert not (machine.home / ".hutch").exists()
+    assert not list(machine.temp.iterdir())

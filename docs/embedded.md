@@ -7,14 +7,14 @@ Handle missing executables or an absent Hutch package as MISSING in the host. Ol
 `embedded_status`. Check for this function explicitly, even if package versions match.
 
 ```sh
-python -m hutch doctor --embedded --json --protocol 1 --require-version 0.58.7 --browser /opt/google/chrome/chrome
+python -m hutch doctor --embedded --json --protocol 1 --require-version 0.65.3 --browser /opt/google/chrome/chrome
 ```
 
 ```python
 from hutch.doctor import EmbeddedStatus, embedded_status
 
 report: EmbeddedStatus = embedded_status(
-    browser="/opt/google/chrome/chrome", protocol=1, required_version="0.58.7"
+    browser="/opt/google/chrome/chrome", protocol=1, required_version="0.65.3"
 )
 ```
 

@@ -111,13 +111,27 @@ def main():
     url = f"http://127.0.0.1:{server.server_port}"
     os.environ.update(HUTCH_RELEASES=url, HUTCH_YES="1")
 
+    step("Refusing a different version before installation")
+    wrong = work / "releases" / "download" / "v8.0.0"
+    wrong.mkdir()
+    shutil.copyfile(wrong.parent / "v9.0.0" / "SHA256SUMS", wrong / "SHA256SUMS")
+    if WINDOWS:
+        shell = sys.argv[1] if len(sys.argv) > 1 else "powershell"
+        pinned = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1")]
+    else:
+        pinned = ["sh", str(ROOT / "install.sh")]
+    refused = subprocess.run(pinned, env={**os.environ, "HUTCH_REF": "8.0.0"}, timeout=60,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    check(refused.returncode == 1 and b"release metadata does not match" in refused.stdout,
+          "a mismatched release must be refused")
+    check(not PROGRAM.exists(), "a rejected release created an installation")
+
     step("Installing")
     (HOME / ".cursor").mkdir(exist_ok=True)
     settings = HOME / ".cursor" / "mcp.json"
     settings.write_text('{"mcpServers": {"other": {"command": "other"}}}\n', "utf-8")
     Releases.latest = "9.0.0"
     if WINDOWS:
-        shell = sys.argv[1] if len(sys.argv) > 1 else "powershell"
         command = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                    f"$PSVersionTable.PSVersion.ToString(); irm {url}/latest/download/install.ps1 | iex; exit $LASTEXITCODE"]
     else:

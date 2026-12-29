@@ -122,14 +122,27 @@ find_version() {
     esac
     version="" wheel=""
     if [ -n "$sums" ] && fetch "$sums" "$tmp/sums" 2>"$tmp/why"; then
-        wheel="$(awk '$2 ~ /\.whl$/ {print $2; exit}' "$tmp/sums")"
+        wheel="$(awk '
+            /\.whl/ {
+                count++
+                if (NF == 2 && length($1) == 64 && $1 ~ /^[0-9a-f]+$/ &&
+                    $2 ~ /^hutch-[0-9]+[.][0-9]+[.][0-9]+-py3-none-any[.]whl$/) name = $2
+            }
+            END { if (count == 1) print name }
+        ' "$tmp/sums")"
     fi
     if [ -n "$wheel" ]; then
         version="$(printf '%s' "$wheel" | cut -d- -f2)"
+        case "$ref" in
+            "" | latest | "v$version") ;;
+            *) die "release metadata does not match $ref" "check the version and release source" ;;
+        esac
         name="$version"
         source="$releases/download/v$version/$wheel"
     elif [ -z "$ref" ] || [ "$ref" = latest ]; then
         die "the latest version can't be fetched: $(tail -n 1 "$tmp/why" 2>/dev/null)" "check that this computer reaches github.com, then try again"
+    elif [ -n "$sums" ]; then
+        die "release metadata for $ref is missing or invalid" "check the version and connection, then try again"
     else
         name="$(printf '%s' "${ref#v}" | tr -c 'A-Za-z0-9._-' '-')"
         source="$repo/archive/$ref.tar.gz"

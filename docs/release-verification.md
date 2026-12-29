@@ -4,8 +4,10 @@
 
 The public curl and PowerShell routes were observed redirecting to mutable master scripts.
 HUTCH_REF pins neither those bytes nor every dependency. The updater in hutch/install.py also
-selects the latest installer for a numbered update. install.sh and install.ps1 can use a source
-archive when release metadata is unavailable. Those paths do not meet a managed host's
+selects the latest installer for a numbered update. Starting in 0.65.3 the shell and PowerShell
+installers require a single Hutch universal wheel matching the requested numbered release and
+its SHA-256. Missing release metadata stops installation. Explicit branch installs still use
+source archives. The bootstrap script itself and transitive dependencies remain unpinned. Those paths do not meet a managed host's
 exact-version requirements. The repository release workflow generates SHA256SUMS alongside
 the installers, sdist and wheel. A checksum from the same download channel provides no
 independent statement about the publisher.

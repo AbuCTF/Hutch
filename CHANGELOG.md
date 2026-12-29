@@ -3,6 +3,17 @@
 All notable changes per release. The subject of each release commit is its version
 and the body is its bullets; this file collects them newest-first.
 
+## v0.65.3
+
+Changes since the published v0.58.7 release
+
+- Added offline embedded discovery, platform diagnostics and explicit history selection by tab or target.
+- Added bounded session observations with cursor replay, loss counts and terminal signals, plus correlated download events.
+- Added opt-in step reports. Batches stop on expired budgets and unexpected tab changes. Cancellation waits for approval cleanup.
+- Improved shutdown, relay cleanup and concurrent installer logging.
+- Shell and PowerShell installers now require a matching wheel and checksum for numbered releases. Older tags without those assets cannot be installed by version with these scripts.
+- Added offline bundle verification and a Windows validation kit. See the platform matrix for remaining validation gaps.
+
 ## v0.38.4
 
 - cli: `hutch mcp install --client claude|codex|cursor|vscode|claude-desktop` wires the mcp server into a client, an idempotent merge that leaves other servers alone

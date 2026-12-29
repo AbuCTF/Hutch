@@ -170,12 +170,18 @@ $hutch = @{ code = 0 }  # a table, because the block below can change what is in
             if ($folder) {
                 try { Fetch "$folder/SHA256SUMS" "$tmp\sums"; $sums = Get-Content -Raw "$tmp\sums" } catch { $why = $_.Exception.Message }
             }
-            if ($sums -match '(?m)^([0-9a-f]{64})\s+(hutch-([^-\s]+)-\S+\.whl)') {
+            $wheels = @($sums -split '\r?\n' | Where-Object { $_ -cmatch '\.whl' })
+            if ($wheels.Count -eq 1 -and $wheels[0] -cmatch '^([0-9a-f]{64})[ \t]+(hutch-([0-9]+\.[0-9]+\.[0-9]+)-py3-none-any\.whl)$') {
                 $expected = $Matches[1]; $wheel = $Matches[2]; $version = $Matches[3]
+                if ($ref -and $ref -ne 'latest' -and $ref -ne "v$version") {
+                    Stop-Install "release metadata does not match $ref" 'Check the version and release source.'
+                }
                 $name = $version
                 $source = "$releases/download/v$version/$wheel"
             } elseif (-not $ref -or $ref -eq 'latest') {
                 Stop-Install "the latest version can't be fetched: $why" 'Check that this computer reaches github.com, then try again.'
+            } elseif ($folder) {
+                Stop-Install "release metadata for $ref is missing or invalid" 'Check the version and connection, then try again.'
             } else {
                 $name = $ref -replace '^v(?=\d)', ''
                 $source = "$repo/archive/$ref.tar.gz"
