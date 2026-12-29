@@ -224,3 +224,26 @@ For MCP, use `hutch_call` with `command="page_state"` and
 Responses exceeding the 30,000-character state budget return
 `error="state_too_large"` with no usable cursor. Use a scoped observation or
 `hutch_do` with `find` for a smaller selection.
+
+## Lost action replies
+
+A disconnect can occur after a browser has already clicked a button, submitted
+a form or changed a field. Hutch's disconnect handler attempts to recover the
+page and propagates the failure for these calls without re-running their bodies.
+
+* Keyboard, mouse, touch, drag, scroll, hover and focus actions
+* Form selection, checkboxes, file input and dispatched events
+* Frame and locator clicks and fills
+* Back, forward and reload
+* `evaluate` (including read-only mode) and `frame_evaluate`
+
+The same rule already applies to `do`, `click`, `fill` and `type_text`.
+Previously callers could see success after an implicit second attempt. Treat
+a lost reply as an uncertain outcome. Check the active target, observe the
+resulting state and reconcile any external effects before trying again.
+Recovery can load a URL. It cannot roll back a page action or guarantee that
+the application processed a request exactly once.
+
+Simple reads such as `content` still allow one automatic retry. Navigation
+with `goto` has its own retry policy. A normal controlled-input correction
+during `fill` remains configurable with `retype=False`.

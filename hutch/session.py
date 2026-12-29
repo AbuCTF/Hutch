@@ -3189,7 +3189,7 @@ class Session:
             await page.type(self._at(selector), self._secret(text, page), delay=delay)
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def press(self, selector, key):
         self._require_active()
@@ -3201,7 +3201,7 @@ class Session:
         await self._carried_out(page.press(self._at(selector), key))
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def select_option(self, selector, value):
         self._require_active()
@@ -3297,7 +3297,7 @@ class Session:
             await asyncio.sleep(0.1)
         return got, entry
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def evaluate(self, expression, *, read_only=False):
         """Run JavaScript in the page and return its result. With ``read_only`` V8 stops it at the first thing that
         could change the page, its storage or a server, so it needs nobody's yes; it can't wait for promises then."""
@@ -3856,7 +3856,7 @@ class Session:
                 "enough => ['loading', 'interactive', 'complete'].indexOf(document.readyState) >= enough",
                 arg=enough, timeout=self.nav_timeout, polling=50)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def go_back(self, *, wait_until="load"):
         page = self._require_page()
@@ -3866,7 +3866,7 @@ class Session:
         return await self._effect_result(
             before, timeout=limit, timeout_note=wait_until == "networkidle")
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def go_forward(self, *, wait_until="load"):
         page = self._require_page()
@@ -3876,7 +3876,7 @@ class Session:
         return await self._effect_result(
             before, timeout=limit, timeout_note=wait_until == "networkidle")
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def reload(self, *, wait_until="load"):
         page = self._require_page()
@@ -3888,7 +3888,7 @@ class Session:
 
     # --- interaction ---
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def hover(self, selector):
         page = self._require_page()
@@ -3896,7 +3896,7 @@ class Session:
         await page.hover(self._at(selector))
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def dblclick(self, selector, *, wait_after="networkidle", timeout=5000):
         page = self._require_page()
@@ -3904,7 +3904,7 @@ class Session:
         await self._carried_out(page.dblclick(self._at(selector)))
         return await self._effect_result(before, wait_after=wait_after, timeout=timeout)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def right_click(self, selector):
         page = self._require_page()
@@ -3912,7 +3912,7 @@ class Session:
         await self._carried_out(page.click(self._at(selector), button="right"))
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def scroll(self, *, direction="down", amount=500, selector=None):
         page = self._require_page()
@@ -3936,12 +3936,12 @@ class Session:
                 await page.mouse.wheel(delta_x, delta_y)
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def focus(self, selector):
         page = self._require_page()
         await page.focus(self._at(selector))
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def check(self, selector):
         page = self._require_page()
@@ -3967,7 +3967,7 @@ class Session:
         except Exception:
             return False
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def uncheck(self, selector):
         page = self._require_page()
@@ -3975,7 +3975,7 @@ class Session:
         await self._carried_out(page.uncheck(self._at(selector)))
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def set_checked(self, selector, checked):
         page = self._require_page()
@@ -3983,7 +3983,7 @@ class Session:
         await self._carried_out(page.set_checked(self._at(selector), checked))
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def set_input_files(self, selector, files):
         page = self._require_page()
@@ -3991,7 +3991,7 @@ class Session:
         await page.set_input_files(self._at(selector), files)
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def drag_and_drop(self, source, target):
         page = self._require_page()
@@ -4014,7 +4014,7 @@ class Session:
         finally:
             await page.mouse.up()
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def tap(self, selector):
         page = self._require_page()
@@ -4022,7 +4022,7 @@ class Session:
         await self._carried_out(page.tap(self._at(selector)))
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def dispatch_event(self, selector, event_type, event_init=None):
         page = self._require_page()
         await page.dispatch_event(self._at(selector), event_type, event_init)
@@ -4112,7 +4112,7 @@ class Session:
         self._save_meta()
         return {"tags": dict(self.tags)}
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def frame_evaluate(self, expression, *, name=None, url=None):
         page = self._require_page()
         frame = _find_frame(page, name, url)
@@ -4120,7 +4120,7 @@ class Session:
             raise RuntimeError("frame not found")
         return await frame.evaluate(expression, **_driver.main_world(frame))
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def frame_click(self, selector, *, name=None, url=None, nth=0):
         page = self._require_page()
@@ -4135,7 +4135,7 @@ class Session:
         await frame.locator(self._at(selector)).nth(nth).click()
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def frame_fill(self, selector, value, *, name=None, url=None):
         page = self._require_page()
@@ -4263,7 +4263,7 @@ class Session:
             })
         return results
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def locator_click(self, *, text=None, role=None, name=None,
                             label=None, nth=None, exact=False):
@@ -4278,7 +4278,7 @@ class Session:
         await target.click()
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     @_takes_its_loads
     async def locator_fill(self, value, *, label=None, placeholder=None,
                            role=None, name=None, nth=None, exact=False):
@@ -4676,7 +4676,7 @@ class Session:
         await page.mouse.dblclick(x, y, button=button, delay=delay)
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def mouse_move(self, x, y, *, steps=1):
         page = self._require_page()
         x, y = float(x), float(y)
@@ -4697,7 +4697,7 @@ class Session:
         self._guard_action_host(page)
         await page.mouse.up(button=button)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def mouse_wheel(self, delta_x, delta_y):
         page = self._require_page()
         await page.mouse.wheel(delta_x, delta_y)
@@ -4747,17 +4747,17 @@ class Session:
         await page.keyboard.type(self._secret(text, page), delay=delay)
         return await self._effect_result(before)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def keyboard_down(self, key):
         page = self._require_page()
         await page.keyboard.down(key)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def keyboard_up(self, key):
         page = self._require_page()
         await page.keyboard.up(key)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def keyboard_insert_text(self, text):
         page = self._require_page()
         await page.keyboard.insert_text(self._secret(text, page))
