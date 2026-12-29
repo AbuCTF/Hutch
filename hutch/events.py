@@ -3,6 +3,22 @@
 import asyncio
 import time
 from collections import deque
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class DownloadEvent:
+    """A session observation. Pair starts and finishes by download_id, never by filename."""
+    seq: int
+    time: float
+    download_id: str
+    source: str
+    state: str
+    tab: int | None
+    filename: str | None
+    url: str | None
+    received_bytes: int | None
+    path: str | None
 
 
 class EventLog:

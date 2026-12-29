@@ -19,6 +19,9 @@ async def test_embedded_consumer_can_resume_after_startup_and_receive_a_download
         assert result["suggested_filename"] == "note.txt"
         assert (tmp_path / "note.txt").read_bytes() == b"hello"
         events = session.events.since(cursor, {"download"})
+        records = await session.download_events(after=cursor)
+        assert records[0].seq == events[0]["seq"]
+        assert any(r.state == "completed" and r.download_id == records[0].download_id for r in records)
         assert events[0]["state"] == "started"
         assert any(event["state"] == "completed" for event in events)
     assert not session.is_alive and not session.running

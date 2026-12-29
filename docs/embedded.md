@@ -91,3 +91,36 @@ to move. Passing both selectors, an invalid index or an unknown target raises Va
 A held, personal, detached or disconnected target can raise NotReady. Refresh pages and reconfirm
 the intended identity. A timeout defaults to 10 seconds with up to one additional second for CDP
 detach. Cancellation propagates. No automatic navigation or action retry occurs.
+
+## Session observations
+
+Save `cursor = session.events.last` before the action. Then read
+`await session.download_events(after=cursor, timeout=5)`. With timeout zero this is an immediate
+read. Each result is an immutable `hutch.DownloadEvent`. A CLI or daemon client sharing the same
+live session can use `hutch call work download_events after=0 timeout=5` for JSON rows.
+One-off CLI processes cannot recover a different process's event log.
+
+| Field | Meaning |
+|---|---|
+| seq, time | Increasing session sequence and observation time in epoch seconds. Order by seq. |
+| source, download_id | cdp or playwright and an opaque source-specific pairing key within the session. |
+| state | started, completed or canceled. No intermediate progress guarantee. |
+| tab, filename, url | Optional position at start, suggested name and URL. Treat all page inputs as untrusted. |
+| received_bytes, path | Optional terminal byte count and local path hint. A path can be inferred from the suggested name. |
+
+Advance after to the last consumed seq. Reading again with the same cursor can repeat records.
+The shared log retains at most 500 events. Eviction, disconnect, target loss or a late subscription can
+leave only one half of a pair. CDP and driver observations of one file can arrive separately. There is
+no cross-source exactly-once guarantee. Do not deduplicate by URL or name. Never open, overwrite or
+delete a path solely because an event mentioned it. Use an owned destination, verify it before use and
+finish saving before closing. The original session.events and expect_download APIs remain available.
+Canceling the wait removes that waiter without canceling a transfer. Timeout returns an empty list.
+Neither target closure nor navigation is a terminal transfer notification.
+
+Chooser events are session-wide. Wait before answering. set_files consumes the pending chooser;
+an empty list clears the selection. Serialize choosers and abandon the operation after tab loss.
+Navigation completion does not imply the last WebSocket frame arrived. websocket_log is a separate
+bounded connection snapshot, with per-connection frame order and an optional close timestamp.
+There is no total ordering across that snapshot, navigation and the event log. Use an application
+acknowledgement and a deadline. Close the session to release live browser subscriptions. Treat
+all handles as stale after a disconnect.

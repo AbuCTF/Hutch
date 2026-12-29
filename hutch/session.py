@@ -35,7 +35,7 @@ from . import watch as _watch
 from . import writes as _writes
 from .context import Context, Snapshot
 from .errors import NotReady, UsageError
-from .events import EventLog
+from .events import DownloadEvent, EventLog
 from .response_hook import ResponseHook
 
 # both drivers' error classes, so isinstance() and except clauses work under either
@@ -1154,7 +1154,8 @@ class Session:
 
     def _on_download_begin(self, p):
         page = self._page_for_target(p.get("frameId"))
-        info = {"url": p["url"], "filename": p["suggestedFilename"],
+        info = {"source": "cdp", "download_id": "cdp:" + p["guid"],
+                "url": p["url"], "filename": p["suggestedFilename"],
                 "tab": self._tab(page) if page else None}
         self._downloads[p["guid"]] = info
         self.events.emit("download", state="started", **info)
@@ -1162,14 +1163,15 @@ class Session:
     def _on_download_progress(self, p):
         if p["state"] == "inProgress":
             return
-        info = self._downloads.pop(p["guid"], {})
+        info = self._downloads.pop(p["guid"], {"source": "cdp", "download_id": "cdp:" + p["guid"]})
         extra = {"path": p.get("filePath"), "bytes": p.get("receivedBytes")}
         if not extra["path"] and p["state"] == "completed" and self.headless and info.get("filename"):
             extra["path"] = os.path.join(self.download_dir, info["filename"])
         self.events.emit("download", state=p["state"], **info, **extra)
 
     async def _on_pw_download(self, page, download):
-        info = {"url": download.url, "filename": download.suggested_filename, "tab": self._tab(page)}
+        info = {"source": "playwright", "download_id": f"playwright:{self.events.last + 1}",
+                "url": download.url, "filename": download.suggested_filename, "tab": self._tab(page)}
         self.events.emit("download", state="started", **info)
         os.makedirs(self.download_dir, exist_ok=True)
         dest = os.path.join(self.download_dir, download.suggested_filename)
@@ -4386,6 +4388,18 @@ class Session:
         return await self.page_state()
 
     # --- download handling ---
+
+    async def download_events(self, *, after=0, timeout=0.0) -> list[DownloadEvent]:
+        """Read retained download observations after a session cursor, optionally waiting in seconds."""
+        if type(after) is not int or after < 0:
+            raise ValueError("after must be a nonnegative session event sequence number")
+        if type(timeout) not in (int, float) or not 0 <= timeout < float("inf"):
+            raise ValueError("timeout must be a finite nonnegative number of seconds")
+        events = await self.events.wait(after, {"download"}, timeout)
+        return [DownloadEvent(seq=e["seq"], time=e["time"], download_id=e["download_id"],
+                              source=e["source"], state=e["state"], tab=e.get("tab"),
+                              filename=e.get("filename"), url=e.get("url"), received_bytes=e.get("bytes"),
+                              path=e.get("path")) for e in events]
 
     async def expect_download(self, action_selector, *, save_path=None, timeout=60.0):
         if save_path and _browser.is_wsl():
