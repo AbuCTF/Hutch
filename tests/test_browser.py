@@ -54,6 +54,7 @@ def site(tmp_path_factory):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}"
     httpd.shutdown()
+    httpd.server_close()
 
 
 @pytest_asyncio.fixture
@@ -162,9 +163,9 @@ async def test_joining_client_acts_on_the_tab_in_front(base, site):
             assert other._active_page().url.endswith("?b")
 
 
-def test_chrome_is_the_default_browser():
+def test_chrome_is_the_default_browser(tmp_path):
     assert browser.DEFAULT_BROWSER == "chrome"
-    assert Session("d", "/tmp/hutch-default-test").browser == "chrome"
+    assert Session("d", str(tmp_path / "default")).browser == "chrome"
 
 
 def test_chrome_never_resolves_to_a_test_build(tmp_path, monkeypatch):
@@ -216,6 +217,7 @@ def test_a_fixed_port_is_published_for_the_files_readers(tmp_path):
         assert browser.read_endpoint(str(tmp_path)) == (port, f"ws://127.0.0.1:{port}/devtools/browser/abc")
     finally:
         server.shutdown()
+        server.server_close()
 
 
 def test_forget_tabs_empties_sessions_but_keeps_cookies_storage_and_logins(tmp_path):
