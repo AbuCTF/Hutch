@@ -586,7 +586,9 @@ async def cmd_call(pool, args):
         else:
             positional.append(_pos_arg(token))
     result = await _drive(pool, args, args.cmd, kw, positional)
-    if isinstance(result, dict) and "dom" in result:
+    if args.cmd == "page_state" and kw.get("dom_cursor") is not None:
+        print(json.dumps(result, ensure_ascii=False))
+    elif isinstance(result, dict) and "dom" in result:
         print(f"{result.get('url', '')}  {result.get('title', '')}")
         if result.get("changes") is not None:
             print(result["changes"] or "no changes")

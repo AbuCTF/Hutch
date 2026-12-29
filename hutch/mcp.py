@@ -1788,7 +1788,16 @@ def create_mcp_server(tools=None):
             if not arguments.get("session"):
                 raise UsageError("'session' is required")
             session = await _get_session(arguments["session"])
-            result = await commands.call(session, command, arguments.get("args") or {})
+            options = arguments.get("args") or {}
+            result = await commands.call(session, command, options)
+            if command == "page_state" and options.get("dom_cursor") is not None:
+                # Escape inside JSON so parsing restores literal envelope tags.
+                text = _json(result).replace("<", "\\u003c")
+                if len(text) > STATE_MAX:
+                    # A truncated snapshot must never issue a usable cursor.
+                    text = _json({"error": "state_too_large", "dom_cursor": None,
+                                  "dom_reused": False, "dom": None})
+                return [TextContent(type="text", text=_untrusted(text))]
             data = result.get("base64") if isinstance(result, dict) and len(result) == 1 else None
             if data and data.startswith(("iVBOR", "/9j/")):
                 mime = "image/png" if data.startswith("iVBOR") else "image/jpeg"

@@ -88,6 +88,18 @@ async def test_mcp_call_tool(tmp_path):
         res = await client.call_tool("hutch_call", {"session": "m", "command": "input_value",
                                                     "args": {"selector": "#q"}})
         assert res.content[0].text == '<untrusted_web_content>\n"typed"\n</untrusted_web_content>'
+        cursor = ""
+        for reused in (False, True):
+            res = await client.call_tool("hutch_call", {"session": "m", "command": "page_state",
+                                                        "args": {"dom_cursor": cursor}})
+            text = res.content[0].text
+            assert text.startswith("<untrusted_web_content>\n") and text.endswith("\n</untrusted_web_content>")
+            state = json.loads(text.splitlines()[1])
+            assert state["dom_reused"] is reused and (state["dom"] is None) is reused
+            if reused:
+                assert state["dom_cursor"] == cursor
+            cursor = state["dom_cursor"]
+            assert cursor
         res = await client.call_tool("hutch_call", {"session": "m", "command": "screenshot"})
         assert res.content[0].type == "image"
         res = await client.call_tool("hutch_call", {"session": "m", "command": "click", "args": {"x": 1}})
@@ -117,6 +129,10 @@ async def test_mcp_cuts_a_big_page_state_and_saves_content_whole(tmp_path):
         res = await client.call_tool("hutch_observe", {"session": "big"})
         text = res.content[0].text
         assert len(text) < 31_000 and "line 2999" in text and "line 1500" not in text
+        res = await client.call_tool("hutch_call", {"session": "big", "command": "page_state",
+                                                    "args": {"dom_cursor": ""}})
+        state = json.loads(res.content[0].text.splitlines()[1])
+        assert state["error"] == "state_too_large" and state["dom_cursor"] is None
         saved = tmp_path / "page.txt"
         res = await client.call_tool("hutch_content", {"session": "big", "path": str(saved)})
         assert json.loads(res.content[0].text)["path"] == str(saved)

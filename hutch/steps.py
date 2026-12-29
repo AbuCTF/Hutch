@@ -1118,7 +1118,7 @@ class Run:
     def _shown(self):
         """What was read just now is what the agent has seen of this tab."""
         tab, url, raw, taken = self._raw
-        self.s._seen[tab] = (url, raw, taken)
+        self.s._remember_snapshot(tab, url, raw, taken)
         self.whole = self.acted = False
 
     async def show(self):

@@ -224,6 +224,11 @@ knows, so the page cannot tell it is watched. Network capture carries bodies, ti
 each response set (names, not values); the repeater resends any captured request from the tab's own origin;
 DevTools exports HAR and names the API paths and source maps the page's scripts reference.
 
+**Repeated page reads.** Use `await session.page_state(dom_cursor="")` to start
+[conditional reads](docs/events.md#conditional-page-reads). Pass the returned cursor
+to omit an identical accessibility tree on the next read. CLI and MCP consumers
+can opt in through the generic `page_state` command.
+
 **Many steps in one call.** `hutch_do` takes steps written one a line, runs them in order and answers with what
 changed on the page. A target is a ref, a ref with its name (checked before anything is pressed) or a name alone:
 

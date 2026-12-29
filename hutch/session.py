@@ -847,6 +847,7 @@ class Session:
         self._watched = weakref.WeakSet()
         self._mine = weakref.WeakSet()  # tabs this session opened or was told to take, and those its own browser started with
         self._openers = weakref.WeakKeyDictionary()  # a tab that a page opened -> the tab of that page
+        self._dom_cursors = weakref.WeakKeyDictionary()
         self._seen = weakref.WeakKeyDictionary()
         self._load_rule = None    # (callback, frames) of hold_loads
         self._write_rule = None   # (callback, what goes without a question) of hold_writes
@@ -1310,6 +1311,7 @@ class Session:
                 self.events._record(kind, target_id=self._target_ids.get(page), tab=self._tab(page), state=state)
 
         def navigated(frame):
+            self._dom_cursors.pop(page, None)
             if frame == page.main_frame:
                 record("navigation", "navigated")
             else:
@@ -3552,27 +3554,55 @@ class Session:
         raise self._detached_error()
 
     @_retry_on_disconnect(fallback=lambda: {"url": "", "title": "", "dom": None})
-    async def page_state(self):
+    async def page_state(self, *, dom_cursor=None):
+        """Pass an empty string for a full tree and cursor, then pass the cursor to omit identical trees."""
+        if dom_cursor is not None and not isinstance(dom_cursor, str):
+            raise ValueError("dom_cursor must be a string")
         page = self._active_page()
         if not page:
             raise self._detached_error()
         self._last_activity = time.time()
+        stream = self.events
         taken = time.monotonic()
         dom, title = await asyncio.gather(_quietly(self._aria(page), None), page.title())
+        if dom_cursor is not None:
+            if self.events is not stream or self._active_page() is not page:
+                raise RuntimeError("page_state target changed while reading. Select a tab and request a fresh tree.")
+            previous = self._seen.get(page)
+            validator = self._dom_cursors.get(page)
         url = page.url
         self._last_url = url
-        return {
+        if dom is None:
+            self._dom_cursors.pop(page, None)
+        result = {
             "url": url,
             "title": title,
             "dom": dom,
             "changes": self._delta(page, url, dom, taken) if dom is not None else None,
         }
+        if dom_cursor is not None:
+            # A summary can omit focus changes. Compare the complete redacted
+            # snapshot, including refs, before allowing the caller to reuse it.
+            reuse = bool(dom_cursor and validator == (self.events.stream_id, dom_cursor)
+                         and previous and previous[0] == url and previous[1] == dom)
+            cursor = None
+            if dom is not None:
+                cursor = dom_cursor if reuse else "d" + os.urandom(16).hex()
+                self._dom_cursors[page] = (self.events.stream_id, cursor)
+            result.update(dom_cursor=cursor, dom_reused=reuse)
+            if reuse:
+                result["dom"] = None
+        return result
+
+    def _remember_snapshot(self, page, url, snap, taken):
+        self._dom_cursors.pop(page, None)
+        self._seen[page] = (url, snap, taken)
 
     def _delta(self, page, url, snap, taken):
         """What changed since the agent last saw this tab; None after a navigation or first look. ``taken`` is
         when the snapshot began, so a change that landed while it was read never counts as seen."""
         prev = self._seen.get(page)
-        self._seen[page] = (url, snap, taken)
+        self._remember_snapshot(page, url, snap, taken)
         if not prev or prev[0] != url:
             return None
         return _snapshot.diff(prev[1], snap)
@@ -5552,6 +5582,7 @@ class Session:
             self._watched = weakref.WeakSet()
             self._mine = weakref.WeakSet()
             self._openers = weakref.WeakKeyDictionary()
+            self._dom_cursors.clear()
             self._seen = weakref.WeakKeyDictionary()
             self._read_at = weakref.WeakKeyDictionary()
             self._documents = weakref.WeakKeyDictionary()

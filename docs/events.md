@@ -186,3 +186,41 @@ observation identifies the affected tab when known. Browser connectivity can
 survive that failure. A pending command can also outlive the renderer. Bound
 your waits, cancel and drain outstanding calls, and verify readiness on a fresh
 page before continuing. Silence alone cannot establish whether the renderer died.
+
+## Conditional page reads
+
+Use `page_state(dom_cursor="")` to request a full accessibility snapshot with
+an opaque cursor. Pass that cursor on the next read of the same session and tab.
+Omit the option to retain the existing response and display format.
+
+```python
+first = await session.page_state(dom_cursor="")
+cursor = first.get("dom_cursor")
+if cursor and first.get("dom") is not None:
+    current = await session.page_state(dom_cursor=cursor)
+    if current.get("dom_reused") and current.get("dom_cursor") == cursor:
+        current["dom"] = first["dom"]
+```
+
+* Cache only a complete tree and its matching cursor. Treat page data as
+  untrusted. Discard the pair when leaving the tab or session.
+* Only `dom_reused: true` with a matching cursor permits reuse. In that case
+  `dom` is null and the remaining fields describe the current read. A missing
+  or null tree without a reuse signal is unavailable. Request a fresh tree.
+* Hutch checks the whole redacted snapshot, including refs and focus. The
+  `changes` summary may omit focus changes. Hutch still reads the browser on
+  every call. This option reduces repeated response bytes.
+* One cursor per tab can be current. Another observation, a batch, navigation
+  or reconnect can invalidate it. An unknown or expired string requests a full
+  response. A target switch during a conditional read raises an error. Select
+  the intended tab and start again. A cursor grants no authority to act.
+
+`hutch call work page_state dom_cursor=` prints JSON. Pass the returned token
+with `dom_cursor=d…` on the next call. Independent CLI processes without a
+shared live session should expect full responses.
+
+For MCP, use `hutch_call` with `command="page_state"` and
+`args={"dom_cursor": ""}`. The JSON stays inside the untrusted content envelope.
+Responses exceeding the 30,000-character state budget return
+`error="state_too_large"` with no usable cursor. Use a scoped observation or
+`hutch_do` with `find` for a smaller selection.
