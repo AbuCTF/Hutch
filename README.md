@@ -239,6 +239,9 @@ starting each line. Approval pauses, cleanup and final observation can extend el
 later lines and propagates to the caller. A timed-out click may already have submitted a form. Check the resulting
 state before retrying any unfinished action. Hutch does not replay the batch or undo earlier effects.
 
+If a tab unexpectedly closes or changes between steps, the batch stops before the next action.
+Select the intended tab and read it again. Explicit tab commands and followed popups can change tabs.
+
 Use `await session.do(steps, report=True)` or `hutch call work do 'click "Save"' report=true` to add
 a [per-step report](docs/events.md#action-boundaries) with status, target IDs and observation cursors.
 

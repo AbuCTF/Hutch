@@ -891,6 +891,7 @@ class Session:
         self._playwright = None
         self._focus = None
         self._follow_new_tab_until = 0.0
+        self._followed_tab = None
         self._close_callbacks = []
         self.auth = None
         self.challenge = None  # the last clear_challenge() result: "grid-required" waits for a solver
@@ -1609,6 +1610,7 @@ class Session:
             return
         if self._focus is None or self._focus is opener:
             self._focus = popup
+            self._followed_tab = weakref.ref(popup)
         if self._is_agent_page(opener):
             (self._take if opener in self._mine or self._target_ids.get(opener) in self._leased else self._claim)(popup)
         elif opener in self._watched:
@@ -1627,6 +1629,7 @@ class Session:
         self._follow_new_tab_until = 0.0  # consume: just the first tab this action opened
         self._take(page)
         self._focus = page
+        self._followed_tab = weakref.ref(page)
 
         async def _bring_front():
             with contextlib.suppress(Exception):

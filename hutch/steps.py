@@ -197,6 +197,14 @@ class StepError(Exception):
     """Written for the agent: why a step was not done."""
 
 
+class _BeforeDispatch(StepError):
+    """The selected page changed before the step handler could start."""
+
+
+class _TargetChanged(StepError):
+    """Element lookup finished on a different page."""
+
+
 def _quote(text):
     return json.dumps(text, ensure_ascii=False)
 
@@ -476,6 +484,8 @@ class Run:
         self.whole = False    # whether to show all of the page and not only its changes
         self._page = None     # the last snapshot's lines, until a step may have changed them
         self._raw = None
+        self._step_page = None
+        self._followed_tab = session._followed_tab
         self._typed = []
         self._used = []       # snapshots in which this step found its elements
 
@@ -509,7 +519,10 @@ class Run:
     async def resolve(self, target, wait=FIND_WAIT):
         """The node a target means. Waits for one that is not there yet."""
         node = await self._resolve(target, wait)
-        seen = self.s._seen.get(self.s._active_page())
+        page = self.s._active_page()
+        if self._step_page is not None and page is not self._step_page:
+            raise _TargetChanged("the target changed during lookup. Select the intended tab and look again")
+        seen = self.s._seen.get(page)
         self._used += [raw for raw in (self._raw and self._raw[2], seen and seen[1]) if raw]
         return node
 
@@ -562,8 +575,20 @@ class Run:
 
     # --- the steps ---
 
-    async def step(self, step, last):
+    def _batch_page(self, *, allow_popup):
         tab = self.s._active_page()
+        followed = self.s._followed_tab
+        if self._step_page is not None:
+            if self._step_page.is_closed():
+                raise _BeforeDispatch("closed")
+            popup = followed and followed is not self._followed_tab and followed() is tab
+            if tab is not self._step_page and not (allow_popup and popup):
+                raise _BeforeDispatch("changed")
+        self._step_page, self._followed_tab = tab, followed
+        return tab
+
+    async def step(self, step, last):
+        tab = self._batch_page(allow_popup=True)
         if step.verb != "type":
             # before the step and never after it: a page empties a field on purpose once its text is sent
             await self._keep_typed()
@@ -577,6 +602,9 @@ class Run:
         self.s._step = step.index
         if step.verb not in _READS:
             await self._note_masked(tab)
+        # A popup can arrive while the next wait is arming. Only a wait can
+        # adopt it here, before route checks and without redirecting input.
+        tab = self._batch_page(allow_popup=step.verb == "wait")
         note = {"step": step, "url": tab.url if tab else "", "pages": self._used}
         self._used = []
         if step.route and step.verb != "open" and step.route["hosts"] and _routes.host_of(note["url"]) not in step.route["hosts"]:
@@ -713,7 +741,7 @@ class Run:
         step.args = [url]
         await self.ask(step)
         self.whole = True
-        tab = await self.s._goto_tab()
+        tab = self._step_page = await self.s._goto_tab()
         await self.s._load(tab, url)
         return _LOADED
 
@@ -1060,6 +1088,7 @@ class Run:
             await self.s.close_page()
         else:
             await self.s.switch_page(int(step.args[0]))
+        self._step_page = self.s._active_page()
         self.whole = True
         return _CLICKED
 
@@ -1186,6 +1215,10 @@ async def _steps(session, r, steps, limit, report=None):
         seq = session.events.last
         try:
             await within(r.now, r.step(step, i == len(steps) - 1), deadline)
+        except _BeforeDispatch as exc:
+            record("not_started", f"target_{exc}")
+            error = f"{step.where()} was not started because the target {exc}. Select a tab and check its state first."
+            break
         except Exception as exc:
             if step.verb not in _READS:
                 r.acted, r._page = True, None
@@ -1199,7 +1232,8 @@ async def _steps(session, r, steps, limit, report=None):
                 record("uncertain", "timeout")
                 error = f"{step.where()} timed out ({why}). The action may have taken effect. Check the page before retrying."
             else:
-                record("uncertain", "browser_closed" if closed_browser else "step_error")
+                reason = "target_changed" if isinstance(exc, _TargetChanged) else "step_error"
+                record("uncertain", "browser_closed" if closed_browser else reason)
                 error = f"{step.where()} ({step.told()['line'][:120]}) stopped: {why}"
             break
         done += 1
@@ -1252,6 +1286,7 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None, re
     session._require_active()
     session._last_activity = time.time()
     r = Run(session, before, raw, retype)
+    tab = r._step_page = session._active_page()
     plans, started = len(session._dialog_plans), session.events.last
     cursor = session.context.cursor if session.context else 0
     bare = [t.ref for s in steps for t in (s.target, s.to) if t is not None and t.ref and t.name is None]
@@ -1261,7 +1296,6 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None, re
             raise StepError(f"{', '.join(gone)} is no longer on the page. Nothing was done; use look or find for new refs.")
     if steps[0].verb != "open":
         await r.recall()
-    tab = session._active_page()
     frames = {f.url for f in tab.frames} if tab else set()
     try:
         done, error = await _steps(session, r, steps, limit or RUN_MAX, rows)

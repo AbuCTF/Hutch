@@ -100,8 +100,25 @@ and approval details. Other fields of the legacy result can contain page content
 | --- | --- | --- |
 | completed | null | The handler returned and post-step checks passed. Verify a business outcome separately. |
 | stopped | dialog_dismissed, hold_lost, browser_closed, load_refused or write_refused | The handler returned and counts toward done. Honor the stop. Resolve the policy or session state before proceeding. |
-| uncertain | step_error, timeout or browser_closed | The handler raised. Inspect state before deciding what to do. Even a failed expectation can follow a successful submission. |
-| not_started | deadline | This line did not run. Check the target and earlier effects before resuming. |
+| uncertain | step_error, timeout, target_changed or browser_closed | The handler raised. Inspect state before deciding what to do. Even a failed expectation can follow a successful submission. |
+| not_started | deadline, target_closed or target_changed | This line did not run. Check the target and earlier effects before resuming. |
+
+Hutch remembers the active page before preflight. It checks page identity
+between lines, after preparation and when an element lookup returns. If the previous tab closes unexpectedly or another tab takes
+focus before dispatch, the line is `not_started`. If identity changes during
+lookup, the handler has already started, so the report says `uncertain`.
+Hutch discards the lookup result, even if both pages have the same address and
+matching controls. Select the intended tab explicitly, get a fresh view, then
+decide which actions remain. These checks also apply with reporting disabled.
+
+An explicit `tab N`, `tab close` or `open` can establish a new tab for later
+steps. A popup Hutch follows can take focus between lines under the existing
+popup policy. This includes the time-based policy for links without an opener.
+If that popup arrives during preparation, a `wait` can follow it. A click
+prepared for the old target stops. For an intentional popup flow, wait for
+expected content on the new page and verify its identity before submitting.
+These checks cannot establish the origin of a popup or detect every document
+replacement within the same tab. A page can still close after input dispatch.
 
 The first stop ends the report. Later steps were never dispatched. A preflight
 exception, cancellation or lost response can leave the caller with no report.
