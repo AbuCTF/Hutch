@@ -3693,6 +3693,62 @@ class Session:
 
     # --- navigation ---
 
+    async def history(self, *, tab_index=None, target_id=None, timeout=10.0):
+        """Read navigation history without switching tabs. Choose an index or a stable target ID."""
+        if tab_index is not None and target_id is not None:
+            raise ValueError("choose tab_index or target_id, not both")
+        if target_id is not None and (not isinstance(target_id, str) or not target_id.strip()):
+            raise ValueError("target_id must be a nonempty string from history(); use tab_index for numbers")
+        self._require_active()
+        pages = [p for p in self._pages if not p.is_closed()]
+        if tab_index is not None and (type(tab_index) is not int or not 0 <= tab_index < len(pages)):
+            raise ValueError("tab_index must be a current zero-based index from pages()")
+        context = self._context
+        if context is None:
+            raise NotReady("session is closed; launch it before reading history")
+
+        def check(page):
+            self._require_active()
+            if page.is_closed() or context is not self._context:
+                raise NotReady("target closed or session changed; refresh pages")
+            if self._held_elsewhere(page):
+                raise NotReady("target is held by another agent; refresh pages")
+            if not self._owned and not self._is_agent_page(page):
+                raise NotReady("history is unavailable on a personal tab; open an agent tab")
+
+        async def read():
+            if target_id is not None:
+                jobs = [self._target_jobs[p] for p in pages if p in self._target_jobs]
+                if jobs:
+                    await asyncio.wait(jobs)
+                page = next((p for p in pages if self._target_ids.get(p) == target_id), None)
+                if page is None:
+                    raise ValueError("unknown or closed target_id; refresh pages and read history again")
+            else:
+                page = pages[tab_index] if tab_index is not None else self._require_page()
+            check(page)
+            cdp = await context.new_cdp_session(page)
+            try:
+                identity = self._target_ids.get(page)
+                if not identity:
+                    identity = (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+                    self._target_ids[page] = identity
+                check(page)
+                data = await cdp.send("Page.getNavigationHistory")
+            finally:
+                with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
+                    await asyncio.wait_for(cdp.detach(), 1)
+            check(page)
+            return {"target_id": identity, "current_index": data["currentIndex"],
+                    "entries": [{k: entry[k] for k in ("id", "url", "title")} for entry in data["entries"]]}
+
+        try:
+            return await asyncio.wait_for(read(), timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError("history deadline exceeded; refresh pages and retry") from None
+        except _driver.ERRORS:
+            raise NotReady("cannot read target history; refresh pages and retry") from None
+
     async def _through_history(self, page, move, wait_until="load"):
         """Goes one page back or forward. Chrome may show that page as it was left instead of loading it, and then no
         load event ever comes, so this asks the document how far it is."""

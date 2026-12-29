@@ -73,3 +73,21 @@ attempt, terminal, stable code and retry action. On restart reconcile the active
 discard partial downloads, rehash cached files and resume from the last verified phase. Never infer
 success from EOF. Cancel before commit preserves the previous slot. After commit report the actual
 state. Resume a pending safe open only once after ready. Never replay writes on crash.
+
+## Navigation history
+
+Use `await session.history()` for the active page, `await session.history(tab_index=0)` for a
+zero-based position at call time, or `await session.history(target_id=identity)` for a particular
+live page. The CLI forms are `hutch call work history tab_index=0` and
+`hutch call work history target_id=ID`. An index can change after switching or closing a tab.
+Read the returned target_id once and keep it for subsequent reads in that session. A target ID
+is an opaque string, distinct from the numeric navigation entry id and the list position.
+Each call reads a single session context without activating another tab. There is no lookup in
+another browser or fallback to a replacement tab for a stale target.
+
+The result contains target_id, current_index and entries in browser order. Each entry has id,
+url and title. Treat history as private, untrusted data. Do not log it. Use go_back or go_forward
+to move. Passing both selectors, an invalid index or an unknown target raises ValueError.
+A held, personal, detached or disconnected target can raise NotReady. Refresh pages and reconfirm
+the intended identity. A timeout defaults to 10 seconds with up to one additional second for CDP
+detach. Cancellation propagates. No automatic navigation or action retry occurs.
