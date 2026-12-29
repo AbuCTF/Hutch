@@ -88,23 +88,27 @@ async def test_a_tab_another_agent_is_just_opening_is_left_to_it(base, monkeypat
         two = Pool(base_dir=base)
         await two.start()
         b = await two.get("shared", launch=True)
-        known, remember = asyncio.Event(), a._remember_target
+        ready, release = asyncio.Event(), asyncio.Event()
+        remember = a._remember_target
 
-        async def later(page):
+        async def later(page, stream):
             if not named:  # the first agent does not know yet which tab this is
-                await known.wait()
-            await remember(page)
+                ready.set()
+                await release.wait()
+            await remember(page, stream)
+            ready.set()
         monkeypatch.setattr(a, "_remember_target", later)
         make, took = b._context.new_page, []
 
         async def opened():
             page = await make()
-            for _ in range(300):
-                if len(a._pages) == 2 and (not named or a._pages[1] in a._target_ids):
-                    break
-                await asyncio.sleep(0.01)
-            took.append(a._active_page())
-            known.set()
+            try:
+                await asyncio.wait_for(ready.wait(), 5)
+                assert len(a._pages) == 2
+                assert (a._pages[1] in a._target_ids) == named
+                took.append(a._active_page())
+            finally:
+                release.set()
             return page
         monkeypatch.setattr(b._context, "new_page", opened)
         await b.goto(_PAGE.format("b"))
