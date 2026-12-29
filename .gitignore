@@ -13,3 +13,6 @@ venv/
 *.sqlite3
 .pytest_cache/
 uv.lock
+
+.windows-test-*/
+.windows-wheelhouse/

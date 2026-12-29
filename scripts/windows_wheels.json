@@ -1,0 +1,15 @@
+{
+  "aiohappyeyeballs-2.7.1-py3-none-any.whl": "9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472",
+  "aiohttp-3.14.5-cp314-cp314-win_amd64.whl": "6f967dde489ca6a8c02d093ab245d2cbf50ccb5c36adf0188b17b0ca39d24b67",
+  "aiosignal-1.4.0-py3-none-any.whl": "053243f8b92b990551949e63930a839ff0cf0b0ebbe0597b0f3fb19e1a0fe82e",
+  "attrs-26.1.0-py3-none-any.whl": "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309",
+  "frozenlist-1.8.0-cp314-cp314-win_amd64.whl": "3e0761f4d1a44f1d1a47996511752cf3dcec5bbdd9cc2b4fe595caf97754b7a0",
+  "greenlet-3.5.6-cp314-cp314-win_amd64.whl": "f8f0bd690e1a41294ac87905e8121c81a3761ec2583c768f13467428606c8c7a",
+  "idna-3.22-py3-none-any.whl": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4",
+  "multidict-7.3.0-cp314-cp314-win_amd64.whl": "b7efd22b98b11bad82850d72ca6db8926d679fc58f0ecc9c45630419ee95cd4e",
+  "playwright-1.66.1-py3-none-win_amd64.whl": "da81808829484d9986f571d8cf85781d12e9d747e44a77c2bc2abd5ae13e31db",
+  "propcache-0.5.4-cp314-cp314-win_amd64.whl": "0a095db8e15a6020db149ecbed6461939fe74f6acaa3ae8b702a1fe8c38cd983",
+  "yarl-1.25.1-cp314-cp314-win_amd64.whl": "acfa7e22aa6c6e7a5996a41d275bfa01efa7ea56ab890590280e9063e2cf5c1b",
+  "setuptools-84.2.1-py3-none-any.whl": "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2",
+  "packaging-26.2-py3-none-any.whl": "5fc45236b9446107ff2415ce77c807cee2862cb6fac22b8a73826d0693b0980e"
+}
