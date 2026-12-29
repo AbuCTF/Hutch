@@ -15,6 +15,30 @@ _SYSTEMS = {"linux": "Linux", "darwin": "macOS", "win32": "Windows"}
 _LABELS = {"chrome": "Google Chrome", "brave": "Brave", "edge": "Edge", "chromium": "Chromium"}
 
 
+def embedded_status(*, browser=None):
+    """Read-only preflight for a host using Pool.create(driver="playwright").
+
+    Report file availability, never readiness. No browser launch, profile or agent checks.
+    """
+    from importlib.metadata import PackageNotFoundError, version
+
+    result = {"schema": 1, "version": __version__, "python": sys.version.split()[0],
+              "driver": "playwright", "driverVersion": None, "state": "blocked", "code": None}
+    try:
+        result["driverVersion"] = version("playwright")
+    except PackageNotFoundError:
+        return {**result, "code": "DRIVER_MISSING"}
+
+    from .browser import BrowserError, find_executable
+    try:
+        path = find_executable(browser)
+    except BrowserError:
+        return {**result, "code": "BROWSER_MISSING"}
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return {**result, "code": "BROWSER_NOT_EXECUTABLE"}
+    return {**result, "state": "unprobed"}
+
+
 def open_test_page(name=None):
     """Start a browser on a throwaway profile, load a page and read it back, the way an agent does.
     Returns (seconds, name). Raises ui.Fail with the reason."""

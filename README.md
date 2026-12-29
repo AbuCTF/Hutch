@@ -147,6 +147,47 @@ async with Pool() as pool:
     print(await session.snapshot())              # accessibility tree, the way an agent reads a page
 ```
 
+### Embedding Hutch
+
+For the core Python package, choose the Playwright driver explicitly. The default driver requires
+the optional `patchright` extra. Check the runtime inside the environment that will run the browser:
+
+```python
+from hutch import Pool, doctor
+
+async def read_local_page(executable, profile_root, page_url):
+    status = doctor.embedded_status(browser=executable)
+    if status["state"] == "blocked":
+        raise RuntimeError(status["code"])
+    async with Pool(base_dir=profile_root) as pool:
+        session = await pool.create("preview", browser=executable, driver="playwright",
+                                    private=True, headless=True)
+        await session.goto(page_url)
+        return await session.snapshot()
+```
+
+Use a trusted absolute executable path and a fresh, application-owned profile root per session.
+Pool discovers existing profiles in that root. Closing the pool stops owned browsers and leaves
+profile data on disk. Remove disposable roots only after shutdown.
+
+`doctor.embedded_status(browser=...)` returns a JSON-compatible dictionary. Schema 1 has
+`schema`, `version` (Hutch), `python`, `driver` (`playwright`), `driverVersion` (nullable), `state` and
+`code`. A blocked check reports `DRIVER_MISSING`, `BROWSER_MISSING` (including unresolved selectors)
+or `BROWSER_NOT_EXECUTABLE`. Otherwise state is `unprobed` and code is null. This checks package
+metadata and the selected file without starting a process or inspecting agent settings or profiles.
+Use a local page and verify its contents to establish readiness. The schema describes this response
+only. It makes no compatibility claim about CDP or other protocols.
+
+For one download at a time, use `await session.expect_download("a", save_path=destination)`.
+It observes the first terminal download in the session after the initial cursor, including downloads
+from other tabs. The timeout covers the event wait after the click. For observation, save
+`cursor = session.events.last` before the action, then use
+`await session.events.wait(cursor, {"download"}, timeout=5)`. This returns retained matches in sequence
+order or an empty list on timeout. Canceling a wait releases it. Advance by the last returned `seq`.
+The session retains 500 events across all types. Download states include `started`, `completed` and
+`canceled`. URL, filename, tab, byte count and final path can be absent. Delivery can include duplicates.
+Verify the saved file before using it.
+
 ## Reference
 
 **How a browser starts.**
@@ -293,7 +334,7 @@ names (`browse`, `ps`, `stop`, `clone`, `destroy`, `mcp install`) still work.
 
 ## License
 
-MIT, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Dependencies are Apache-2.0 or MIT.
+MIT, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Redistributors should also retain the notices of the exact dependencies they ship, including transitive dependencies and the Playwright driver.
 
 Hutch makes a browser behave like a browser. It does not defeat paywalls, rate limits or access controls.
 Use it on sites and accounts you are allowed to use; staying within a site's terms and the law is on you.
