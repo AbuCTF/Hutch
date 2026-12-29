@@ -1,10 +1,13 @@
+import errno
 import http.server
 import os
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
@@ -242,3 +245,69 @@ def test_extra_chrome_args_are_checked():
         with pytest.raises(ValueError):
             browser.check_extra_args([bad])
     assert browser.build_args("/p", url="about:blank", extra=flags)[-4:-1] == flags
+
+
+def _attempt_launch(root, log, *, pipe=False):
+    return browser._launch(str(root), ["unused"], {}, log, headless=True, debug=True,
+                           browser=None, executable="unused", tie_to_parent=False,
+                           timeout=0, kw={}, pipe=pipe)
+
+
+@pytest.mark.parametrize("failure", ["permission", "missing", "disk"])
+def test_failed_pipe_launch_releases_handles(tmp_path, monkeypatch, failure):
+    closed = Mock(wraps=os.close)
+    launch_os = Mock(wraps=os, close=closed)
+    launch_os.name = os.name
+    monkeypatch.setattr(browser, "os", launch_os)
+    proc = Mock(pid=123, poll=Mock(return_value=None))
+    error = {"permission": PermissionError, "missing": FileNotFoundError, "disk": OSError}[failure]
+    start = Mock(return_value=proc, side_effect=None if failure == "disk" else error())
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(browser.threading, "Thread", Mock())
+    if failure == "disk":
+        monkeypatch.setattr(browser.json, "dump", Mock(side_effect=OSError(errno.ENOSPC, "no space")))
+    log = (tmp_path / "launch.log").open("wb")
+    with pytest.raises(error):
+        _attempt_launch(tmp_path, log, pipe=True)
+    assert log.closed and closed.call_count == 4
+    assert len({call.args[0] for call in closed.call_args_list}) == 4
+    if failure == "disk":
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called()
+    else:
+        assert start.call_count == (2 if failure == "permission" and sys.platform == "win32" else 1)
+
+
+def test_timeout_reaps_unresponsive_child(tmp_path, monkeypatch):
+    proc = Mock(pid=123, poll=Mock(return_value=None))
+    proc.wait.side_effect = [subprocess.TimeoutExpired("local", 1), -9]
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=proc))
+    monkeypatch.setattr(browser.threading, "Thread", Mock())
+    with pytest.raises(browser.BrowserError, match="debugging port"):
+        _attempt_launch(tmp_path, (tmp_path / "launch.log").open("wb"))
+    proc.terminate.assert_called_once()
+    proc.kill.assert_called_once()
+    assert len(proc.wait.call_args_list) == 2
+    assert all(0 < call.kwargs["timeout"] <= 5 for call in proc.wait.call_args_list)
+
+
+def test_partial_pipe_allocation_is_released(tmp_path, monkeypatch):
+    import socket
+
+    module, name = (os, "pipe") if sys.platform == "win32" else (socket, "socketpair")
+    allocate = getattr(module, name)
+    handles = []
+
+    def once():
+        if handles:
+            raise OSError(errno.EMFILE, "out of handles")
+        pair = allocate()
+        handles.extend(pair if module is os else [s.fileno() for s in pair])
+        return pair
+
+    monkeypatch.setattr(module, name, once)
+    with pytest.raises(OSError, match="out of handles"):
+        _attempt_launch(tmp_path, (tmp_path / "launch.log").open("wb"), pipe=True)
+    for fd in handles:
+        with pytest.raises(OSError):
+            os.fstat(fd)

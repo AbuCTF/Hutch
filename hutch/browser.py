@@ -746,67 +746,98 @@ def keep_private(user_data_dir):
             os.chmod(user_data_dir, 0o700)
 
 
-def _pipes(args, popen):
-    """Puts a pair of pipes between this process and the browser. Returns the arguments, what to close here once it
-    runs, and the two ends that stay."""
+def _pipes(args, popen, child, failed):
+    """Release each pair even if allocating the next one fails."""
+    def pair(left, right):
+        if sys.platform == "win32":
+            a, b = os.pipe()
+        else:
+            # Unlike a pipe, another program cannot open a socket through /proc/PID/fd.
+            first, second = socket.socketpair()
+            a, b = first.detach(), second.detach()
+        left.callback(os.close, a)
+        right.callback(os.close, b)
+        return a, b
+
+    take, commands = pair(child, failed)
+    events, give = pair(failed, child)
     if sys.platform == "win32":
         import msvcrt
-        (take, commands), (events, give) = os.pipe(), os.pipe()
         handles = [msvcrt.get_osfhandle(fd) for fd in (take, give)]
         for handle in handles:
             os.set_handle_inheritable(handle, True)
         popen["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
         args = [args[0], f"--remote-debugging-io-pipes={handles[0]},{handles[1]}", *args[1:]]
     else:
-        # sockets, because every program of the same user can open a pipe of another one through /proc/PID/fd
-        take, commands, events, give = (end.detach() for _ in range(2) for end in socket.socketpair())
         popen["pass_fds"] = (take, give)
         args = [sys.executable, "-I", "-S", "-c", _pipe.CHILD, str(take), str(give), *args]
-    return args, (take, give), (events, commands)
+    return args, (events, commands)
 
 
 def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, executable, tie_to_parent,
             timeout, kw, port=None, pipe=False):
-    tabs = saved_tabs(user_data_dir)
-    theirs = ours = ()
-    if pipe:
-        args, theirs, ours = _pipes(args, popen)
-    if sys.platform == "win32":
-        popen["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-        if not tie_to_parent:
-            popen["creationflags"] |= subprocess.CREATE_BREAKAWAY_FROM_JOB
-    else:
-        popen["start_new_session"] = True
-        if tie_to_parent and sys.platform.startswith("linux"):
-            popen["preexec_fn"] = _pdeathsig
-    try:
-        proc = subprocess.Popen(args, **popen)
-    except PermissionError:
-        # the parent's job forbids breakaway; the browser then shares its lifetime
-        popen["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
-        proc = subprocess.Popen(args, **popen)
-    for fd in theirs:
-        os.close(fd)
-    if tie_to_parent and sys.platform == "win32":
-        with contextlib.suppress(Exception):
-            _kill_with_parent(proc)
-    log.close()
-    if os.name == "posix":
-        # one that ended stays in the process table, and counts as running, until its starter has asked for its result
-        threading.Thread(target=proc.wait, name=f"hutch-browser-{proc.pid}", daemon=True).start()
-    with open(os.path.join(user_data_dir, _STATE_FILE), "w") as f:
-        json.dump({"pid": proc.pid, "headless": headless, "browser": browser, "executable": executable,
-                   "debug": debug, "proxy": kw.get("proxy"), "started": time.time(),
-                   **({"owner": os.getpid()} if pipe else {})}, f)
-    if pipe:
-        return {"pid": proc.pid, "port": None, "ws": None, "headless": headless, "browser": browser,
-                "agent_access": False, "process": proc, "pipe": ours}
-    if not debug:
-        return {"pid": proc.pid, "port": None, "ws": None, "headless": headless,
-                "browser": browser, "agent_access": False, "process": proc}
+    with contextlib.ExitStack() as failed:
+        with log, contextlib.ExitStack() as child:
+            tabs = saved_tabs(user_data_dir)
+            if pipe:
+                args, ours = _pipes(args, popen, child, failed)
+            if sys.platform == "win32":
+                popen["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                if not tie_to_parent:
+                    popen["creationflags"] |= subprocess.CREATE_BREAKAWAY_FROM_JOB
+            else:
+                popen["start_new_session"] = True
+                if tie_to_parent and sys.platform.startswith("linux"):
+                    popen["preexec_fn"] = _pdeathsig
+            try:
+                proc = subprocess.Popen(args, **popen)
+            except PermissionError:
+                if sys.platform != "win32" or tie_to_parent:
+                    raise
+                # the parent's job forbids breakaway; the browser then shares its lifetime
+                popen["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
+                proc = subprocess.Popen(args, **popen)
+            failed.callback(_abort_launch, proc)
+        if tie_to_parent and sys.platform == "win32":
+            with contextlib.suppress(Exception):
+                _kill_with_parent(proc)
+        if os.name == "posix":
+            # one that ended stays in the process table, and counts as running, until its starter has asked for its result
+            threading.Thread(target=proc.wait, name=f"hutch-browser-{proc.pid}", daemon=True).start()
+        with open(os.path.join(user_data_dir, _STATE_FILE), "w") as f:
+            json.dump({"pid": proc.pid, "headless": headless, "browser": browser, "executable": executable,
+                       "debug": debug, "proxy": kw.get("proxy"), "started": time.time(),
+                       **({"owner": os.getpid()} if pipe else {})}, f)
+        if pipe:
+            result = {"pid": proc.pid, "port": None, "ws": None, "headless": headless, "browser": browser,
+                      "agent_access": False, "process": proc, "pipe": ours}
+        elif not debug:
+            result = {"pid": proc.pid, "port": None, "ws": None, "headless": headless,
+                      "browser": browser, "agent_access": False, "process": proc}
+        else:
+            result = _wait_for_browser(user_data_dir, proc, headless, browser, port, timeout, kw, tabs)
+        failed.pop_all()
+        return result
+
+
+def _abort_launch(proc):
+    """Only the new child belongs to this failed attempt. Preserve the startup error."""
+    if proc.poll() is not None:
+        return
+    for stop in (proc.terminate, proc.kill):
+        with contextlib.suppress(OSError):
+            stop()
+        try:
+            proc.wait(timeout=2)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+
+
+def _wait_for_browser(user_data_dir, proc, headless, browser, port, timeout, kw, tabs):
     reopens = kw.get("restore") and bool(tabs)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         ep = read_endpoint(user_data_dir) or (publish_endpoint(user_data_dir, port) if port else None)
         if ep:
             _settle(ep[0], 3 if reopens else 0)
@@ -819,14 +850,13 @@ def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, execut
             raise BrowserError(f"browser exited with code {proc.returncode}, see "
                                f"{os.path.join(user_data_dir, _LOG_FILE)}")
         time.sleep(0.05)
-    proc.terminate()
     raise BrowserError(f"browser did not expose a debugging port within {timeout:.0f}s")
 
 
 def _settle(port, rounds, timeout=3.0):
     """Wait for the first tab, and for session-restore to finish creating tabs: attaching earlier misses them."""
-    last, stable, deadline = None, 0, time.time() + timeout
-    while time.time() < deadline:
+    last, stable, deadline = None, 0, time.monotonic() + timeout
+    while time.monotonic() < deadline:
         try:
             count = sum(1 for t in _http_json(port, "/json/list") if t.get("type") == "page")
         except Exception:

@@ -47,6 +47,13 @@ No successful preflight establishes executable identity, importability, sandbox 
 Confirm the trusted executable separately and run the same browser and driver against a generated
 page in a new private session. A successful snapshot and clean shutdown establish a working probe.
 
+For local browser startup, the debugging port deadline uses a monotonic clock.
+If startup fails, Hutch closes its launch handles and attempts to stop only
+the process it started. Allow up to two additional two-second waits for
+termination and forced termination. A timeout does not prove the browser
+has exited. Check ownership and state before retrying on the same profile.
+A private pipe launch still needs a successful driver connection and probe.
+
 ## Proposed management interface
 
 This section is a host design. No installer service, managed endpoint or mutating JSON CLI is shipped.
