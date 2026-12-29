@@ -792,6 +792,8 @@ class Session:
         self._scope_blocks = []  # recent {from,to,host} top-level navigations the allowlist refused
         self._net_proxy = None  # the local proxy that enforces the block where connections are made
         self._deny = None  # callable(host) -> True for hosts never to contact (deny_hosts)
+        if _browser.is_wsl():
+            _browser.wsl_path(profile_dir)
         self.profile_dir = profile_dir
         if proxy and proxy.username:
             raise ValueError("Chrome takes no proxy credentials on its command line; use a proxy without them")
@@ -1126,7 +1128,8 @@ class Session:
 
     @property
     def download_dir(self):
-        return os.path.join(self.profile_dir, "downloads")
+        path = os.path.join(self.profile_dir, "downloads")
+        return _browser.wsl_path(path) if _browser.is_wsl() else path
 
     async def _watch_downloads(self):
         """Report downloads; a headless browser saves into the profile, a visible one where the human expects."""
@@ -4329,6 +4332,8 @@ class Session:
     # --- download handling ---
 
     async def expect_download(self, action_selector, *, save_path=None, timeout=60.0):
+        if save_path and _browser.is_wsl():
+            _browser.wsl_path(save_path)
         page = self._require_page()
         seq = self.events.last
         await page.click(self._at(action_selector))

@@ -22,6 +22,11 @@ def default_base_dir():
 class Pool:
 
     def __init__(self, base_dir=None, max_sessions=5):
+        if _browser.is_wsl():
+            base_dir = base_dir or os.environ.get("HUTCH_BASE_DIR")
+            if not base_dir:
+                raise _browser.UnsupportedLocation("WSL requires an explicit Linux base_dir or HUTCH_BASE_DIR")
+            _browser.wsl_path(base_dir)
         self.base_dir = base_dir or default_base_dir()
         self.max_sessions = max_sessions
         self._sessions = {}

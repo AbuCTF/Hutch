@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import glob
 import json
 import os
 import platform
@@ -52,10 +51,57 @@ def is_wsl():
     if not sys.platform.startswith("linux"):
         return False
     try:
+        if "microsoft" in os.uname().release.lower():
+            return True
         with open("/proc/version") as f:
             return "microsoft" in f.read().lower()
     except OSError:
         return False
+
+
+class UnsupportedLocation(BrowserError):
+    """The selected runtime cannot own this path or browser."""
+
+
+def wsl_path(value):
+    """Accept only absolute distribution paths, preserving their spelling. No drive mapping."""
+    raw = os.fspath(value)
+    error = "unsupported WSL path or Windows browser; use an absolute Linux path inside the distribution"
+
+    def check(path):
+        if (not path.startswith("/") or "//" in path or "\\" in path or "\0" in path
+                or path != os.path.normpath(path) or path.lower().endswith(".exe")
+                or re.match(r"^/mnt/[a-zA-Z](?:/|$)", path)):
+            raise UnsupportedLocation(error)
+
+    check(raw)
+    # Check each link destination before any filesystem lookup under that destination.
+    pending = raw.split("/")[1:]
+    current = "/"
+    links = 0
+    while pending:
+        current = os.path.join(current, pending.pop(0))
+        check(current)
+        if os.path.islink(current):
+            links += 1
+            if links > 40:
+                raise UnsupportedLocation(error)
+            dest = os.path.normpath(os.path.join(os.path.dirname(current), os.readlink(current)))
+            check(dest)
+            pending = dest.split("/")[1:] + pending
+            current = "/"
+    check(current)
+    return raw
+
+
+def _linux_search_path():
+    folders = []
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        try:
+            folders.append(wsl_path(folder))
+        except (UnsupportedLocation, OSError):
+            continue
+    return os.pathsep.join(folders)
 
 
 def _playwright_chromium():
@@ -72,12 +118,16 @@ def _playwright_chromium():
         "win32": os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright"),
     }.get(sys.platform, "~/.cache/ms-playwright")
     base = os.path.join(os.path.expanduser(root), f"chromium-{rev}")
+    if is_wsl():
+        wsl_path(base)
     for rel in ("chrome-linux64/chrome", "chrome-linux/chrome",
                 "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
                 "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
                 "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
                 "chrome-win64/chrome.exe", "chrome-win/chrome.exe"):
         path = os.path.join(base, rel)
+        if is_wsl():
+            wsl_path(path)
         if os.path.exists(path):
             return path
     return None
@@ -122,6 +172,9 @@ _USER_DATA = {
 def find_executable(browser=None):
     """Resolve chrome|chromium|brave|edge or an explicit path to an executable. Default: chrome."""
     browser = browser or DEFAULT_BROWSER
+    wsl = is_wsl()
+    if wsl and browser not in (*_CANDIDATES, "chromium"):
+        wsl_path(browser)
     if os.sep in browser or browser.endswith(".exe"):
         if os.path.exists(browser):
             return browser
@@ -139,12 +192,21 @@ def find_executable(browser=None):
         candidates.insert(0, os.environ["HUTCH_CHROME"])
     for cand in candidates:
         cand = os.path.expanduser(os.path.expandvars(cand))
-        found = cand if os.path.isabs(cand) else shutil.which(cand)
+        if wsl:
+            if os.path.isabs(cand) or ":" in cand or "\\" in cand or cand.lower().endswith(".exe"):
+                found = wsl_path(cand)
+            else:
+                search = _linux_search_path()
+                found = shutil.which(cand, path=search) if search else None
+                if found:
+                    wsl_path(found)
+        else:
+            found = cand if os.path.isabs(cand) else shutil.which(cand)
         if found and os.path.exists(found):
             if browser == "chrome" and _NOT_STOCK.search(os.path.realpath(found)):
                 raise BrowserError(f"{found} is not stock Google Chrome")
             return found
-    hint = " (the Windows install is not usable from inside WSL; install the Linux build or use 'hutch attach')" \
+    hint = " (the Windows install is not usable from inside WSL; select a browser inside the Linux distribution)" \
         if is_wsl() else ""
     if browser == "chrome":
         hint += ", install google-chrome-stable or pass --browser chromium for the bundled build"
@@ -172,16 +234,12 @@ def main_profile(path):
 
 
 def default_user_data_dir(browser):
-    """The browser's everyday profile root, including the Windows side when running under WSL."""
+    """The browser's everyday profile root on the current OS only."""
     if browser not in _USER_DATA:
         raise BrowserError(f"unknown browser '{browser}'")
-    if is_wsl():
-        for home in glob.glob("/mnt/c/Users/*/AppData/Local"):
-            win = _USER_DATA[browser]["win32"].replace("%LOCALAPPDATA%", home).replace("\\", "/")
-            if os.path.isdir(win):
-                return win
     plat = "win32" if sys.platform == "win32" else sys.platform
-    return os.path.expanduser(os.path.expandvars(_USER_DATA[browser][plat]))
+    root = os.path.expanduser(os.path.expandvars(_USER_DATA[browser][plat]))
+    return wsl_path(root) if is_wsl() else root
 
 
 def browser_version(executable):
@@ -642,6 +700,11 @@ def spawn(user_data_dir, *, browser=None, headless=False, debug=True, tie_to_par
     (new window / url) and the existing browser is returned instead.
     """
     browser = browser or DEFAULT_BROWSER
+    if is_wsl():
+        wsl_path(user_data_dir)
+        for key in ("HOME", "TMPDIR", "TEMP", "TMP", "HUTCH_HOME"):
+            if value := (env or {}).get(key, os.environ.get(key)):
+                wsl_path(value)
     if (taken := main_profile(user_data_dir)):
         raise BrowserError(f"{user_data_dir} is the everyday {taken} profile, hutch only launches a browser "
                            f"on a profile of its own (use 'hutch attach {taken}' to borrow that browser)")
@@ -1029,8 +1092,7 @@ def import_profile(path, dst):
 
 def attach_hint():
     if is_wsl():
-        return ("WSL needs mirrored networking: set networkingMode=mirrored under [wsl2] in "
-                "%USERPROFILE%\\.wslconfig, then run wsl --shutdown")
+        return "Use a Linux browser inside this distribution. A Windows browser bridge is unsupported."
     return ""
 
 
@@ -1045,10 +1107,9 @@ def on_signal(callback, *signals):
 
 
 def open_url(url):
-    """Open a URL in the user's desktop browser; on WSL that is the Windows default."""
-    if is_wsl() and shutil.which("explorer.exe"):
-        subprocess.Popen(["explorer.exe", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
+    """Open in a native desktop browser. Never cross the WSL boundary implicitly."""
+    if is_wsl():
+        return False
     import webbrowser
     return webbrowser.open(url)
 
