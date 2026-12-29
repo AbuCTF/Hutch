@@ -100,3 +100,23 @@ async def test_pending_command_does_not_block_channel_close(tmp_path):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.asyncio
+async def test_cancellation_as_old_channel_detaches_never_dispatches_on_new_tab(tmp_path):
+    s, channel, _, release = fixture(tmp_path)
+    release.set()
+    await s.cdp_send("Page.enable")
+    s._require_page.return_value = Mock()
+    replacement = AsyncMock()
+    s._context.new_cdp_session = AsyncMock(return_value=replacement)
+
+    async def detach():
+        command.cancel()
+
+    channel.detach.side_effect = detach
+    command = asyncio.create_task(s.cdp_send("Page.enable"))
+    with pytest.raises(asyncio.CancelledError):
+        await command
+    replacement.send.assert_not_awaited()
+    s._context.new_cdp_session.assert_not_awaited()

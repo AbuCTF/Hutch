@@ -4801,9 +4801,10 @@ class Session:
 
     @staticmethod
     async def _detach_cdp(channel):
-        # A closed or crashed renderer may never acknowledge detachment.
+        # A crashed renderer may never acknowledge detachment. wait_for
+        # can lose cancellation on Python 3.10 during a target switch.
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(channel.detach(), 1.0)
+            await _steps.within(time.monotonic, channel.detach(), time.monotonic() + 1.0)
 
     async def _drop_cdp(self):
         channel = self._cdp_session
@@ -4816,7 +4817,7 @@ class Session:
             if self._cdp_session is not None:
                 channel = self._cdp_session
                 self._cdp_session = self._cdp_page = None
-                await asyncio.wait_for(channel.detach(), 1.0)
+                await _steps.within(time.monotonic, channel.detach(), time.monotonic() + 1.0)
 
     async def _webauthn_cdp_session(self):
         """A page CDP session with the WebAuthn domain enabled, created on first use and kept for the session."""
