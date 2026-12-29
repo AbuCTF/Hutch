@@ -704,6 +704,8 @@ def _is_disconnect(exc):
         return True
     if isinstance(exc, PlaywrightError):
         msg = str(exc).lower()
+        if re.fullmatch(r"(?:\w+\.\w+: )?target crashed", msg.strip()):
+            return True
         return any(p in msg for p in _DISCONNECT_PATTERNS)
     return False
 
@@ -720,10 +722,13 @@ def _retry_on_disconnect(method=None, *, fallback=_SENTINEL, retry=True):
     def decorator(fn):
         @functools.wraps(fn)
         async def wrapper(self, *args, **kwargs):
+            stream = getattr(self, "events", None)
+            focus = getattr(self, "_focus", None)
             try:
                 return await fn(self, *args, **kwargs)
             except Exception as exc:
-                if not _is_disconnect(exc):
+                if (not _is_disconnect(exc) or stream is not getattr(self, "events", None)
+                        or focus is not getattr(self, "_focus", None)):
                     raise
                 _log.warning(
                     "session '%s': %s in %s, %s",
@@ -884,7 +889,6 @@ class Session:
         # out with HUTCH_PASSKEY_RESTORE=0 or session.restore_passkeys = False
         self.restore_passkeys = os.environ.get("HUTCH_PASSKEY_RESTORE", "1") != "0"
         self._watchdog_task = None
-        self._last_url = None
         self._websockets = deque(maxlen=_WS_CONN_CAP)
         self._owned = False
         self._closing = False
@@ -1402,74 +1406,79 @@ class Session:
     # --- crash recovery ---
 
     async def _recover_page(self):
-        """Try to restore a live page after crash or disconnect.
-
-        Checks context, then browser.  Returns True on success.
-        """
-        # Determine last known URL
-        last_url = self._last_url
-        if not last_url and self.context:
-            try:
-                entries = self.context.navigations.all()
-                if entries:
-                    last_url = entries[-1].url
-            except Exception:
-                pass
-
-        # If context ref is gone, nothing to recover into
+        """Restore a page only on the connection that began recovery."""
         if not self._context:
             _log.error("session '%s': no context, cannot recover", self.name)
             self.state = SessionState.HIBERNATED
             return False
 
-        # Probe whether the context is still alive
-        try:
-            await self._context.cookies()
-        except Exception as exc:
-            if _is_disconnect(exc):
-                _log.error(
-                    "session '%s': context dead, marking hibernated", self.name,
-                )
-                self.events.finish("context_lost")
-                self._context = None
-                self._pages = []
-                if self._cdp_session:
-                    self._cdp_session = self._cdp_page = None
-                self.state = SessionState.HIBERNATED
-                self._stop_watchdog()
-                return False
-            raise
-
-        # Context alive -- open a fresh page
-        try:
-            page = await self._context.new_page()
-        except Exception:
-            _log.error("session '%s': cannot open page, context broken", self.name)
-            self.events.finish("context_lost")
-            self._context = None
-            self._pages = []
-            self.state = SessionState.HIBERNATED
-            self._stop_watchdog()
+        context, stream, focus = self._context, self.events, self._focus
+        source = focus or self._shown_page()
+        if source is None or not self._is_agent_page(source) or self._held_elsewhere(source):
+            return False
+        last_url = source.url
+        if last_url != "about:blank" and not last_url.startswith(("http://", "https://", "file:", "data:")):
             return False
 
-        # _on_new_page handler already appended page and called _setup_page
+        def current():
+            return (self._context is context and self.events is stream
+                    and not self._closing and stream.terminal is None)
 
-        # Navigate back to the last URL if we have one
-        if last_url and last_url not in ("", "about:blank"):
-            try:
-                await page.goto(last_url, wait_until="load", timeout=15000)
-            except Exception:
-                _log.debug(
-                    "session '%s': recovered page but navigation to %s failed",
-                    self.name, last_url,
-                )
+        if not current():
+            return False
 
-        # Invalidate stale CDP session
-        if self._cdp_session:
-            self._cdp_session = self._cdp_page = None
+        page = None
+        restored = False
+        try:
+            with self._opening():
+                # Creating the tab also tests the connection.
+                try:
+                    page = await context.new_page()
+                except Exception:
+                    if not current():
+                        return False
+                    _log.error("session '%s': cannot open page, context broken", self.name)
+                    stream.finish("context_lost")
+                    self._cdp_session = self._cdp_page = None
+                    self._context = None
+                    self._pages = []
+                    self.state = SessionState.HIBERNATED
+                    self._stop_watchdog()
+                    return False
 
-        _log.info("session '%s': page recovered (url=%s)", self.name, last_url or "blank")
-        return True
+                def selected():
+                    return current() and (self._focus is focus or self._focus is page)
+
+                if not selected():
+                    return False
+                if job := self._target_jobs.get(page):
+                    try:
+                        await _steps.within(time.monotonic, asyncio.shield(job), time.monotonic() + 5.0)
+                    except asyncio.TimeoutError:
+                        return False
+                    if not selected() or page not in self._target_ids:
+                        return False
+                self._take(page)
+                if not self._lease(page):
+                    page = None  # another owner decides when to close it
+                    return False
+            if last_url and last_url != "about:blank":
+                try:
+                    await page.goto(last_url, wait_until="load", timeout=15000)
+                except Exception:
+                    _log.debug("session '%s': recovery navigation failed", self.name)
+                    return False
+
+            if not selected() or page.is_closed():
+                return False
+            self._focus = page
+            restored = True
+            _log.info("session '%s': page recovered", self.name)
+            return True
+        finally:
+            if page is not None and not restored:
+                with contextlib.suppress(Exception):
+                    await _steps.within(time.monotonic, page.close(), time.monotonic() + 1.0)
 
     # --- connection watchdog ---
 
@@ -1490,9 +1499,16 @@ class Session:
                 await asyncio.sleep(30)
                 if self.state != SessionState.ACTIVE or not self._context:
                     break
+                # The browser's disconnected listener also covers sessions
+                # where a browser-level CDP channel isn't available.
+                if self._browser_cdp is None:
+                    continue
+                stream = self.events
                 try:
-                    await self._context.cookies()
+                    await self._browser_cdp.send("Browser.getVersion")
                 except Exception as exc:
+                    if stream is not self.events or stream.terminal is not None:
+                        break
                     if _is_disconnect(exc):
                         _log.warning(
                             "session '%s': watchdog detected disconnect",
@@ -2782,7 +2798,6 @@ class Session:
 
     async def _load(self, page, url, wait_until="load", timeout=None, retries=1):
         self._last_activity = time.time()
-        self._last_url = url
         for attempt in range(max(0, retries) + 1):
             try:
                 await self._navigate(functools.partial(page.goto, url, wait_until=_loaded(wait_until)), timeout)
@@ -3555,7 +3570,6 @@ class Session:
             previous = self._seen.get(page)
             validator = self._dom_cursors.get(page)
         url = page.url
-        self._last_url = url
         if dom is None:
             self._dom_cursors.pop(page, None)
         result = {

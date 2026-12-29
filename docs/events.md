@@ -268,3 +268,28 @@ the driver error propagates and Hutch does not retry on a replacement or
 another tab. This also applies when a destination path was supplied.
 Earlier versions could fall back to a different live tab. Check the target
 ID and select the intended page explicitly before requesting a new capture.
+
+## Renderer recovery
+
+The driver's `Target crashed` error can arrive independently of a `crash`
+observation. An eligible read such as `content()` can recover once in the
+same browser connection. Hutch opens a new tab, checks its lease, loads the
+affected agent tab's URL and selects the replacement. It never chooses a
+recovery URL from another tab's history. Browser-internal and script URLs
+are excluded. This is a new navigation and can cause network requests.
+
+Treat a changed target ID as a fresh document. Request a new observation
+and discard old element refs. Unsaved inputs, history, execution contexts
+and in-flight transfers may be lost. The original tab can remain present
+until explicitly closed. Browser exit still requires a fresh connection.
+
+A tab switch or connection change during recovery stops the retry. Failed
+or cancelled restoration attempts close the newly created tab on a
+best-effort basis unless another owner has claimed it. Ordinary read
+fallbacks can still return an unavailable result. Check the target and
+the expected page state before proceeding. See [lost action replies](#lost-action-replies)
+for actions with uncertain effects.
+
+The connection watchdog checks the browser-level CDP channel when available
+and listens for disconnects. It does not need a list of cookies. A successful
+browser check alone says nothing about the health of an individual renderer.
