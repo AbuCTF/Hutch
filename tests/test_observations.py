@@ -255,3 +255,22 @@ async def test_real_websocket_close_after_open_without_polling(tmp_path):
             assert [(r.target_id, r.state) for r in rows] == [(target, "opened"), (target, "closed")]
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [True, False])
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_cancellation_wins_over_same_turn_delivery(cancel_first, legacy):
+    log = EventLog()
+    pending = asyncio.create_task(log.wait(timeout=5) if legacy else log.read(timeout=5))
+    await asyncio.sleep(0)
+    assert len(log._waiters) == 1
+    if cancel_first:
+        pending.cancel()
+    log.emit("dialog")
+    if not cancel_first:
+        pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert not log._waiters
+    assert (await log.read()).items[0].type == "dialog"

@@ -95,11 +95,12 @@ class EventLog:
         fut = asyncio.get_running_loop().create_future()
         self._waiters[fut] = None
         try:
-            await asyncio.wait_for(fut, remaining)
-        except asyncio.TimeoutError:
-            pass
+            # wait_for can swallow cancellation on Python 3.10 when emit
+            # completes the future in the same loop turn (CPython #86296).
+            await asyncio.wait({fut}, timeout=remaining)
         finally:
             self._waiters.pop(fut, None)
+            fut.cancel()
 
     async def wait(self, seq=0, types=None, timeout=30.0):
         """Return retained matches after seq, or [] on timeout or end of stream."""
