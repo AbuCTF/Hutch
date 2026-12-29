@@ -136,7 +136,9 @@ async def test_a_private_browser_has_no_port_and_nobody_joins_it(tmp_path):
     async with Pool(base_dir=str(tmp_path)) as pool:
         session = await pool.create("p", headless=True, private=True)
         await session.goto(page)
-        assert (await session.do('click "Save"'))["title"] == "saved"
+        result = await session.do('click "Save"')
+        assert result["ok"] and result["done"] == 1, result["error"]
+        assert result["title"] == "saved"
         assert (await session.screenshot())[:4] == b"\x89PNG"
         state = browser.status(session.profile_dir)
         assert state["ws"] is None and state["owner"] == os.getpid()

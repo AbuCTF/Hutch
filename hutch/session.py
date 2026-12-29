@@ -2930,11 +2930,11 @@ class Session:
         except Exception:
             return False
 
-    async def _handle(self, root, ref):
+    async def _handle(self, root, ref, *, ref_timeout=300):
         """The element of a ref or selector. Patchright's other lookups first read the whole document for closed
         shadow roots, 70 ms on a page of 600 rows; this one takes 6. A ref is there or gone, so it hardly waits."""
         return await self._past_loads(lambda: root.wait_for_selector(
-            ref, state="attached", timeout=300 if ref.startswith("aria-ref=") else 5000))
+            ref, state="attached", timeout=ref_timeout if ref.startswith("aria-ref=") else 5000))
 
     async def _on(self, root, ref, script, arg=None):
         """Runs ``script`` on the element of a ref or selector."""
@@ -2957,7 +2957,9 @@ class Session:
         coordinates, so the offset is added, and ``hit`` also needs every frame around it to be uncovered there.
         ``clickable`` says whether a click could land on ``ref`` itself: an sr-only control reads as visible but is not.
         ``frame`` is the frame the point is in, when that is not the page itself."""
-        handle = await self._handle(page, ref)
+        # A busy renderer can take longer than a presence probe to return
+        # an attached element. Spend the time here, before any input.
+        handle = await self._handle(page, ref, ref_timeout=1500)
         try:
             pt = await handle.evaluate(_PROXY_POINT_JS)
             frame = await handle.owner_frame()
