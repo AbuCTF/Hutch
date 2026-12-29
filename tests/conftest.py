@@ -9,6 +9,7 @@ Adapted from the CDP-test reaper in 6276dc9 so every test that launches Chrome i
 
 import contextlib
 import os
+import re
 import shutil
 import signal
 import sys
@@ -17,6 +18,7 @@ import time
 
 import pytest
 
+_TEMP_ROOT = os.fsencode(tempfile.gettempdir())
 _PREFIXES = tuple(os.fsencode(f"--user-data-dir={root}") for root in (
     os.path.expanduser("~/.hutch/test-"),
     os.path.join(tempfile.gettempdir(), "hutch-test-"),
@@ -37,6 +39,25 @@ def _ours_or_orphaned(pid):
         return True
 
 
+def _other_pytest_run(profile):
+    """Detached CLI browsers lose their parent. Check the owning pytest run's PID lock."""
+    path = profile.partition(b"=")[2]
+    match = re.match(re.escape(_TEMP_ROOT) + rb"/(pytest-of-[^/]+)/(pytest-[0-9]+)/", path)
+    if not match:
+        return False
+    parent = os.path.join(_TEMP_ROOT, match[1])
+    root = os.path.join(parent, match[2])
+    if os.path.islink(parent) or os.path.islink(root):
+        return False
+    try:
+        fd = os.open(root + b"/.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as lock:
+            pid = int(lock.read(32))
+    except (OSError, ValueError):
+        return False
+    return pid > 0 and pid != os.getpid() and os.path.isdir(f"/proc/{pid}")
+
+
 def _browsers():
     if not sys.platform.startswith("linux"):
         return {}
@@ -48,9 +69,10 @@ def _browsers():
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 argv = f.read().split(b"\0")
-            if not any(arg.startswith(_PREFIXES) for arg in argv) or any(a.startswith(b"--type=") for a in argv):
+            profile = next((arg for arg in argv if arg.startswith(_PREFIXES)), None)
+            if not profile or any(a.startswith(b"--type=") for a in argv):
                 continue
-            if not _ours_or_orphaned(pid):
+            if not _ours_or_orphaned(pid) or _other_pytest_run(profile):
                 continue
             pgid = os.getpgid(pid)
         except (FileNotFoundError, PermissionError, ProcessLookupError):
