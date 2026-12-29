@@ -105,3 +105,36 @@ async def test_frame_and_locator_disconnect_cannot_repeat_writes(tmp_path, actio
         frame.evaluate.assert_awaited_once()
     else:
         s._effect_start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["fill", "fill_once", "frame_fill"])
+async def test_lost_fill_reply_cannot_trigger_retyping_or_enter(tmp_path, action):
+    s, page = session_with_page(tmp_path)
+    s._effect_result = AsyncMock(return_value={})
+    s._fillable_gate = AsyncMock()
+    s._ensure_filled = AsyncMock()
+    s._on = AsyncMock(return_value="given")
+    s._put = AsyncMock(side_effect=Closed("lost fill reply"))
+    frame = Mock(fill=AsyncMock(side_effect=Closed("lost fill reply")))
+    page.frame = Mock(return_value=frame)
+    with pytest.raises(Closed, match="lost fill reply"):
+        if action == "frame_fill":
+            await s.frame_fill("input", "value", name="local")
+        else:
+            await s.fill("input", "value", retype=action != "fill_once", press_enter=True)
+    s._ensure_filled.assert_not_awaited()
+    page.keyboard.press.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", ["check", "state"])
+async def test_lost_check_reply_cannot_trigger_a_proxy_click(tmp_path, lost):
+    s, page = session_with_page(tmp_path)
+    s._effect_result = AsyncMock(return_value={})
+    page.check.side_effect = Closed("lost check reply") if lost == "check" else RuntimeError("hidden")
+    s._on = AsyncMock(return_value=False, side_effect=Closed("lost state reply") if lost == "state" else None)
+    s._click_proxy = AsyncMock()
+    with pytest.raises(Closed, match="lost"):
+        await s.check("input")
+    s._click_proxy.assert_not_awaited()

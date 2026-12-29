@@ -247,6 +247,9 @@ the application processed a request exactly once.
 Simple reads such as `content` still allow one automatic retry. Navigation
 with `goto` has its own retry policy. A normal controlled-input correction
 during `fill` remains configurable with `retype=False`.
+If the driver reports a disconnect while filling a field or checking a box,
+Hutch stops before any further fallback typing, Enter or proxy click. Check
+both the field and the submission state before continuing.
 
 ## Addressed keys
 

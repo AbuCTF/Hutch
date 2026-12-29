@@ -710,6 +710,16 @@ def _is_disconnect(exc):
     return False
 
 
+@contextlib.contextmanager
+def _allow_input_fallback():
+    """Keep controlled-field workarounds local to a live target."""
+    try:
+        yield
+    except Exception as exc:
+        if _is_disconnect(exc):
+            raise
+
+
 def _retry_on_disconnect(method=None, *, fallback=_SENTINEL, retry=True):
     """Decorator: catch disconnect errors, recover the page, and (by default) retry once.
 
@@ -3037,11 +3047,10 @@ class Session:
         drop a programmatic set (ends empty), and a locator op cut short mid-type leaves a partial value -- both fall
         short. White space doesn't count, since a page may trim it and an editor keeps line breaks as elements.
         ``root`` is a page or a frame (both resolve ``ref`` the same way)."""
-        try:
+        with _allow_input_fallback():
             return bool(await self._on(
                 root, ref, "(e, n) => (('value' in e ? e.value : e.textContent) || '').replace(/\\s/g, '').length >= n", min_len))
-        except Exception:
-            return True  # an odd target we cannot read: do not force a retype
+        return True  # an odd target we cannot read: do not force a retype
 
     async def _focus_field(self, root, ref, *, select=False):
         """Check the recipient after synchronous focus and selection handlers have run."""
@@ -3081,13 +3090,17 @@ class Session:
             el = await (self._handle(root, ref) if ref.startswith("aria-ref=") else root.query_selector(ref))
         except _driver.TIMEOUTS:
             el = None
-        except Exception:
+        except Exception as exc:
+            if _is_disconnect(exc):
+                raise
             return  # odd selector engine: let the fill path try and report
         if el is None:
             raise RuntimeError(f"no element matches '{selector}'")
         try:
             ok = bool(await el.evaluate(_FILLABLE_JS))
-        except Exception:
+        except Exception as exc:
+            if _is_disconnect(exc):
+                raise
             return  # cannot evaluate an odd target: do not block a legitimate fill
         if not ok:
             raise RuntimeError(f"'{selector}' is hidden; reveal it first")
@@ -3096,10 +3109,8 @@ class Session:
         """Last-resort fill for a controlled input the keyboard cannot reach: set the value through the native
         prototype setter and fire input + change, which React's value tracker commits. ``value`` is the already
         domain-resolved string (same path as fill) -- never a {{placeholder}}."""
-        try:
+        with _allow_input_fallback():
             await self._on(root, ref, _NATIVE_SET_JS, value)
-        except Exception:
-            pass
 
     async def _ensure_filled(self, root, ref, val, keyboard, pause=0.15):
         """After a fill, make sure the value actually stuck, and fail loud if it never does -- a silent empty
@@ -3148,7 +3159,7 @@ class Session:
         ref = self._at(selector)
         val = value if raw else self._secret(value, page)
         await self._fillable_gate(page, ref, selector)
-        with contextlib.suppress(Exception):
+        with _allow_input_fallback():
             await self._put(page, ref, val)
         await asyncio.sleep(0.15)
         held = await self._on(page, ref, """(e, given) => {
@@ -3165,11 +3176,9 @@ class Session:
             if self.humanize:
                 field = page.locator(ref).first
                 await _human.click(page, field)
-                try:
+                with _allow_input_fallback():
                     await self._on(
                         page, ref, "e => { if (e.select) e.select(); else getSelection().selectAllChildren(e); }")
-                except Exception:
-                    pass
                 one_line = await self._on(page, ref, "e => e.tagName === 'INPUT'")
                 await self._type_lines(page.keyboard, val, functools.partial(_human.type_text, page), one_line)
             else:
@@ -3182,7 +3191,7 @@ class Session:
         ref = self._at(selector)
         val = value if raw else self._secret(value, page)
         await self._fillable_gate(page, ref, selector)
-        with contextlib.suppress(Exception):
+        with _allow_input_fallback():
             await self._put(page, ref, val)
         # make sure the value stuck -- a React controlled input can drop it or clear it a tick later; the
         # retype (evaluate focus + keyboard) succeeds even where locator actionability stalls
@@ -3948,8 +3957,9 @@ class Session:
         ref = self._at(selector)
         try:
             await page.check(ref, timeout=3000)
-        except Exception:
-            pass
+        except Exception as exc:
+            if _is_disconnect(exc):
+                raise
         else:
             return await self._effect_result(before)
         # a Radix-style checkbox hides the real input and toggles a visible button; click it, but only
@@ -3959,11 +3969,10 @@ class Session:
         return await self._effect_result(before)
 
     async def _control_checked(self, page, ref):
-        try:
+        with _allow_input_fallback():
             return bool(await self._on(
                 page, ref, "e => !!e.checked || e.getAttribute('aria-checked') === 'true'"))
-        except Exception:
-            return False
+        return False
 
     @_retry_on_disconnect(retry=False)
     @_takes_its_loads
@@ -4147,10 +4156,8 @@ class Session:
         ref = self._at(selector)
         val = self._secret(value, frame)
         await self._fillable_gate(frame, ref, selector)
-        try:
+        with _allow_input_fallback():
             await asyncio.wait_for(frame.fill(ref, val, timeout=4000), 8)
-        except Exception:
-            pass
         # same robustness as fill(): a controlled input in the frame can drop or async-clear the set
         await self._ensure_filled(frame, ref, val, page.keyboard)
         return await self._effect_result(before)
