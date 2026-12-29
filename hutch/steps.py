@@ -547,7 +547,9 @@ class Run:
                 if target.name is None or self._named(node, target.name):
                     return node
                 raise StepError(f"{target.ref} is now {reader.describe(node)}")
-            if target.ref and target.name is None:
+            if target.ref:
+                if target.name is not None:  # the name checks this ref, never selects a replacement
+                    raise StepError(f"{target.ref} is no longer available. Use look or find for new refs.")
                 # a ref of something that is not printed, such as a box taken from hutch_observe
                 if not await self.s.missing_refs([target.ref]):
                     return reader.Node("element", "", target.ref)

@@ -240,6 +240,10 @@ text a person would read, with a ref on what can be used; a long list loses its 
 and the page's undo alone; it does nothing unless the words are there exactly once. `press Enter` is a key, `press
 "Enter"` an element of that name. From Python it is `await session.do(steps)`, from a shell `hutch call <name> do '<steps>'`.
 
+In `click e12 "Send"`, the name checks the ref. If the ref disappears, Hutch stops even
+when exactly one other button has that name. Use `look` or `find` and verify the new
+target before acting. Use `click "Send"` for a deliberate name-only lookup.
+
 A batch runs sequentially. `done` counts step handlers that returned, including a step that triggered a
 subsequent policy stop. A positive `limit` in seconds gives the steps one shared budget. Hutch checks it before
 starting each line. Approval pauses, cleanup and final observation can extend elapsed time. Cancellation stops
