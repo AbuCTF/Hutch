@@ -124,3 +124,12 @@ bounded connection snapshot, with per-connection frame order and an optional clo
 There is no total ordering across that snapshot, navigation and the event log. Use an application
 acknowledgement and a deadline. Close the session to release live browser subscriptions. Treat
 all handles as stale after a disconnect.
+
+## Concurrent shutdown
+
+Concurrent calls to Session.close and Session.detach join the same running teardown. The first
+request determines whether an owned browser is closed or left running. Choose one policy per
+session. Cancellation stops that caller's wait. Other callers can still await closure while the
+event loop is running. Await close before ending the loop or removing a profile. An unresponsive
+target gets one second to detach from its command channel before teardown proceeds to the browser.
+This limit does not bound every browser operation or prove that a child process exited.

@@ -886,6 +886,7 @@ class Session:
         self._websockets = deque(maxlen=_WS_CONN_CAP)
         self._owned = False
         self._closing = False
+        self._close_task = None
         self._pid = None
         self._playwright = None
         self._focus = None
@@ -5415,7 +5416,7 @@ class Session:
             await self._stop_response_hook()
             if self._cdp_session:
                 try:
-                    await self._cdp_session.detach()
+                    await asyncio.wait_for(self._cdp_session.detach(), 1.0)
                 except Exception:
                     pass
                 self._cdp_session = None
@@ -5469,20 +5470,21 @@ class Session:
         finally:
             self._closing = False
 
+    async def _finish(self, keep_browser):
+        if self._close_task is None or self._close_task.done():
+            if not self._context:
+                await self._stop_response_hook()
+                return
+            self._close_task = asyncio.create_task(self._teardown(keep_browser=keep_browser))
+        await asyncio.shield(self._close_task)
+
     async def close(self):
-        """Close the browser if this session owns it; just disconnect from one it attached to."""
-        if not self._context:
-            await self._stop_response_hook()
-            return
-        await self._teardown(keep_browser=not self._owned)
+        """Close an owned browser or detach. Concurrent callers share the first shutdown."""
+        await self._finish(keep_browser=not self._owned)
 
     async def detach(self):
-        """Disconnect but leave the browser running (e.g. a human's headed window)."""
-        if not self._context:
-            await self._stop_response_hook()
-            return
-        await self._teardown(keep_browser=True)
-
+        """Disconnect while leaving the browser running. The first shutdown request wins."""
+        await self._finish(keep_browser=True)
 
     @property
     def is_alive(self):
