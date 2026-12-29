@@ -233,6 +233,12 @@ text a person would read, with a ref on what can be used; a long list loses its 
 and the page's undo alone; it does nothing unless the words are there exactly once. `press Enter` is a key, `press
 "Enter"` an element of that name. From Python it is `await session.do(steps)`, from a shell `hutch call <name> do '<steps>'`.
 
+A batch runs sequentially. `done` counts step handlers that returned, including a step that triggered a
+subsequent policy stop. A positive `limit` in seconds gives the steps one shared budget. Hutch checks it before
+starting each line. Approval pauses, cleanup and final observation can extend elapsed time. Cancellation stops
+later lines and propagates to the caller. A timed-out click may already have submitted a form. Check the resulting
+state before retrying any unfinished action. Hutch does not replay the batch or undo earlier effects.
+
 `click "Delete" in "INV-12"` picks the one of many that shares a row, a card or a section with those words.
 
 `news` shows only what is new on a page since the last `news`, also when that was yesterday or another program. `read

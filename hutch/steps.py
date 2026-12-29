@@ -1162,9 +1162,12 @@ async def _steps(session, r, steps, limit):
     """Carries the steps out in order: how many were done, and why it stopped."""
     done, error, deadline = 0, None, r.now() + limit
     for i, step in enumerate(steps):
+        if r.now() >= deadline:
+            error = f"{step.where()} was not started because the {limit:.0f} s for one run were over"
+            break
         seq = session.events.last
         try:
-            await within(r.now, r.step(step, i == len(steps) - 1), max(deadline, r.now() + 1.0))
+            await within(r.now, r.step(step, i == len(steps) - 1), deadline)
         except Exception as exc:
             if step.verb not in _READS:
                 r.acted, r._page = True, None
@@ -1172,8 +1175,11 @@ async def _steps(session, r, steps, limit):
             if await _closed(session, exc):
                 why = "the browser was closed"
             elif isinstance(exc, asyncio.TimeoutError) and r.now() >= deadline:
-                why = f"the {limit:.0f} s for one run were over; go on from this line in a new one"
-            error = f"{step.where()} ({step.line[:120]}) was not done: {why}"
+                why = f"the {limit:.0f} s for one run were over"
+            if isinstance(exc, asyncio.TimeoutError):
+                error = f"{step.where()} timed out ({why}). The action may have taken effect. Check the page before retrying."
+            else:
+                error = f"{step.where()} ({step.line[:120]}) was not done: {why}"
             break
         done += 1
         refused = [e for e in session.events.since(seq, {"dialog"})
