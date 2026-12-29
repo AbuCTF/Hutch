@@ -123,3 +123,135 @@ async def test_new_stream_never_reports_previous_connection_as_lost():
     assert batch.missed == 0 and batch.cursor == 38
     with pytest.raises(ValueError, match="cursor"):
         await log.read(after=36)
+
+
+@pytest.mark.asyncio
+async def test_target_lifecycle_correlates_without_legacy_eviction(tmp_path):
+    from hutch import Pool
+
+    async with Pool(base_dir=str(tmp_path / "profiles")) as pool:
+        s = await pool.create("lifecycle", private=True, driver="playwright", headless=True)
+        start = await s.observations()
+        page = await s._context.new_page()
+        await s._target_jobs[page]
+        target = await s.target_id(page)
+        s._setup_page(page)  # duplicate enumeration of an already announced page
+        await page.goto("data:text/html,<iframe srcdoc='hello'></iframe>")
+        await page.evaluate("document.querySelector('iframe').remove()")
+        await page.close()
+        result = await s.observations(after=start.cursor)
+        rows = [e for e in result.items if e.target_id == target]
+        assert [e.type for e in rows].count("target_opened") == 1
+        assert rows[0].type == "target_opened" and rows[-1].type == "target_closed"
+        assert [e.type for e in rows].count("target_closed") == 1
+        assert {"frame_attached", "frame_navigated", "frame_detached"} <= {e.type for e in rows}
+        assert [e.state for e in rows if e.type == "navigation"] == ["navigated", "loaded"]
+        assert not s.events.since(start.cursor, {"target_opened", "target_closed", "navigation"})
+        assert target != await s.target_id()
+
+
+@pytest.mark.asyncio
+async def test_late_target_and_callbacks_cannot_enter_new_stream(tmp_path):
+    from unittest.mock import AsyncMock, Mock
+
+    s = Session("fake", str(tmp_path / "profile"))
+    page = Mock()
+    page.is_closed.return_value = False
+    page.url = "about:blank"
+    s._pages = [page]
+    s._context = page.context
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_target(page):
+        started.set()
+        await release.wait()
+        return "old"
+
+    s.target_id = AsyncMock(side_effect=delayed_target)
+    s._setup_page(page)
+    s._setup_page(page)
+    callbacks = {name: fn for (name, fn), _ in page.on.call_args_list}
+    assert len(callbacks) == page.on.call_count
+    await asyncio.wait_for(started.wait(), 3)
+    old = s.events
+    old.finish("disconnected")
+    s.events = EventLog()
+    release.set()
+    await s._target_jobs[page]
+    callbacks["crash"](page)
+    callbacks["close"](page)
+    assert page not in s._target_ids and not (await s.observations()).items
+
+
+@pytest.mark.asyncio
+async def test_legacy_guards_survive_metadata_overflow():
+    log = EventLog()
+    log.emit("filechooser", tab=1)
+    for _ in range(1000):
+        log._record("navigation")
+    assert log.since()[0]["type"] == "filechooser"
+    assert (await log.read()).missed == 501
+
+
+@pytest.mark.asyncio
+async def test_websocket_frames_stay_out_of_replay_and_old_callbacks_are_inert(tmp_path):
+    from unittest.mock import Mock
+
+    s = Session("fake", str(tmp_path / "profile"))
+    page, ws = Mock(), Mock()
+    page.url = "about:blank"
+    ws.url = "ws://localhost/fixture"
+    s._target_ids[page] = "local"
+    s._track_websockets(page)
+    created = page.on.call_args.args[1]
+    created(ws)
+    handlers = {name: fn for (name, fn), _ in ws.on.call_args_list}
+    handlers["framereceived"]("private content")
+    handlers["close"](ws)
+    events = (await s.observations()).items
+    assert [(e.type, e.state, e.target_id) for e in events] == [
+        ("websocket", "opened", "local"), ("websocket", "closed", "local")]
+    assert "private content" not in repr(events)
+    s.events.finish("disconnected")
+    s.events = EventLog()
+    created(ws)
+    handlers["framereceived"]("stale")
+    assert len(s.websocket_log()) == 1 and s.websocket_log()[0]["frame_count"] == 1
+    assert not (await s.observations()).items
+
+
+@pytest.mark.asyncio
+async def test_real_websocket_close_after_open_without_polling(tmp_path):
+    from aiohttp import web
+    from hutch import Pool
+
+    async def echo(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        await socket.send_str("synthetic")
+        await socket.close()
+        return socket
+
+    app = web.Application()
+    app.router.add_get("/ws", echo)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        async with Pool(base_dir=str(tmp_path / "profiles")) as pool:
+            s = await pool.create("socket", private=True, driver="playwright", headless=True)
+            target = await s.target_id()
+            start = await s.observations()
+            await s.evaluate(f"""() => new Promise((resolve, reject) => {{
+                const ws = new WebSocket('ws://127.0.0.1:{port}/ws');
+                ws.onerror = () => reject(Error('fixture socket failed'));
+                ws.onclose = () => resolve(true);
+            }})""")
+            batch = await s.observations(after=start.cursor, types=["websocket"], timeout=5)
+            rows = batch.items
+            if len(rows) == 1:
+                rows += (await s.observations(after=batch.cursor, types=["websocket"], timeout=5)).items
+            assert [(r.target_id, r.state) for r in rows] == [(target, "opened"), (target, "closed")]
+    finally:
+        await runner.cleanup()

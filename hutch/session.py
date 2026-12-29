@@ -999,10 +999,11 @@ class Session:
         await self._forget_closed_tabs()
 
         def _on_new_page(page):
-            self._pages.append(page)
+            if page not in self._pages:
+                self._pages.append(page)
             self._setup_page(page)
             self._maybe_follow_new_tab(page)
-        self._context.on("page", _on_new_page)
+        self._context.on("page", self._current_listener(_on_new_page))
         await self._find_front()
         self._start_watchdog()
         await self._maybe_restore_passkeys()
@@ -1142,8 +1143,8 @@ class Session:
             params = {"behavior": "allow", "downloadPath": self.download_dir, "eventsEnabled": True}
         try:
             cdp = await self._browser.new_browser_cdp_session()
-            cdp.on("Browser.downloadWillBegin", self._on_download_begin)
-            cdp.on("Browser.downloadProgress", self._on_download_progress)
+            cdp.on("Browser.downloadWillBegin", self._current_listener(self._on_download_begin))
+            cdp.on("Browser.downloadProgress", self._current_listener(self._on_download_progress))
             await cdp.send("Browser.setDownloadBehavior", params)
             self._browser_cdp = cdp
         except Exception as exc:
@@ -1159,7 +1160,8 @@ class Session:
         page = self._page_for_target(p.get("frameId"))
         info = {"source": "cdp", "download_id": "cdp:" + p["guid"],
                 "url": p["url"], "filename": p["suggestedFilename"],
-                "tab": self._tab(page) if page else None}
+                "tab": self._tab(page) if page else None,
+                "target_id": self._target_ids.get(page) if page else None}
         self._downloads[p["guid"]] = info
         self.events.emit("download", state="started", **info)
 
@@ -1172,18 +1174,21 @@ class Session:
             extra["path"] = os.path.join(self.download_dir, info["filename"])
         self.events.emit("download", state=p["state"], **info, **extra)
 
-    async def _on_pw_download(self, page, download):
+    async def _on_pw_download(self, page, download, stream):
+        if stream is not self.events or stream.terminal:
+            return
         info = {"source": "playwright", "download_id": f"playwright:{self.events.last + 1}",
-                "url": download.url, "filename": download.suggested_filename, "tab": self._tab(page)}
-        self.events.emit("download", state="started", **info)
+                "url": download.url, "filename": download.suggested_filename, "tab": self._tab(page),
+                "target_id": self._target_ids.get(page)}
+        stream.emit("download", state="started", **info)
         os.makedirs(self.download_dir, exist_ok=True)
         dest = os.path.join(self.download_dir, download.suggested_filename)
         try:
             await download.save_as(dest)
-            self.events.emit("download", state="completed", path=dest,
+            stream.emit("download", state="completed", path=dest,
                              bytes=os.path.getsize(dest), **info)
         except Exception as exc:
-            self.events.emit("download", state="canceled", error=str(exc), **info)
+            stream.emit("download", state="canceled", error=str(exc), **info)
 
 
     def _on_browser_gone(self):
@@ -1191,6 +1196,9 @@ class Session:
         if self._closing or self._browser is None:
             return
         self.events.finish("disconnected")
+        self._downloads.clear()
+        self._file_chooser = None
+        self._browser_cdp = None
         _log.info("session '%s': browser gone, hibernating", self.name)
         self._stop_watchdog()
         hold, self._load_hold, self._unheld = self._load_hold, None, False
@@ -1254,14 +1262,28 @@ class Session:
         self._close_callbacks.append(callback)
         return lambda: self._close_callbacks.remove(callback)
 
+    def _current_listener(self, callback):
+        """Ignore driver notifications queued on a previous connection."""
+        stream = self.events
+
+        def receive(value):
+            if stream is self.events and stream.terminal is None:
+                return callback(value)
+        return receive
+
     def _setup_page(self, page):
-        # a dialog listener on every tab stops playwright auto-dismissing the human's dialogs
-        page.on("dialog", lambda d, p=page: asyncio.ensure_future(self._on_dialog(p, d)))
-        page.on("download", lambda d, p=page: asyncio.ensure_future(self._on_pw_download(p, d)))
-        page.on("popup", lambda popup, opener=page: self._follow_popup(opener, popup))
-        page.on("crash", lambda p: self.events.emit("crash", tab=self._tab(p), url=p.url))
-        page.on("close", lambda p: self._on_page_closed(p))
-        self._target_jobs[page] = asyncio.ensure_future(self._remember_target(page))
+        if page in self._target_jobs:
+            return
+        stream = self.events
+        listen = self._current_listener
+        # A listener stops automatic dismissal on human tabs.
+        page.on("dialog", listen(lambda d: asyncio.ensure_future(self._on_dialog(page, d, stream))))
+        page.on("download", listen(lambda d: asyncio.ensure_future(self._on_pw_download(page, d, stream))))
+        page.on("popup", listen(lambda popup: self._follow_popup(page, popup)))
+        page.on("crash", listen(lambda p: stream.emit("crash", tab=self._tab(p), url=p.url,
+                                                       target_id=self._target_ids.get(p))))
+        page.on("close", listen(self._on_page_closed))
+        self._target_jobs[page] = asyncio.ensure_future(self._remember_target(page, stream))
         if self.headless:
             self._claim(page)
         elif self._owned:
@@ -1278,8 +1300,23 @@ class Session:
         if self.context:
             self.context.hook_page(page)
             asyncio.ensure_future(self._watch_log(page))
-        page.on("request", self._saw_host)
+        page.on("request", self._current_listener(self._saw_host))
         self._track_websockets(page)
+
+        def record(kind, state=None):
+            if not page.is_closed():
+                self.events._record(kind, target_id=self._target_ids.get(page), tab=self._tab(page), state=state)
+
+        def navigated(frame):
+            if frame == page.main_frame:
+                record("navigation", "navigated")
+            else:
+                record("frame_navigated")
+
+        page.on("framenavigated", self._current_listener(navigated))
+        page.on("frameattached", self._current_listener(lambda _: record("frame_attached")))
+        page.on("framedetached", self._current_listener(lambda _: record("frame_detached")))
+        page.on("load", self._current_listener(lambda _: record("navigation", "loaded")))
 
 
     def _track_websockets(self, page):
@@ -1300,6 +1337,7 @@ class Session:
                 "frames": frames,
             }
             self._websockets.append(entry)
+            self.events._record("websocket", state="opened", target_id=self._target_ids.get(page), tab=self._tab(page))
             _log.debug("session '%s': ws opened %s", self.name, ws.url)
 
             def _on_sent(data):
@@ -1327,14 +1365,17 @@ class Session:
                     })
 
             def _on_ws_close(_):
+                if entry["closed_at"] is not None:
+                    return
                 entry["closed_at"] = time.time()
+                self.events._record("websocket", state="closed", target_id=self._target_ids.get(page), tab=self._tab(page))
                 _log.debug("session '%s': ws closed %s", self.name, ws.url)
 
-            ws.on("framesent", _on_sent)
-            ws.on("framereceived", _on_received)
-            ws.on("close", _on_ws_close)
+            ws.on("framesent", self._current_listener(_on_sent))
+            ws.on("framereceived", self._current_listener(_on_received))
+            ws.on("close", self._current_listener(_on_ws_close))
 
-        page.on("websocket", _on_ws_created)
+        page.on("websocket", self._current_listener(_on_ws_created))
 
     def websocket_log(self):
         """Return collected WebSocket connection data.
@@ -1554,8 +1595,11 @@ class Session:
                 with contextlib.suppress(OSError):
                     os.remove(os.path.join(self._opened_dir(), tid))
 
-    def _on_page_closed(self, page=None):
-        tid = self._target_ids.get(page) if page is not None else None
+    def _on_page_closed(self, page):
+        if self._target_jobs.pop(page, None) is None:
+            return
+        tid = self._target_ids.get(page)
+        self.events._record("target_closed", target_id=tid)
         if tid:
             self._release(tid)
 
@@ -1569,7 +1613,7 @@ class Session:
             (self._take if opener in self._mine or self._target_ids.get(opener) in self._leased else self._claim)(popup)
         elif opener in self._watched:
             self._watch(popup)
-        asyncio.ensure_future(self._report_popup(opener, popup))
+        asyncio.ensure_future(self._report_popup(opener, popup, self.events))
 
     def _maybe_follow_new_tab(self, page):
         """Follow a tab opened as a direct result of an agent action -- a verify link's target=_blank, which
@@ -1589,12 +1633,12 @@ class Session:
                 await page.bring_to_front()
         asyncio.ensure_future(_bring_front())
 
-    async def _report_popup(self, opener, popup):
+    async def _report_popup(self, opener, popup, stream):
         try:
             await popup.wait_for_load_state("commit", timeout=5000)
         except Exception:
             pass
-        self.events.emit("popup", tab=self._tab(popup), opener=self._tab(opener),
+        stream.emit("popup", target_id=self._target_ids.get(popup), tab=self._tab(popup), opener=self._tab(opener),
                          url=popup.url, agent=self._is_agent_page(popup))
 
     def _saw_host(self, request):
@@ -1626,18 +1670,25 @@ class Session:
         pages = [p for p in self._pages if not p.is_closed()]
         return pages.index(page) if page in pages else None
 
-    async def _remember_target(self, page):
+    async def _remember_target(self, page, stream):
+        if stream.terminal or stream is not self.events:
+            return
         try:
-            self._target_ids[page] = await self.target_id(page)
+            tid = await self.target_id(page)
         except Exception:
-            pass
+            return
+        if stream is self.events and not stream.terminal and not page.is_closed():
+            self._target_ids[page] = tid
+            stream._record("target_opened", target_id=tid, tab=self._tab(page))
 
-    async def _on_dialog(self, page, dialog):
+    async def _on_dialog(self, page, dialog, stream):
+        if stream is not self.events or stream.terminal:
+            return
         info = {"kind": dialog.type, "message": dialog.message, "url": page.url, "tab": self._tab(page)}
         if dialog.type == "prompt":
             info["default"] = dialog.default_value
         if not self._is_agent_page(page) or (self._by_hand() and not self._dialog_answerer):
-            self.events.emit("dialog", handled="human", **info)
+            stream.emit("dialog", target_id=self._target_ids.get(page), handled="human", **info)
             return
         planned = self._dialog_plans.popleft() if self._dialog_plans else None
         if self._dialog_answerer:
@@ -1659,7 +1710,7 @@ class Session:
             handled = "answered elsewhere"
         if accept and text is not None and dialog.type == "prompt":
             info["text"] = text
-        self.events.emit("dialog", handled=handled, **info)
+        stream.emit("dialog", target_id=self._target_ids.get(page), handled=handled, **info)
 
     async def answer_dialogs(self, callback, *, timeout=30.0):
         """Have ``callback`` answer every dialog of an agent tab; None goes back to the policy.
@@ -1962,9 +2013,11 @@ class Session:
 
     def _on_file_chooser(self, chooser):
         page = chooser.page
+        if page.context is not self._context or self.events.terminal:
+            return
         self._file_chooser = chooser
         self._chooser_event = self.events.emit("filechooser", tab=self._tab(page), url=page.url,
-                                               multiple=chooser.is_multiple())
+                                               target_id=self._target_ids.get(page), multiple=chooser.is_multiple())
 
     async def set_files(self, files):
         """Answer the file chooser an agent tab opened (see the 'filechooser' event)."""

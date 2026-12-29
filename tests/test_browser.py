@@ -133,13 +133,16 @@ async def test_browser_exit_hibernates_session(base, site):
         await s.goto(site)
         gone = []
         s.on_close(gone.append)
+        stream = await s.observations()
         await browser.stop(s.profile_dir)
         for _ in range(50):
             if gone:
                 break
             await __import__("asyncio").sleep(0.05)
         assert gone == ["gone"] and not s.is_alive
+        assert (await s.observations()).terminal == "disconnected"
         s = await pool.get("gone", launch=True)
+        assert (await s.observations()).stream_id != stream.stream_id
         assert s.is_alive
 
 

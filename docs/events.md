@@ -52,12 +52,24 @@ invocations that launch new sessions cannot share a cursor.
 
 | Source | Consumer boundary |
 | --- | --- |
+| Page discovery and close | target_opened once the page target ID resolves (includes existing pages), target_closed on observed close. A page that vanishes before identification may produce only a close with unknown identity. |
+| Watched page | navigation with state navigated on main frame navigation and loaded on load. Neither promises application readiness. A same-document change may have no load. |
+| Watched subframes | frame_attached, frame_navigated, frame_detached. target_id identifies the containing page. These rows cannot identify an individual frame. |
+| Watched sockets | websocket with state opened or closed. No socket ID, payload or URL. Multiple concurrent sockets on one target cannot be paired by these rows. |
 | Browser download events or driver fallback | download, started then completed or canceled where reported. Pair by download_id. Progress is ignored. Disconnect may preclude a terminal row. |
 | Driver page signals | popup after the commit wait attempt, dialog on handling, filechooser on interception, crash only if reported |
 | Request and policy hooks | host on first contact, navigation_blocked, refusal events, hold_lost |
 | Session workflows | auth, challenge, explore, warm, handoff, handoff_end. Rich details remain in legacy rows. |
 | Context and network hooks | Requests, responses, failures and WebSocket frames have separate capture APIs. No global sequence or completion guarantee across those logs. |
 | Permissions, workers, replacement, redirects, navigation failure | No dedicated stream signal. Recheck the active target and page state. Cancellation of a reader produces no browser event. |
+
+Hutch watches all pages it owns and the tabs it drives when attached.
+Metadata for targets, frames, navigation and sockets consumes only replay
+capacity. Legacy guards keep their own retention. Identity lookup is asynchronous.
+A signal can precede target_opened. An unresolved target stays null in previously
+returned rows. After a tab closes, discard its references. If a tab index is
+reused, verify the new target ID explicitly. Stream termination can precede page
+and socket teardown, so consumers must also drop references on stream end.
 
 ## Design references
 
@@ -66,7 +78,9 @@ distinguishes targets, attached sessions and crashes. [CDP Page, tip of tree](ht
 separates document commits from same-document changes. [Puppeteer BrowserEvent](https://pptr.dev/api/puppeteer.browserevent)
 distinguishes target lifecycle from connection loss. [Playwright Python events](https://playwright.dev/python/docs/events)
 and [Browser](https://playwright.dev/python/docs/api/class-browser) inform pre-action
-registration and disconnect handling (local driver 1.66.1). [Python 3.14 futures](https://docs.python.org/3.14/library/asyncio-future.html)
+registration and disconnect handling (local driver 1.66.1). The [Page](https://playwright.dev/python/docs/api/class-page)
+and [WebSocket](https://playwright.dev/python/docs/api/class-websocket) event
+contracts inform the separate frame, load and socket notifications. [Python 3.14 futures](https://docs.python.org/3.14/library/asyncio-future.html)
 inform single resolution. [Tokio broadcast](https://docs.rs/tokio/latest/tokio/sync/broadcast/index.html)
 informs explicit lag reporting and bounded replay. Links without a fixed version
 refer to the rolling documentation on the consultation date.
