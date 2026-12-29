@@ -201,6 +201,10 @@ class _BeforeDispatch(StepError):
     """The selected page changed before the step handler could start."""
 
 
+class _ClipboardCallbackError(StepError):
+    """The caller failed after the keyboard action returned."""
+
+
 class _TargetChanged(StepError):
     """Element lookup finished on a different page."""
 
@@ -473,9 +477,11 @@ def _parse(line):
 
 
 class Run:
-    def __init__(self, session, before=None, raw=False, retype=True):
+    def __init__(self, session, before=None, raw=False, retype=True, on_clipboard_shortcut=None):
         self.s = session
         self.before = before
+        self.on_clipboard_shortcut = on_clipboard_shortcut
+        self.clipboard_shortcut = None
         self.raw, self.retype = raw, retype
         self.now = session._clock     # stands still while a caller decides
         self.said = []        # what reading steps found, and notes
@@ -998,6 +1004,19 @@ class Run:
                 raise StepError(f"{step.args[0]!r} is not a key; keys are written like Enter, Escape, ArrowDown, "
                                 "Control+a") from None
             raise
+        modifier, _, key = step.args[0].partition("+")
+        if modifier in ("Control", "Meta", "ControlOrMeta"):
+            operation = {"c": "copy", "KeyC": "copy", "x": "cut", "KeyX": "cut"}.get(key)
+            self.clipboard_shortcut = operation
+            if operation and self.on_clipboard_shortcut is not None:
+                try:
+                    answer = self.on_clipboard_shortcut(step.index, operation)
+                    if inspect.isawaitable(answer):
+                        await answer
+                except Exception:
+                    raise _ClipboardCallbackError(
+                        "clipboard callback failed after key dispatch. Check the result before retrying."
+                    ) from None
         return _CLICKED
 
     async def _scroll(self, step):
@@ -1201,12 +1220,15 @@ async def _steps(session, r, steps, limit, report=None):
     """Carries the steps out in order: how many were done, and why it stopped."""
     done, error, deadline = 0, None, r.now() + limit
     for i, step in enumerate(steps):
+        r.clipboard_shortcut = None
         start = _boundary(session) if report is not None else None
 
         def record(status, reason=None):
             if report is not None:
                 report.append({"index": i, "verb": step.verb, "status": status, "reason": reason,
                                "start": start, "end": _boundary(session)})
+                if r.clipboard_shortcut:
+                    report[-1]["clipboard_shortcut"] = r.clipboard_shortcut
 
         if r.now() >= deadline:
             record("not_started", "deadline")
@@ -1233,6 +1255,8 @@ async def _steps(session, r, steps, limit, report=None):
                 error = f"{step.where()} timed out ({why}). The action may have taken effect. Check the page before retrying."
             else:
                 reason = "target_changed" if isinstance(exc, _TargetChanged) else "step_error"
+                if isinstance(exc, _ClipboardCallbackError):
+                    reason = "clipboard_callback"
                 record("uncertain", "browser_closed" if closed_browser else reason)
                 error = f"{step.where()} ({step.told()['line'][:120]}) stopped: {why}"
             break
@@ -1272,20 +1296,22 @@ async def _steps(session, r, steps, limit, report=None):
     return done, error
 
 
-async def run(session, text, before=None, raw=False, retype=True, limit=None, report=False):
+async def run(session, text, before=None, raw=False, retype=True, limit=None, report=False, on_clipboard_shortcut=None):
     """Carries out the steps in ``text`` and says how far it got and what the page shows.
 
     Returns {ok, done, steps, error, url, title, said, page, notes}: ``said`` is what look and find read, ``page`` the
     page or its changes when a step may have changed it."""
     if before is not None and not callable(before):
         raise ValueError("before must be an async function")
+    if on_clipboard_shortcut is not None and not callable(on_clipboard_shortcut):
+        raise ValueError("on_clipboard_shortcut must be a function")
     if not isinstance(report, bool):
         raise ValueError("report must be a boolean")
     rows = [] if report else None
     steps = prepare(session.profile_dir, text)
     session._require_active()
     session._last_activity = time.time()
-    r = Run(session, before, raw, retype)
+    r = Run(session, before, raw, retype, on_clipboard_shortcut)
     tab = r._step_page = session._active_page()
     plans, started = len(session._dialog_plans), session.events.last
     cursor = session.context.cursor if session.context else 0

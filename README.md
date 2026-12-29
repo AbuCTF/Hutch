@@ -251,6 +251,8 @@ Select the intended tab and read it again. Explicit tab commands and followed po
 
 Use `await session.do(steps, report=True)` or `hutch call work do 'click "Save"' report=true` to add
 a [per-step report](docs/events.md#action-boundaries) with status, target IDs and observation cursors.
+Python callers can [pause at copy and cut shortcuts](docs/events.md#copy-and-cut-shortcuts)
+to capture an application-owned value before another step runs.
 
 `click "Delete" in "INV-12"` picks the one of many that shares a row, a card or a section with those words.
 

@@ -19,7 +19,7 @@ _HIDDEN = {
     "answer_dialogs", "brisk", "deny_hosts", "held", "hold_loads", "hold_writes", "redact", "watch",
 }
 # arguments that take a function
-_CALLABLES = {"before", "resolver"}
+_CALLABLES = {"before", "resolver", "on_clipboard_shortcut"}
 
 GROUPS = {
     "pages": "do view find goto history go_back go_forward reload pages new_page switch_page close_page close_other_tabs use_tab "

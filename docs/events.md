@@ -100,7 +100,7 @@ and approval details. Other fields of the legacy result can contain page content
 | --- | --- | --- |
 | completed | null | The handler returned and post-step checks passed. Verify a business outcome separately. |
 | stopped | dialog_dismissed, hold_lost, browser_closed, load_refused or write_refused | The handler returned and counts toward done. Honor the stop. Resolve the policy or session state before proceeding. |
-| uncertain | step_error, timeout, target_changed or browser_closed | The handler raised. Inspect state before deciding what to do. Even a failed expectation can follow a successful submission. |
+| uncertain | step_error, timeout, clipboard_callback, target_changed or browser_closed | The handler raised. Inspect state before deciding what to do. Even a failed expectation can follow a successful submission. |
 | not_started | deadline, target_closed or target_changed | This line did not run. Check the target and earlier effects before resuming. |
 
 Hutch remembers the active page before preflight. It checks page identity
@@ -135,3 +135,36 @@ after the start cursor and keep rows through the end cursor. Reconcile gaps
 before making decisions. Events in that interval can come from other actors.
 Late delivery can fall outside it. Use the download ID for transfer identity.
 The report provides timing boundaries without attributing causality.
+
+## Copy and cut shortcuts
+
+A trusted Python caller can wait for its own clipboard adapter between keys.
+
+```python
+async def capture(index, operation):
+    await adapter.capture_fresh_value(index, operation)
+
+result = await session.do(
+    "press ControlOrMeta+a\npress ControlOrMeta+x\npress Tab",
+    on_clipboard_shortcut=capture,
+    report=True,
+)
+```
+
+The caller supplies `adapter`. Arm it before the batch, associate updates with this
+session and reject stale or missing values. The callback receives the zero-based
+expanded step index and `"copy"` or `"cut"`. Hutch calls it once when keyboard
+dispatch returns successfully, before settling the page or starting another step.
+Use exactly one of `Control`, `Meta`, `ControlOrMeta` with `c` or `KeyC` for copy,
+`x` or `KeyX` for cut. Other chords and paste have no hook.
+
+Hutch discards the return value and awaits awaitables within the run budget.
+Keep synchronous callbacks short. An exception stops the run with a sanitized
+`uncertain` result and reason `clipboard_callback` while connected. Caller
+cancellation propagates. The key may already have taken effect. Check before retrying.
+
+Even without a callback, Python and generic JSON step reports include
+`clipboard_shortcut` on these dispatched lines. A page can intercept the key
+or delay a write. This field records dispatch only. Hutch never reads clipboard
+contents for this feature or grants clipboard permissions. The function argument
+is unavailable through CLI and MCP.

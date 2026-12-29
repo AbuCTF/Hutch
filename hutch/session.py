@@ -2807,13 +2807,15 @@ class Session:
             before, timeout=limit, timeout_note=explicit_idle)
 
     @_retry_on_disconnect(retry=False)
-    async def do(self, steps, *, before=None, raw=False, retype=True, limit=None, report=False):
+    async def do(self, steps, *, before=None, raw=False, retype=True, limit=None, report=False, on_clipboard_shortcut=None):
         """Run steps written one a line (click "Save" => "Saved") and return how far they got and what changed.
         See hutch/steps.py for the language, and its Run.ask for ``before``, which is awaited right before every step
         that acts and may refuse it. ``raw`` and ``retype`` are fill's, for the ``type`` steps. ``limit`` is how many
-        seconds the steps share. Set report=True for per-step status, target IDs and observation cursors."""
+        seconds the steps share. Set report=True for per-step status, target IDs and observation cursors.
+        A sync or async on_clipboard_shortcut(index, operation) runs after copy/cut key dispatch."""
         with self._with_its_loads():
-            return await _steps.run(self, steps, before=before, raw=raw, retype=retype, limit=limit, report=report)
+            return await _steps.run(self, steps, before=before, raw=raw, retype=retype, limit=limit, report=report,
+                                    on_clipboard_shortcut=on_clipboard_shortcut)
 
     async def save_route(self, name, about="", steps=None, last=None):
         """Keep a job that was just done as a route, which ``route NAME word="value"`` in do() runs again without a model.
