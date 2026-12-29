@@ -119,3 +119,44 @@ def test_reader_sees_previous_record_until_publish(tmp_path, monkeypatch):
     monkeypatch.setattr(json, "dump", observe)
     session._save_meta()
     assert json.loads(path.read_text())["tags"] == {"label": "東京"}
+
+
+def test_discovery_preserves_saved_record_without_writes(tmp_path, monkeypatch):
+    from hutch import Pool
+
+    directory = tmp_path / "generated"
+    session = Session("generated", str(directory), private=True, tags={"label": "Δ"})
+    path = directory / "hutch_meta.json"
+    original = json.loads(path.read_text())
+    original["future_setting"] = 1
+    path.write_text(json.dumps(original))
+    before = path.read_bytes()
+
+    def reject_save(self):
+        pytest.fail("loading a current profile attempted to rewrite its metadata")
+
+    monkeypatch.setattr(Session, "_save_meta", reject_save)
+    pool = Pool(base_dir=str(tmp_path))
+    pool.discover()
+    restored, = pool.list()
+    assert restored._created_at == session._created_at and restored.tags == session.tags
+    assert restored.private and path.read_bytes() == before
+
+
+def test_legacy_migration_writes_once_after_restore(tmp_path, monkeypatch):
+    path = tmp_path / "hutch_meta.json"
+    path.write_text(json.dumps({"name": "legacy", "driver": "cdp", "created_at": 123,
+                                "noise": {"patterns": ["synthetic"]}}))
+    writes = []
+    save = Session._save_meta
+
+    def collect(self):
+        writes.append(self._created_at)
+        save(self)
+
+    monkeypatch.setattr(Session, "_save_meta", collect)
+    for _ in range(2):
+        restored = Session.from_profile_dir(str(tmp_path))
+        assert restored.driver == "patchright" and restored.noise == {"patterns": ["synthetic"]}
+    assert writes == [123]
+    assert json.loads(path.read_text())["created_at"] == 123

@@ -784,7 +784,8 @@ class Session:
                  proxy=None, headless=False, ignore_https_errors=False, tags=None,
                  capture=True, browser=None, endpoint=None, strict_proxy=True, require_proxy=False,
                  block_private=False, driver="patchright", humanize=False, nav_timeout=None, restore=False,
-                 observe_responses=None, effects="standard", auto_clear=False, chrome_args=None, private=False):
+                 observe_responses=None, effects="standard", auto_clear=False, chrome_args=None, private=False,
+                 _loading=False):
         self.name = name
         self.chrome_args = _browser.check_extra_args(chrome_args)
         # no other program can drive the browser, and it ends with this one; sticks to the profile (hutch/pipe.py)
@@ -912,8 +913,9 @@ class Session:
         self.auth = None
         self.challenge = None  # the last clear_challenge() result: "grid-required" waits for a solver
 
-        os.makedirs(profile_dir, exist_ok=True)
-        self._save_meta()
+        if not _loading:
+            os.makedirs(profile_dir, exist_ok=True)
+            self._save_meta()
 
     def _save_meta(self):
         meta = {
@@ -944,8 +946,7 @@ class Session:
 
     @classmethod
     def from_profile_dir(cls, profile_dir):
-        """A session for a saved profile. Fields of older Hutch versions (personas, launchers,
-        displays, stealth) are ignored; their drivers map to patchright."""
+        """Read a saved profile. Only retired settings or drivers require a migration write."""
         meta_path = os.path.join(profile_dir, _META_FILE)
         if not os.path.exists(meta_path):
             return None
@@ -958,6 +959,7 @@ class Session:
         s = cls(
             name=meta["name"],
             profile_dir=profile_dir,
+            _loading=True,
             proxy=proxy,
             headless=meta.get("headless", False),
             ignore_https_errors=meta.get("ignore_https_errors", False),
@@ -979,8 +981,9 @@ class Session:
         )
         s._created_at = meta.get("created_at", time.time())
         s.state = SessionState.HIBERNATED
-        if meta.get("auth") or meta.get("noise"):
-            s.auth, s.noise = meta.get("auth"), meta.get("noise")
+        s.auth, s.noise = meta.get("auth"), meta.get("noise")
+        retired = {"fingerprint", "persona", "stealth", "display", "launcher"}
+        if retired.intersection(meta) or (meta.get("driver") and meta["driver"] != s.driver):
             s._save_meta()
         return s
 

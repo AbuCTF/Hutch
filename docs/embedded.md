@@ -65,6 +65,12 @@ excludes these files from profile copies and exports. Avoid sweeping the
 directory while another writer could be active. These safeguards do not
 guarantee durability across power loss or a transaction across both records.
 
+Loading a current session with `Session.from_profile_dir` or `Pool.discover`
+leaves its metadata unchanged, including its creation time and unrecognized
+fields. Reading a legacy profile with retired driver or display settings can
+still write a migration. Creating or explicitly saving a session writes the
+settings recognized by this version. Use disposable profiles for probes.
+
 ## Proposed management interface
 
 This section is a host design. No installer service, managed endpoint or mutating JSON CLI is shipped.
