@@ -3532,31 +3532,10 @@ class Session:
             kwargs["path"] = path
 
         page = self._active_page()
-        if page:
-            try:
-                return await self._shoot(page, kwargs, mask_secrets)
-            except Exception as exc:
-                if not _is_disconnect(exc):
-                    raise
-                _log.warning(
-                    "session '%s': disconnect in screenshot, recovering",
-                    self.name,
-                )
-                if await self._recover_page():
-                    page = self._active_page()
-                    if page:
-                        return await self._shoot(page, kwargs, mask_secrets)
-
-        # Fallback: try any remaining live page
-        if self._context:
-            for p in reversed(self._pages):
-                if not p.is_closed():
-                    try:
-                        return await self._shoot(p, kwargs, mask_secrets)
-                    except Exception:
-                        continue
-
-        raise self._detached_error()
+        if not page:
+            raise self._detached_error()
+        # Retrying after recovery could write another tab's pixels to path.
+        return await self._shoot(page, kwargs, mask_secrets)
 
     @_retry_on_disconnect(fallback=lambda: {"url": "", "title": "", "dom": None})
     async def page_state(self, *, dom_cursor=None):

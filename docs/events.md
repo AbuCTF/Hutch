@@ -259,3 +259,12 @@ without an approval callback.
 If a handler redirects focus, the field can already contain the new text.
 Inspect the page before continuing. An unqualified `press Enter` still sends
 to the current focus. Focus checks cannot prevent page changes during dispatch.
+
+## Screenshot target
+
+`Session.screenshot()` captures only the selected drivable tab. If no tab is
+available it raises the detached-page error. If capture loses its target,
+the driver error propagates and Hutch does not retry on a replacement or
+another tab. This also applies when a destination path was supplied.
+Earlier versions could fall back to a different live tab. Check the target
+ID and select the intended page explicitly before requesting a new capture.
