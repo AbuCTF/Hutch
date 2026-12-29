@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Literal, TypedDict
 
 from . import __version__, browser, ui
 
@@ -15,28 +16,83 @@ _SYSTEMS = {"linux": "Linux", "darwin": "macOS", "win32": "Windows"}
 _LABELS = {"chrome": "Google Chrome", "brave": "Brave", "edge": "Edge", "chromium": "Chromium"}
 
 
-def embedded_status(*, browser=None):
-    """Read-only preflight for a host using Pool.create(driver="playwright").
+class Protocol(TypedDict):
+    min: int
+    max: int
+    selected: int | None
 
-    Report file availability, never readiness. No browser launch, profile or agent checks.
-    """
+
+class EmbeddedStatus(TypedDict):
+    schema: Literal[1]
+    version: str
+    python: str
+    driver: Literal["playwright"]
+    driverVersion: str | None
+    state: Literal["blocked", "unprobed"]
+    code: str | None
+    platform: str
+    runtimeLocation: Literal["native", "wsl"]
+    browserLocation: Literal["native", "wsl", "windows", "unknown"]
+    mode: str
+    supportedMode: bool
+    prerequisites: list[str]
+    blockers: list[str]
+    protocol: Protocol
+
+
+def embedded_status(*, browser: str | None = None, required_version: str | None = None,
+                    protocol: int = 1, mode: str = "local") -> EmbeddedStatus:
+    """Read-only Playwright preflight. Version pins are exact. Protocol 1 covers this API only."""
     from importlib.metadata import PackageNotFoundError, version
+    from . import browser as runtime
 
-    result = {"schema": 1, "version": __version__, "python": sys.version.split()[0],
-              "driver": "playwright", "driverVersion": None, "state": "blocked", "code": None}
+    wsl = runtime.is_wsl()
+    supported = sys.platform in _SYSTEMS and mode == "local"
+    selected = 1 if type(protocol) is int and protocol == 1 else None
+    result: EmbeddedStatus = {
+        "schema": 1, "version": __version__, "python": sys.version.split()[0],
+        "driver": "playwright", "driverVersion": None, "state": "blocked", "code": None,
+        "platform": sys.platform, "runtimeLocation": "wsl" if wsl else "native",
+        "browserLocation": "unknown", "mode": "local" if mode == "local" else "unsupported",
+        "supportedMode": supported, "blockers": [],
+        "prerequisites": ["python>=3.10", "playwright", "local_browser", "owned_profile_root"],
+        "protocol": {"min": 1, "max": 1, "selected": selected},
+    }
+
+    def block(code: str) -> EmbeddedStatus:
+        result["code"] = code
+        result["blockers"] = [code]
+        return result
+
+    if sys.platform not in _SYSTEMS:
+        return block("UNSUPPORTED_PLATFORM")
+    if not supported:
+        return block("UNSUPPORTED_MODE")
+    if selected is None:
+        return block("PROTOCOL_MISMATCH")
+    if required_version is not None and required_version != __version__:
+        return block("VERSION_MISMATCH")
     try:
         result["driverVersion"] = version("playwright")
     except PackageNotFoundError:
-        return {**result, "code": "DRIVER_MISSING"}
-
-    from .browser import BrowserError, find_executable
+        return block("DRIVER_MISSING")
+    except (OSError, ValueError):
+        return block("DRIVER_UNREADABLE")
     try:
-        path = find_executable(browser)
-    except BrowserError:
-        return {**result, "code": "BROWSER_MISSING"}
-    if not os.path.isfile(path) or not os.access(path, os.X_OK):
-        return {**result, "code": "BROWSER_NOT_EXECUTABLE"}
-    return {**result, "state": "unprobed"}
+        path = runtime.find_executable(browser)
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            return block("BROWSER_NOT_EXECUTABLE")
+    except runtime.UnsupportedLocation:
+        result["supportedMode"] = False
+        result["browserLocation"] = "windows"
+        return block("BROWSER_OTHER_SIDE")
+    except runtime.BrowserError:
+        return block("BROWSER_MISSING")
+    except (OSError, ValueError):
+        return block("BROWSER_UNREADABLE")
+    result["browserLocation"] = result["runtimeLocation"]
+    result["state"] = "unprobed"
+    return result
 
 
 def open_test_page(name=None):

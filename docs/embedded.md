@@ -1,0 +1,75 @@
+# Embedded runtime contract 1
+
+## Discovery
+
+Use the exact interpreter managed by the caller. Do not search the machine for another installation.
+Handle missing executables or an absent Hutch package as MISSING in the host. Older releases can lack
+`embedded_status`. Check for this function explicitly, even if package versions match.
+
+```sh
+python -m hutch doctor --embedded --json --protocol 1 --require-version 0.58.7 --browser /opt/google/chrome/chrome
+```
+
+```python
+from hutch.doctor import EmbeddedStatus, embedded_status
+
+report: EmbeddedStatus = embedded_status(
+    browser="/opt/google/chrome/chrome", protocol=1, required_version="0.58.7"
+)
+```
+
+These forms perform the same offline file and metadata checks. CLI stdout is one JSON object,
+including on a blocked check. Exit 0 means unprobed, 1 blocked, 2 invalid arguments.
+The ordinary doctor and doctor --quick check broader system configuration. Never use their
+human-readable output as this protocol. No shell, browser process, account or default-profile
+lookup is needed for embedded discovery.
+
+| Field | Meaning |
+|---|---|
+| schema | Integer 1. Ignore new fields, reject unknown schemas. |
+| version | Installed Hutch version. An optional required_version is an exact SemVer pin including any suffix. No implicit compatible range, prerelease or latest selection. |
+| protocol | Integer min and max inclusive, currently both 1. selected is the requested integer or null on mismatch. This describes discovery only, independent of Chrome CDP and package version. |
+| python, driver, driverVersion | Interpreter version, playwright and distribution version when found. |
+| platform, runtimeLocation, browserLocation | sys.platform, native or wsl execution, and native/wsl/windows/unknown browser side. No raw paths. |
+| mode, supportedMode | Only local mode is implemented. A true flag indicates the mode is implemented, with native validation tracked separately in the [platform matrix](platforms.md). |
+| prerequisites | Stable identifiers for requirements. The caller owns the profile root. Its contents are never inspected. |
+| state, code, blockers | unprobed with null and [] or blocked with the first reason and a one-element list. Correct that condition before repeating discovery. |
+
+| Reason | Action |
+|---|---|
+| UNSUPPORTED_PLATFORM, UNSUPPORTED_MODE | Choose a local runtime in the matrix. No automatic bridge. |
+| VERSION_MISMATCH, PROTOCOL_MISMATCH | Use an approved exact package and a common protocol integer. |
+| DRIVER_MISSING, DRIVER_UNREADABLE | Repair the caller's environment from trusted inputs. |
+| BROWSER_OTHER_SIDE | Select a Linux browser and Linux paths in WSL. |
+| BROWSER_MISSING, BROWSER_NOT_EXECUTABLE, BROWSER_UNREADABLE | Check the browser selection and local permissions. |
+
+No successful preflight establishes executable identity, importability, sandbox viability or readiness.
+Confirm the trusted executable separately and run the same browser and driver against a generated
+page in a new private session. A successful snapshot and clean shutdown establish a working probe.
+
+## Proposed management interface
+
+This section is a host design. No installer service, managed endpoint or mutating JSON CLI is shipped.
+A host must be able to bootstrap before importing Hutch. Implement a generic manager with the
+following operations in an application-controlled root. Never modify another installation or its
+profile data.
+
+| Operation | Effect |
+|---|---|
+| status() | Read the active and previous slots and pending operation ID. Return MISSING if absent. |
+| doctor() | Run embedded discovery with the approved pin and protocol, then an opt-in local readiness probe. |
+| plan(action, version) | Return a digest binding architecture, version, exact artifact hashes, disk and network bytes, scope and side effects. No changes. |
+| begin(id, digest, consent) | Require consent bound to that plan. Duplicate ID and digest returns the same operation. Different digest returns ID_CONFLICT. |
+| install / update | Stage a verified slot, probe, drain old sessions and atomically activate. Keep one compatible known-good slot. |
+| repair | Rebuild the exact active pin. Do not change the active slot on failure. |
+| rollback | Recheck the previous slot and data compatibility before activation. |
+| remove | Drain owned sessions and remove owned package files only. Keep profiles and unrelated software. |
+| events(id, afterSeq) / cancel(id) | Replay durable progress or request cancellation before activation. |
+
+Use one writer and one durable terminal result per operation. Persist the digest and intent before
+acknowledging. Replay events at least once, deduplicate by id and seq. Use phases consent, download,
+verify, install, browser_check, activate, ready. Expose completedBytes and nullable totalBytes,
+attempt, terminal, stable code and retry action. On restart reconcile the active pointer first,
+discard partial downloads, rehash cached files and resume from the last verified phase. Never infer
+success from EOF. Cancel before commit preserves the previous slot. After commit report the actual
+state. Resume a pending safe open only once after ready. Never replay writes on crash.

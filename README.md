@@ -149,7 +149,7 @@ async with Pool() as pool:
 
 ### Embedding Hutch
 
-See the [platform matrix and WSL migration](docs/platforms.md) before choosing a runtime.
+See the [embedded JSON contract](docs/embedded.md) and [platform matrix and WSL migration](docs/platforms.md) before choosing a runtime.
 
 For the core Python package, choose the Playwright driver explicitly. The default driver requires
 the optional `patchright` extra. Check the runtime inside the environment that will run the browser:

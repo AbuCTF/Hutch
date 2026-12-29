@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import contextlib
 import dataclasses
+import inspect
 import json
 import os
 import re
@@ -804,6 +805,13 @@ async def cmd_selftest(args):
 
 def cmd_doctor(args):
     from . import doctor
+    if args.embedded:
+        result = doctor.embedded_status(browser=args.browser, protocol=args.protocol,
+                                        required_version=args.require_version, mode=args.mode)
+        print(json.dumps(result))
+        raise SystemExit(1 if result["blockers"] else 0)
+    if args.browser or args.require_version or args.protocol != 1 or args.mode != "local":
+        raise Fail("browser and compatibility checks require doctor --embedded", code=2)
     raise SystemExit(doctor.run(_base_dir(args), as_json=args.json, launch=not args.quick))
 
 
@@ -1192,6 +1200,11 @@ def build_parser():
 
     c = command("doctor", "This computer", "Check that everything works", cmd_doctor, "[--json]")
     c.add_argument("--quick", action="store_true", help="don't start a browser")
+    c.add_argument("--embedded", action="store_true", help="read-only local Playwright preflight as JSON")
+    c.add_argument("--browser", help="browser name or executable for --embedded")
+    c.add_argument("--protocol", type=int, default=1, help="required embedded protocol")
+    c.add_argument("--mode", default="local", help="embedded browser mode")
+    c.add_argument("--require-version", help="exact required Hutch version for --embedded")
     json_arg(c)
 
     c = command("update", "This computer", "Get the latest version, or another one", _lazy("install", "cmd_update"),
@@ -1314,7 +1327,7 @@ def _command_word(argv):
 def _run(args):
     if args.func in _POOL_COMMANDS:
         asyncio.run(_with_pool(args))
-    elif asyncio.iscoroutinefunction(args.func):
+    elif inspect.iscoroutinefunction(args.func):
         asyncio.run(args.func(args))
     else:
         args.func(args)
