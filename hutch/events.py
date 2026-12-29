@@ -4,6 +4,7 @@ import asyncio
 import time
 from collections import deque
 from dataclasses import dataclass
+from uuid import uuid4
 
 
 @dataclass(frozen=True)
@@ -21,46 +22,124 @@ class DownloadEvent:
     path: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class Observation:
+    """Metadata only. Page content and local file paths stay out of the stream."""
+    seq: int
+    observed_at: float
+    event_time: float | None
+    type: str
+    target_id: str | None
+    tab: int | None
+    state: str | None
+    download_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationBatch:
+    stream_id: str
+    cursor: int
+    missed: int
+    terminal: str | None
+    items: tuple[Observation, ...]
+
+
 class EventLog:
-    def __init__(self, maxlen=500):
+    def __init__(self, maxlen=500, *, start=0):
         self._items = deque(maxlen=maxlen)
-        self._seq = 0
+        self._observations = deque(maxlen=maxlen)
+        self._seq = start
+        self._start = start
         self._waiters = {}
+        self.stream_id = uuid4().hex
+        self.terminal = None
 
     @property
     def last(self):
         return self._seq
 
-    def emit(self, type, **data):
-        self._seq += 1
-        event = {"seq": self._seq, "time": round(time.time(), 3), "type": type, **data}
-        self._items.append(event)
+    def _wake(self):
         for fut in self._waiters:
             if not fut.done():
                 fut.set_result(None)
         self._waiters.clear()
+
+    def _record(self, kind, *, tab=None, target_id=None, state=None, download_id=None, event_time=None):
+        if self.terminal is not None:
+            return
+        self._seq += 1
+        observed_at = time.time()
+        self._observations.append(Observation(
+            self._seq, observed_at, event_time, kind,
+            target_id if isinstance(target_id, str) else None,
+            tab if type(tab) is int else None,
+            state if isinstance(state, str) else None,
+            download_id if isinstance(download_id, str) else None,
+        ))
+        self._wake()
+        return observed_at
+
+    def emit(self, type, **data):
+        observed = self._record(type, tab=data.get("tab"), target_id=data.get("target_id"),
+                                state=data.get("state"), download_id=data.get("download_id"))
+        if observed is None:
+            return data
+        event = {"seq": self._seq, "time": round(observed, 3), "type": type, **data}
+        self._items.append(event)
         return event
 
     def since(self, seq=0, types=None):
         return [e for e in self._items if e["seq"] > seq and (not types or e["type"] in types)]
 
+    async def _wait(self, remaining):
+        fut = asyncio.get_running_loop().create_future()
+        self._waiters[fut] = None
+        try:
+            await asyncio.wait_for(fut, remaining)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._waiters.pop(fut, None)
+
     async def wait(self, seq=0, types=None, timeout=30.0):
-        """Return retained matches after seq, or [] on timeout. Cancellation releases this wait."""
+        """Return retained matches after seq, or [] on timeout or end of stream."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
             found = self.since(seq, types)
             remaining = deadline - loop.time()
-            if found or remaining <= 0:
+            if found or remaining <= 0 or self.terminal is not None:
                 return found
-            fut = loop.create_future()
-            self._waiters[fut] = None
-            try:
-                await asyncio.wait_for(fut, remaining)
-            except asyncio.TimeoutError:
-                pass
-            finally:
-                self._waiters.pop(fut, None)
+            await self._wait(remaining)
+
+    async def read(self, *, after=0, stream_id=None, types=None, timeout=0.0) -> ObservationBatch:
+        """Read immutable metadata after a cursor. Loss and shutdown bypass the type filter."""
+        if stream_id is not None and stream_id != self.stream_id:
+            raise ValueError("different event stream; refresh session state and start a new cursor")
+        if type(after) is not int or (after != 0 and not self._start <= after <= self.last):
+            raise ValueError("after must be an integer cursor in this stream")
+        if type(timeout) not in (int, float) or not 0 <= timeout < float("inf"):
+            raise ValueError("timeout must be finite and nonnegative")
+        if types is not None and (not isinstance(types, (list, tuple, set, frozenset))
+                                  or not all(isinstance(kind, str) for kind in types)):
+            raise ValueError("types must be a collection of event names")
+        kinds = frozenset(types or ())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            missed = max(0, self.last - len(self._observations) - max(after, self._start))
+            items = tuple(e for e in self._observations if e.seq > after and (not kinds or e.type in kinds))
+            remaining = deadline - loop.time()
+            if items or missed or remaining <= 0 or self.terminal is not None:
+                return ObservationBatch(self.stream_id, self.last, missed, self.terminal, items)
+            await self._wait(remaining)
+
+    def finish(self, reason):
+        if self.terminal is None:
+            self.terminal = reason
+            self._wake()
 
     def clear(self):
         self._items.clear()
+        self._observations.clear()
+        self._wake()

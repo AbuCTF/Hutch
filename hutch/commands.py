@@ -32,7 +32,7 @@ GROUPS = {
                           "keyboard_insert_text keyboard_press keyboard_type keyboard_up",
     "reading": "aria_snapshot annotated_screenshot screenshot pdf observe query inner_text text_content inner_html "
                "input_value get_attribute is_checked is_editable is_enabled is_hidden is_visible missing_refs snapshot diff is_native",
-    "waiting": "wait_for wait_for_function wait_for_load_state wait_for_request wait_for_response",
+    "waiting": "observations wait_for wait_for_function wait_for_load_state wait_for_request wait_for_response",
     "frames": "frames frame_click frame_content frame_evaluate frame_fill frame_rect",
     "requests": "request mock_response modify_request route_from_har clear_intercepts set_extra_headers websocket_log hosts",
     "cookies and storage": "cookies set_cookie set_cookies delete_cookies storage set_storage save_state",

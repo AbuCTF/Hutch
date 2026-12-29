@@ -190,6 +190,8 @@ The session retains 500 events across all types. Download states include `starte
 `canceled`. URL, filename, tab, byte count and final path can be absent. Delivery can include duplicates.
 Verify the saved file before using it.
 
+For bounded, metadata-only replay with loss and shutdown signals, see [Session observations](docs/events.md).
+
 ## Reference
 
 **How a browser starts.**

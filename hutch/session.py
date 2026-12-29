@@ -35,7 +35,7 @@ from . import watch as _watch
 from . import writes as _writes
 from .context import Context, Snapshot
 from .errors import NotReady, UsageError
-from .events import DownloadEvent, EventLog
+from .events import DownloadEvent, EventLog, ObservationBatch
 from .response_hook import ResponseHook
 
 # both drivers' error classes, so isinstance() and except clauses work under either
@@ -1116,7 +1116,9 @@ class Session:
         self._pid = info.get("pid")
         if info.get("headless") is not None:
             self.headless = info["headless"]
-        self._browser.on("disconnected", lambda _: self._on_browser_gone())
+        if self.events.terminal is not None:
+            self.events = EventLog(start=self.events.last)
+        self._browser.on("disconnected", lambda source: self._on_browser_gone() if source is self._browser else None)
         await self._watch_downloads()
         if self.ignore_https_errors:
             await self._browser_cdp_send("Security.setIgnoreCertificateErrors", {"ignore": True})
@@ -1186,8 +1188,9 @@ class Session:
 
     def _on_browser_gone(self):
         """Window closed / browser exited outside our control: drop refs, keep the profile."""
-        if self._closing:
+        if self._closing or self._browser is None:
             return
+        self.events.finish("disconnected")
         _log.info("session '%s': browser gone, hibernating", self.name)
         self._stop_watchdog()
         hold, self._load_hold, self._unheld = self._load_hold, None, False
@@ -1382,6 +1385,7 @@ class Session:
                 _log.error(
                     "session '%s': context dead, marking hibernated", self.name,
                 )
+                self.events.finish("context_lost")
                 self._context = None
                 self._pages = []
                 if self._cdp_session:
@@ -1396,6 +1400,7 @@ class Session:
             page = await self._context.new_page()
         except Exception:
             _log.error("session '%s': cannot open page, context broken", self.name)
+            self.events.finish("context_lost")
             self._context = None
             self._pages = []
             self.state = SessionState.HIBERNATED
@@ -4390,6 +4395,10 @@ class Session:
 
     # --- download handling ---
 
+    async def observations(self, *, after=0, stream_id=None, types=None, timeout=0.0) -> ObservationBatch:
+        """Read ordered metadata, cursor, missed count and terminal state for this connection."""
+        return await self.events.read(after=after, stream_id=stream_id, types=types, timeout=timeout)
+
     async def download_events(self, *, after=0, timeout=0.0) -> list[DownloadEvent]:
         """Read retained download observations after a session cursor, optionally waiting in seconds."""
         if type(after) is not int or after < 0:
@@ -5480,10 +5489,12 @@ class Session:
 
     async def close(self):
         """Close an owned browser or detach. Concurrent callers share the first shutdown."""
+        self.events.finish("closed")
         await self._finish(keep_browser=not self._owned)
 
     async def detach(self):
         """Disconnect while leaving the browser running. The first shutdown request wins."""
+        self.events.finish("detached")
         await self._finish(keep_browser=True)
 
     @property
