@@ -209,10 +209,20 @@ class _Polls:
         self.base = "http://{}:{}".format(*self.server.server_address[:2])
 
 
+@pytest.fixture
+def app():
+    polls = _Polls()
+    try:
+        yield polls
+    finally:
+        polls.server.shutdown()
+        polls.server.server_close()
+
+
 async def _person_browser(base, monkeypatch, app, tabs):
     """A browser someone else started and is using (tabs of their own), seen by Hutch as headed."""
     async with Pool(base_dir=base) as pool:
-        profile = (await pool.create("shared", headless=True)).profile_dir
+        profile = (await pool.create("shared", headless=True, launch=False)).profile_dir
     info = browser.spawn(profile, headless=True, tie_to_parent=False)
     for name in tabs:
         await browser.cdp_call(info["ws"], "Target.createTarget", {"url": f"{app.base}/{name}"})
@@ -227,71 +237,62 @@ async def _page_urls(info):
 
 
 @pytest.mark.asyncio
-async def test_runs_on_a_shared_browser_reuse_the_agent_tab_and_watch_only_it(base, monkeypatch):
-    app = _Polls()
+async def test_runs_on_a_shared_browser_reuse_the_agent_tab_and_watch_only_it(base, app, monkeypatch):
     info = await _person_browser(base, monkeypatch, app, ["mail", "docs"])
-    try:
-        async with Pool(base_dir=base) as pool:
-            s = await pool.get("shared", launch=True)
-            assert not s._owned and not s.headless
-            await s.goto(f"{app.base}/work")
-            await asyncio.sleep(1.5)
-            polled = {e.url.rsplit("=", 1)[1] for e in s.context.network.all() if "/api/poll" in e.url}
-            assert polled == {"work"}, polled
-        assert await _page_urls(info) == ["about:blank", "docs", "mail", "work"]
+    async with Pool(base_dir=base) as pool:
+        s = await pool.get("shared", launch=True)
+        assert not s._owned and not s.headless
+        await s.goto(f"{app.base}/work")
+        await asyncio.sleep(1.5)
+        polled = {e.url.rsplit("=", 1)[1] for e in s.context.network.all() if "/api/poll" in e.url}
+        assert polled == {"work"}, polled
+    assert await _page_urls(info) == ["about:blank", "docs", "mail", "work"]
 
-        async with Pool(base_dir=base) as pool:
-            s = await pool.get("shared", launch=True)
-            await s.goto(f"{app.base}/again")
-            assert await _page_urls(info) == ["about:blank", "again", "docs", "mail"]
-            async with Pool(base_dir=base) as other:
-                busy = await other.get("shared", launch=True)
-                await busy.goto(f"{app.base}/second")
-                assert await _page_urls(info) == ["about:blank", "again", "docs", "mail", "second"]
-            await s.close_page()
-            assert await _page_urls(info) == ["about:blank", "docs", "mail", "second"]
-            assert await s.close_page() is None
-    finally:
-        app.server.shutdown()
+    async with Pool(base_dir=base) as pool:
+        s = await pool.get("shared", launch=True)
+        await s.goto(f"{app.base}/again")
+        assert await _page_urls(info) == ["about:blank", "again", "docs", "mail"]
+        async with Pool(base_dir=base) as other:
+            busy = await other.get("shared", launch=True)
+            await busy.goto(f"{app.base}/second")
+            assert await _page_urls(info) == ["about:blank", "again", "docs", "mail", "second"]
+        await s.close_page()
+        assert await _page_urls(info) == ["about:blank", "docs", "mail", "second"]
+        assert await s.close_page() is None
 
 
 @pytest.mark.asyncio
-async def test_tabs_close_shuts_the_listed_tabs_only(base, monkeypatch, capsys):
+async def test_tabs_close_shuts_the_listed_tabs_only(base, app, monkeypatch, capsys):
     import argparse
 
     from hutch import cli
 
-    app = _Polls()
     info = await _person_browser(base, monkeypatch, app, ["mail", "docs", "spare"])
-    try:
-        listed = await _page_urls(info)
-        args = argparse.Namespace(name="shared", base_dir=base, close=None)
+    listed = await _page_urls(info)
+    args = argparse.Namespace(name="shared", base_dir=base, close=None)
+    await cli.cmd_tabs(args)
+    header, *lines = capsys.readouterr().out.splitlines()
+    assert header.split() == ["TAB", "TITLE", "ADDRESS"]
+    order = [line.split()[-1].rsplit("/", 1)[-1] for line in lines]
+    assert sorted(order) == listed
+    args.close = [order.index("spare"), order.index("mail")]
+    await cli.cmd_tabs(args)
+    for _ in range(50):  # chrome answers closeTarget before the tab is gone
+        if len(await _page_urls(info)) == 2:
+            break
+        await asyncio.sleep(0.05)
+    assert await _page_urls(info) == ["about:blank", "docs"]
+    args.close = [9]
+    with pytest.raises(cli.Fail, match="no tab 9"):
         await cli.cmd_tabs(args)
-        header, *lines = capsys.readouterr().out.splitlines()
-        assert header.split() == ["TAB", "TITLE", "ADDRESS"]
-        order = [line.split()[-1].rsplit("/", 1)[-1] for line in lines]
-        assert sorted(order) == listed
-        args.close = [order.index("spare"), order.index("mail")]
-        await cli.cmd_tabs(args)
-        for _ in range(50):  # chrome answers closeTarget before the tab is gone
-            if len(await _page_urls(info)) == 2:
-                break
-            await asyncio.sleep(0.05)
-        assert await _page_urls(info) == ["about:blank", "docs"]
-        args.close = [9]
-        with pytest.raises(cli.Fail, match="no tab 9"):
-            await cli.cmd_tabs(args)
-    finally:
-        app.server.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_hutch_call_tab_drives_the_tab_an_agent_holds(base, monkeypatch, capsys):
+async def test_hutch_call_tab_drives_the_tab_an_agent_holds(base, app, monkeypatch, capsys):
     import argparse
 
     from hutch import cli
 
-    app = _Polls()
     info = await _person_browser(base, monkeypatch, app, ["mail"])
 
     async def call(cmd, *values, tab=None):
@@ -300,37 +301,30 @@ async def test_hutch_call_tab_drives_the_tab_an_agent_holds(base, monkeypatch, c
                                                         tab=tab))
         return capsys.readouterr().out
 
-    try:
-        async with Pool(base_dir=base) as pool:
-            agent = await pool.get("shared", launch=True)
-            await agent.goto(f"{app.base}/work")
-            capsys.readouterr()
-            await cli.cmd_tabs(argparse.Namespace(name="shared", base_dir=base, close=None))
-            header, *listing = capsys.readouterr().out.splitlines()
-            assert "USED BY" in header
-            assert [line for line in listing if "agent, process " in line] == [
-                line for line in listing if "/work" in line]
-            await call("goto", f"{app.base}/moved", tab="agent")
-            assert await _page_urls(info) == ["about:blank", "mail", "moved"]
-            mail = next(i for i, line in enumerate(listing) if "/mail" in line)
-            assert "mail" in await call("evaluate", "document.title", tab=str(mail))
-        with pytest.raises(cli.Fail, match="no agent holds a tab"):
-            await call("evaluate", "1", tab="agent")
-    finally:
-        app.server.shutdown()
+    async with Pool(base_dir=base) as pool:
+        agent = await pool.get("shared", launch=True)
+        await agent.goto(f"{app.base}/work")
+        capsys.readouterr()
+        await cli.cmd_tabs(argparse.Namespace(name="shared", base_dir=base, close=None))
+        header, *listing = capsys.readouterr().out.splitlines()
+        assert "USED BY" in header
+        assert [line for line in listing if "agent, process " in line] == [
+            line for line in listing if "/work" in line]
+        await call("goto", f"{app.base}/moved", tab="agent")
+        assert await _page_urls(info) == ["about:blank", "mail", "moved"]
+        mail = next(i for i, line in enumerate(listing) if "/mail" in line)
+        assert "mail" in await call("evaluate", "document.title", tab=str(mail))
+    with pytest.raises(cli.Fail, match="no agent holds a tab"):
+        await call("evaluate", "1", tab="agent")
 
 
 @pytest.mark.asyncio
-async def test_networkidle_on_a_page_that_never_goes_quiet_returns_with_a_note(base):
+async def test_networkidle_on_a_page_that_never_goes_quiet_returns_with_a_note(base, app):
     import time
 
-    app = _Polls()
-    try:
-        async with Pool(base_dir=base) as pool:
-            s = await pool.create("busy", headless=True)
-            started = time.monotonic()
-            state = await s.goto(f"{app.base}/busy", wait_until="networkidle", timeout=4000)
-            assert time.monotonic() - started < 12 and "still busy" in state["note"], state
-            assert "note" not in await s.reload()
-    finally:
-        app.server.shutdown()
+    async with Pool(base_dir=base) as pool:
+        s = await pool.create("busy", headless=True)
+        started = time.monotonic()
+        state = await s.goto(f"{app.base}/busy", wait_until="networkidle", timeout=4000)
+        assert time.monotonic() - started < 12 and "still busy" in state["note"], state
+        assert "note" not in await s.reload()
