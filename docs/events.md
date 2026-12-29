@@ -168,3 +168,21 @@ Even without a callback, Python and generic JSON step reports include
 or delay a write. This field records dispatch only. Hutch never reads clipboard
 contents for this feature or grants clipboard permissions. The function argument
 is unavailable through CLI and MCP.
+
+## Page CDP channels
+
+`Session.cdp_send(method, params)` selects the active tab at call time. Calls
+on one tab share a channel. After a tab switch the next command detaches the
+old channel and attaches to the selected tab. Re-enable any CDP domains you
+need there. Call `await session.cdp_close()` to drop the cached channel explicitly.
+Detachment has a one-second timeout. Closing an already cleared channel is safe.
+
+If the selected target or connection changes during attachment, Hutch refuses
+dispatch. Select the intended tab again and inspect its state. A change after
+dispatch can interrupt a pending command. Hutch never replays it on another tab.
+
+For renderer loss, register an observation cursor before the action. A `crash`
+observation identifies the affected tab when known. Browser connectivity can
+survive that failure. A pending command can also outlive the renderer. Bound
+your waits, cancel and drain outstanding calls, and verify readiness on a fresh
+page before continuing. Silence alone cannot establish whether the renderer died.

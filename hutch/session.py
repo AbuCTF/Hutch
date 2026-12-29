@@ -874,7 +874,8 @@ class Session:
         self._downloads = {}
         self._browser_cdp = None
         self._popup_pages = []
-        self._cdp_session = None
+        self._cdp_lock = asyncio.Lock()
+        self._cdp_session = self._cdp_page = None
         self._webauthn_cdp = None       # a page CDP session with the WebAuthn domain enabled; off unless used
         self._authenticator_id = None   # the virtual authenticator added for this session, if any
         self._solver_key = None         # random store key when the quiet challenge hook is armed; off unless used
@@ -1217,7 +1218,7 @@ class Session:
         self._browser = None
         self._focus = None
         self._pages = []
-        self._cdp_session = None
+        self._cdp_session = self._cdp_page = None
         self._webauthn_cdp = None
         self._authenticator_id = None
         self._solver_key = None  # the init-script hook lives on a context we just lost; re-arm on relaunch
@@ -1431,7 +1432,7 @@ class Session:
                 self._context = None
                 self._pages = []
                 if self._cdp_session:
-                    self._cdp_session = None
+                    self._cdp_session = self._cdp_page = None
                 self.state = SessionState.HIBERNATED
                 self._stop_watchdog()
                 return False
@@ -1463,7 +1464,7 @@ class Session:
 
         # Invalidate stale CDP session
         if self._cdp_session:
-            self._cdp_session = None
+            self._cdp_session = self._cdp_page = None
 
         _log.info("session '%s': page recovered (url=%s)", self.name, last_url or "blank")
         return True
@@ -4744,15 +4745,48 @@ class Session:
                 raise ValueError(f"cdp_send: params must be a JSON object, could not parse {params!r}") from None
         if params is not None and not isinstance(params, dict):
             raise TypeError(f"cdp_send: params must be a JSON object, got {type(params).__name__}")
-        if not self._cdp_session:
-            page = self._require_page()
-            self._cdp_session = await self._context.new_cdp_session(page)
-        return await self._cdp_session.send(method, params or {})
+        page, context = self._require_page(), self._context
+
+        def check_target():
+            if self._closing or context is not self._context or page is not self._require_page():
+                raise RuntimeError("CDP target changed before dispatch. Select the intended tab and check its state.")
+
+        # Serialize channel setup only. A pending command (e.g. Page.crash)
+        # must not block other commands or prevent the channel from closing.
+        async with self._cdp_lock:
+            check_target()
+            if self._cdp_session is not None and self._cdp_page is not page:
+                await self._drop_cdp()
+                check_target()
+            if self._cdp_session is None:
+                channel = await context.new_cdp_session(page)
+                try:
+                    check_target()
+                except Exception:
+                    await self._detach_cdp(channel)
+                    raise
+                self._cdp_session, self._cdp_page = channel, page
+            channel = self._cdp_session
+        return await channel.send(method, params or {})
+
+    @staticmethod
+    async def _detach_cdp(channel):
+        # A closed or crashed renderer may never acknowledge detachment.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(channel.detach(), 1.0)
+
+    async def _drop_cdp(self):
+        channel = self._cdp_session
+        self._cdp_session = self._cdp_page = None
+        if channel is not None:
+            await self._detach_cdp(channel)
 
     async def cdp_close(self):
-        if self._cdp_session:
-            await self._cdp_session.detach()
-            self._cdp_session = None
+        async with self._cdp_lock:
+            if self._cdp_session is not None:
+                channel = self._cdp_session
+                self._cdp_session = self._cdp_page = None
+                await asyncio.wait_for(channel.detach(), 1.0)
 
     async def _webauthn_cdp_session(self):
         """A page CDP session with the WebAuthn domain enabled, created on first use and kept for the session."""
@@ -5481,12 +5515,7 @@ class Session:
         try:
             self._stop_watchdog()
             await self._stop_response_hook()
-            if self._cdp_session:
-                try:
-                    await asyncio.wait_for(self._cdp_session.detach(), 1.0)
-                except Exception:
-                    pass
-                self._cdp_session = None
+            await self._drop_cdp()
             if self._browser:
                 if not keep_browser:
                     await self._shutdown_browser()
