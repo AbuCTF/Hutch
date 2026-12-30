@@ -261,3 +261,16 @@ async def test_a_browser_without_a_window_ends_with_its_agent(serve, site):
     assert browser.status(profile)
     await server.hutch_stop()
     assert not browser.status(profile)
+
+
+async def test_batch_budget_precedes_dispatch_and_preserves_web_boundary(serve, site):
+    server = serve()
+    tools = await _tools(server)
+    assert tools["hutch_do"].inputSchema["properties"]["max_chars"]["minimum"] == 256
+    await _call(server, "hutch_do", steps=f"open {site}/save")
+    _, failed = await _call(server, "hutch_do", steps='click "Save"', max_chars=12)
+    assert failed
+    text, failed = await _call(server, "hutch_do", steps="\n".join(["look"] * 10), max_chars=300)
+    assert not failed and "truncated" in _outside(text)
+    assert "Save!" not in text and "Save" in text
+    assert len(text) <= 300 and text.endswith("</untrusted_web_content>")

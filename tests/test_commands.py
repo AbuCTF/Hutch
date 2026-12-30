@@ -57,6 +57,11 @@ def test_cli_call(tmp_path):
         out = run("call", "c", "set_content", "<h1>hi</h1><p>x</p>")
         assert out.returncode == 0, out.stderr
         assert run("call", "c", "inner_text", "h1").stdout.strip() == "hi"
+        compact = run("do", "c", "look", "--max-chars", "256")
+        assert compact.returncode == 0, compact.stderr
+        assert compact.stdout.startswith("done 1 of 1") and "hi" in compact.stdout
+        assert len(compact.stdout.rstrip()) <= 256
+        assert compact.stdout.rstrip().endswith("</untrusted_web_content>")
         assert json.loads(run("call", "c", "evaluate", "[1, 2]").stdout) == [1, 2]
         bad = run("call", "c", "click", "wait_after=load")
         assert bad.returncode == 1 and bad.stderr.startswith("hutch: click(selector")

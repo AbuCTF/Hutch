@@ -157,3 +157,39 @@ session. Cancellation stops that caller's wait. Other callers can still await cl
 event loop is running. Await close before ending the loop or removing a profile. An unresponsive
 target gets one second to detach from its command channel before teardown proceeds to the browser.
 This limit does not bound every browser operation or prove that a child process exited.
+
+## Agent feedback
+
+Keep a private browser session open in a trusted worker. Give each independent task its own
+session or serialize access, including direct calls and tab changes. If a batch is already
+active, another `Session.do` on that object raises `NotReady` before dispatch. Recheck the
+page and task before running queued work. Concurrent readers can observe intermediate states.
+
+Let the host construct allowed steps, approve effects, manage files and keep the full
+[step report and event boundaries](events.md). For a session, validated steps and an
+application approval callback, the adapter can produce a separate reply for a model.
+
+```python
+from hutch import batch_text
+
+result = await session.do(steps, before=approve, report=True)
+reply = batch_text(result, max_chars=1500)
+```
+
+`batch_text` defaults to 6,000 Unicode characters and accepts integers of at least 256.
+The count includes the progress header and untrusted content tags. The header preserves
+the stop status when the report supplies `uncertain` or `not_started`. Text inside the
+tags can include page data, errors and notes. Treat it all as untrusted. Apply your own
+privacy policy before sending anything to a model. The formatter does no secret redaction.
+
+A truncated reply is marked in the header and retains the beginning and end. Use a focused
+`find` or `look` for missing context. Never act on a clipped reference. Use a screenshot
+when layout matters. The limit bounds the rendered text only. Transport encoding, model
+tokens, separate MCP notices and the cost of observing the page have different budgets.
+
+For external tool clients, `HUTCH_TOOLS=lean` reduces the advertised MCP schema. It includes
+the general `hutch_call` tool, so enforce authorization separately. Use the CLI for manual
+inspection or scripts. Neither compact output nor a cached MCP call ID is a durable receipt.
+Before submitting, persist the application's operation identifier. After a disconnect,
+cancellation or uncertain result, read the authoritative record before resuming.
+If the outcome cannot be determined, pause for review.

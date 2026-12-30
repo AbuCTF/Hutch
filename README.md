@@ -263,6 +263,12 @@ In `click e12 "Send"`, the name checks the ref. If the ref disappears, Hutch sto
 when exactly one other button has that name. Use `look` or `find` and verify the new
 target before acting. Use `click "Send"` for a deliberate name-only lookup.
 
+For a shorter model reply, set `max_chars` on `hutch_do`, run `hutch do work 'look' --max-chars 512`
+or use [batch_text in Python](docs/embedded.md#agent-feedback). The minimum is 256 characters.
+Leave the option out for the usual output. The CLI rejects combining it with `--json`.
+For `check` and `uncheck`, a failed state read stops the step. If the page already set the
+requested state while waiting for approval, Hutch leaves the control alone.
+
 A batch runs sequentially. `done` counts step handlers that returned, including a step that triggered a
 subsequent policy stop. A positive `limit` in seconds gives the steps one shared budget. Hutch checks it before
 starting each line. Approval pauses, cleanup and final observation can extend elapsed time. Cancellation stops

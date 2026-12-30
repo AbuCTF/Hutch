@@ -20,6 +20,7 @@ __version__ = _find_version()
 
 # loaded on first use: together they take 0.2 s, and most commands need few of them
 _HOME = {
+    "batch_text": "presentation",
     "ArtifactStore": "artifacts",
     "CaidoClient": "caido", "CaidoConfig": "caido", "CaidoError": "caido",
     "ConsoleEntry": "context", "Context": "context", "Diff": "context", "ErrorEntry": "context",

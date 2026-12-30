@@ -612,9 +612,15 @@ async def cmd_do(pool, args):
         steps = sys.stdin.read()
     if not steps.strip():
         raise Fail("there are no steps to do", "hutch do help lists them")
-    result = await _drive(pool, args, "do", {}, [steps])
+    budget = args.max_chars
+    if budget is not None and (budget < 256 or args.json):
+        raise Fail("--max-chars needs at least 256 and cannot be combined with --json")
+    result = await _drive(pool, args, "do", {"report": True} if budget is not None else {}, [steps])
     if args.json:
         ui.data(result)
+    elif budget is not None:
+        from .presentation import batch_text
+        ui.out(batch_text(result, max_chars=budget))
     else:
         from .mcp import _do_text
         ui.out(_do_text(result))
@@ -1124,6 +1130,7 @@ def build_parser():
                 detail="One step a line, or one per argument. The first that can't be done ends the run.")
     name_arg(c, help="profile name, or help for the list of steps")
     c.add_argument("steps", nargs="*", help="steps to do; without any they are read from standard input")
+    c.add_argument("--max-chars", type=int, metavar="N", help="limit batch text to N characters (minimum 256, text only)")
     tab_arg(c)
     json_arg(c)
 

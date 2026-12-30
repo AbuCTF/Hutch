@@ -6,9 +6,9 @@ import pytest
 
 pytest.importorskip("mcp")
 
-from mcp import types  # noqa: E402
+from mcp import types
 
-from hutch import Pool, mcp  # noqa: E402
+from hutch import Pool, mcp
 
 
 async def call(server, name, **arguments):
