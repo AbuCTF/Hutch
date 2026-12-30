@@ -177,7 +177,9 @@ _SUBMISSION_JS = r"""
 """
 
 # ``values`` are the texts typed into fields that the element's name could have been made from.
-_FACTS_JS = "(e, does) => {" + _SUBMISSION_JS + r"""
+_FACTS_JS = """(e, [does, focused]) => {
+    if (focused && (e === document.body || e === document.documentElement)) return null;
+""" + _SUBMISSION_JS + r"""
     const input = 'input:not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=checkbox]):not([type=radio])';
     const fields = [], seen = new Set();
     const collect = n => { if (!n || seen.has(n)) return; seen.add(n);
@@ -205,7 +207,8 @@ _INSIDE_JS = r"""e => {
     return '';
 }"""
 _ACTIVE_JS = """() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
-    return e === document.body || e === document.documentElement ? null : e; }"""
+    return e; }"""
+_STILL_ACTIVE_JS = "e => e.isConnected && e === (" + _ACTIVE_JS + ")()"
 _FOCUSED_JS = "e => e.getRootNode().activeElement === e || (e.isContentEditable && document.activeElement?.contains(e))"
 _FOCUSED_FORM_JS = "(e, does) => {" + _SUBMISSION_JS + "return {focused: (" + _FOCUSED_JS + ")(e), submission}; }"
 
@@ -745,7 +748,7 @@ class Run:
             return
         tab = self.s._require_page() if node or focused else self.s._active_page()
         told = step.told()
-        element = await self._facts(tab, node, does, focused)
+        element = await self._facts(tab, node, does, focused[-1] if focused else None)
         goal = await self._facts(tab, to, "")
         told.update(url=tab.url if tab else "", tab=self.s._tab(tab) if tab else None, to=goal[0])
         with self.s.held():
@@ -774,7 +777,12 @@ class Run:
                     except StepError:
                         same = False
             if same and focused is not None:
-                same = await self._facts(tab, None, does, await self._focus()) == element
+                same = await self._facts(tab, None, does, focused[-1]) == element
+                for handle in focused:
+                    if not same or not await handle.evaluate(_STILL_ACTIVE_JS):
+                        same = False
+                        break
+                same = same and tab is self.s._active_page() and tab.url == told["url"]
         if not same:
             raise StepError("the page changed while it was being approved")
         return element[1]
@@ -801,7 +809,9 @@ class Run:
             return None, None
         handle = focused or await self.s._handle(tab, self.s._at(node.ref))
         try:
-            facts = await handle.evaluate(_FACTS_JS, does)
+            facts = await handle.evaluate(_FACTS_JS, [does, focused is not None])
+            if facts is None:
+                return None, None
             frame = await handle.owner_frame()
             if node is None:
                 role, name = await handle.evaluate("""e => [e.getAttribute('role') || '', (e.getAttribute('aria-label')
@@ -825,15 +835,25 @@ class Run:
                                 "frame_url": frame.url if frame else tab.url})
         return public, submission
 
-    async def _focus(self):
-        """The element a key goes to, through frames and shadow roots, or None."""
-        frame = self.s._require_page().main_frame
-        while True:
-            handle = (await frame.evaluate_handle(_ACTIVE_JS)).as_element()
-            inner = await handle.content_frame() if handle else None
-            if inner is None:
-                return handle
-            frame = inner
+    @contextlib.asynccontextmanager
+    async def _focus(self, tab):
+        """Keep the exact frame chain and key recipient until dispatch, even for the body."""
+        frame, path = tab.main_frame, []
+        try:
+            while True:
+                handle = await frame.evaluate_handle(_ACTIVE_JS)
+                path.append(handle)
+                element = handle.as_element()
+                if element is None:
+                    raise StepError("the page has no focused document. Check the tab before pressing a key.")
+                frame = await element.content_frame()
+                if frame is None:
+                    yield path
+                    return
+        finally:
+            for handle in reversed(path):
+                with contextlib.suppress(Exception):
+                    await handle.dispose()
 
     async def _open(self, step):
         url = step.args[0]
@@ -1115,7 +1135,14 @@ class Run:
             await tab.focus(self.s._at(ref), timeout=5000)
             await self._still_focused(tab, ref, does, submission)
         elif self.before is not None:
-            await self.ask(step, does=does, focused=await self._focus())
+            async with self._focus(tab) as path:
+                if tab is not self.s._active_page():
+                    raise _TargetChanged("the target changed while checking focus. Select the intended tab and look again")
+                await self.ask(step, does=does, focused=path)
+                return await self._send_key(tab, step)
+        return await self._send_key(tab, step)
+
+    async def _send_key(self, tab, step):
         try:
             await tab.keyboard.press(step.args[0])
         except Exception as exc:

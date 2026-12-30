@@ -256,6 +256,14 @@ it withholds the key. The line can be `uncertain` because typing may already
 have run input handlers. Check the current field and server state before
 continuing. Never replay the whole line automatically.
 
+For a key without a named target such as `press Enter`, the approval applies
+to the element that has focus, through frames and open shadow roots. Hutch
+checks the original elements again before dispatch. Matching text, role
+and form settings on a replacement do not transfer approval. The callback
+still receives `None` when the document itself has focus. Moving into a
+field from there during approval also stops the key. Look again and ask
+for a fresh decision. A withheld shortcut emits no clipboard callback.
+
 This checks native settings at specific points. Scripts can still change
 the page after a check or send a request independently. Use `hold_writes`
 for request approval. See the [HTML form submission rules](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm)
