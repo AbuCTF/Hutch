@@ -126,13 +126,19 @@ expected content on the new page and verify its identity before submitting.
 These checks cannot establish the origin of a popup or detect every document
 replacement within the same tab. A page can still close after input dispatch.
 
-Typing and replacing text can run input handlers. Before the next targeted
-action in that batch, Hutch refreshes the tree when it has a pre-edit view.
-If a previously unique control now has a different ref, role or name, is
+Typing, replacing text, selecting an option and changing a checkbox can
+run input handlers. Before the next targeted action in that batch, Hutch
+refreshes the tree when it has a pre-edit view. For a custom menu the
+comparison starts before the menu opens. Across consecutive edits Hutch
+compares against the views before the first and most recent edits. It
+does not keep a history of every intermediate state.
+If a control unique in either view now has a different ref, role or name, is
 missing, or has become ambiguous, the action stops. A newly revealed control
-can still be selected by name. An expectation such as `=> "Ready"` does not
-approve a changed control. This check cannot detect changes confined to
-application code, such as a new click handler behind an identical button.
+can still be selected by name. Neither `wait "Ready" 1` nor an expectation
+such as `=> "Ready"` approves a changed control. If the edit navigates,
+review the destination and start a new batch. This check cannot detect
+changes confined to application code, such as a new click handler behind
+an identical button.
 
 If navigation overlaps a batch snapshot, Hutch discards the mixed result
 and tries the read once more. A second interruption stops a lookup. During

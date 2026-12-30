@@ -54,7 +54,7 @@ _VERBS = frozenset({"open", "back", "forward", "reload", "look", "find", "news",
                     "type", "replace", "select", "check", "uncheck", "press", "scroll", "drag", "upload", "wait", "dialog", "tab"})
 _ALSO = {"set": "type", "key": "press", "toggle": "check"}   # understood as well, for agents that know them from programs
 _READS = frozenset({"look", "find", "news", "read", "dialog"})
-_EDITS = frozenset({"type", "replace"})
+_EDITS = frozenset({"type", "replace", "select", "check", "uncheck"})
 
 _KIND_JS = """e => ({tag: e.tagName, type: (e.type || '').toLowerCase(),
     suggests: e.getAttribute('role') === 'combobox' || e.type === 'search' || !!e.getAttribute('aria-autocomplete')
@@ -498,6 +498,7 @@ class Run:
         self.whole = False    # whether to show all of the page and not only its changes
         self._page = None     # the last snapshot's lines, until a step may have changed them
         self._before_edit = None
+        self._first_edit = None
         self._raw = None
         self._step_page = None
         self._followed_tab = session._followed_tab
@@ -631,12 +632,19 @@ class Run:
         self._batch_page(allow_popup=False)
         if tab.url != url or generation is not self.s._dom_generation.get(tab):
             raise _ElementChanged
+        # An intervening field must not legitimize a relabelled submit.
+        # Keep only the first and latest pre-edit views, even on long forms.
+        views = [(previous, raw)]
+        if self._first_edit and self._first_edit[0] is not previous:
+            views.append(self._first_edit)
         for target in (step.target, step.to):
             if target is None:
                 continue
-            old = self._candidates(target, previous, raw)
-            if len(old) == 1:
-                new = self._candidates(target, current, self._raw[2])
+            new = self._candidates(target, current, self._raw[2])
+            for view in views:
+                old = self._candidates(target, *view)
+                if len(old) != 1:
+                    continue
                 if len(new) != 1 or (old[0].ref, old[0].role, old[0].name) != (new[0].ref, new[0].role, new[0].name):
                     raise _ElementChanged
 
@@ -672,8 +680,12 @@ class Run:
             if step.verb in _EDITS and self._page is not None:
                 # An expectation can replace _page before the next action.
                 self._before_edit = (self._page, self._raw, generation)
+                if self._first_edit is None:
+                    self._first_edit = (self._page, self._raw[2])
             else:
-                self._before_edit = None
+                if step.verb != "wait":
+                    self._before_edit = None
+                    self._first_edit = None
                 self._page = None
         if last:
             await self._keep_typed()
@@ -997,6 +1009,8 @@ class Run:
         if (await self.s._on(tab, self.s._at(node.ref), _KIND_JS))["tag"] == "SELECT":
             await self.ask(step, node)
             return await self._pick(tab, node.ref, option)
+        # Opening a custom menu can itself replace the submit control.
+        prior = self._page, self._raw
         await self._press_it(step, tab, node)
         deadline = self.now() + FIND_WAIT
         while True:
@@ -1005,6 +1019,7 @@ class Run:
                      for n in reader.match(page, option, role)]
             if found:
                 await self._press_it(step, tab, found[0])
+                self._page, self._raw = prior
                 return _CLICKED
             if self.now() > deadline:
                 raise StepError(f'the list has no "{option}"')
@@ -1022,7 +1037,6 @@ class Run:
                 if len(same) != 1:
                     raise StepError(f'the list has no "{option}", only: {" | ".join(names[:40])}') from None
                 await self.s._carried_out(tab.select_option(self.s._at(ref), label=same[0], timeout=1500))
-        self._page = None
         return _CLICKED
 
     async def _check(self, step, want=True):

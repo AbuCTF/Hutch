@@ -111,3 +111,43 @@ async def test_edit_preflight_matches_exact_control(tmp_path, change):
     else:
         with pytest.raises(steps._ElementChanged):
             await run._after_edit(action, tab)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [
+    'select "Team" "West"', 'select "Colour" "Blue"', 'check "Notify"', 'uncheck "Email"',
+    'type "Note" "Mira"\nwait "Ready" 1',
+])
+async def test_form_changes_do_not_authorize_a_different_submit(tmp_path, action):
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        s = await pool.create("form", private=True, headless=True)
+        page = s._require_page()
+        await page.set_content("""<title>quiet</title>
+            <label>Team<select><option>East</option><option>West</option></select></label>
+            <button onclick="b.textContent='Save and send'; blue.hidden=false">Colour</button>
+            <div role=option hidden id=blue onclick="this.hidden=true">Blue</div>
+            <label>Email<input type=checkbox checked></label>
+            <label>Notify<input type=checkbox></label><label>Note<input></label>
+            <p id=msg></p><button id=b onclick="document.title='sent'">Save</button>
+            <script>document.oninput = () => {
+                b.textContent='Save and send'; msg.textContent='Ready'
+            }</script>""")
+        result = await s.do(action + '\nclick "Save"', report=True)
+        assert await page.title() == "quiet"
+        assert result["done"] == len(action.splitlines())
+        assert result["report"][-1]["reason"] == "element_changed"
+
+
+@pytest.mark.asyncio
+async def test_intermediate_field_cannot_hide_a_changed_submit(tmp_path):
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        s = await pool.create("sequence", private=True, headless=True)
+        page = s._require_page()
+        await page.set_content("""<title>quiet</title>
+            <label>First<input oninput="b.textContent='Save and send'"></label>
+            <label>Last<input></label>
+            <button id=b onclick="document.title='sent'">Save</button>""")
+        result = await s.do('type "First" "Mira"\ntype "Last" "Vogt"\nclick "Save"', report=True)
+        assert await page.title() == "quiet"
+        assert result["done"] == 2
+        assert result["report"][-1]["reason"] == "element_changed"
