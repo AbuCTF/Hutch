@@ -275,13 +275,15 @@ class Context:
         listeners = connection.setdefault(source, [])
         # A driver can already have scheduled the coroutine at disconnect.
         if inspect.iscoroutinefunction(callback):
-            async def receive(value):
+            async def receive_async(value):
                 if listeners and connection is self._listeners:
                     await callback(value)
+            receive = receive_async
         else:
-            def receive(value):
+            def receive_sync(value):
                 if listeners and connection is self._listeners:
                     callback(value)
+            receive = receive_sync
         listeners.append((event, receive))
         source.on(event, receive)
 

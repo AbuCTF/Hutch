@@ -1930,7 +1930,7 @@ def create_mcp_server(tools=None):
             result = await session.await_human(
                 arguments.get("reason") or "challenge", until=until, timeout=timeout,
                 stay_paused=bool(arguments.get("stay_paused", False)))
-            content = [TextContent(type="text", text=_json(result))]
+            content: list[TextContent | ImageContent] = [TextContent(type="text", text=_json(result))]
             try:
                 png = await session.screenshot()
                 if png:

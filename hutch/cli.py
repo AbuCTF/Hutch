@@ -887,7 +887,7 @@ class Command:
     profile: bool = False  # its first word is a profile name, for Tab completion
 
 
-COMMANDS = {}
+COMMANDS: dict[str, Command] = {}
 _GROUPS = ("Browsers", "Profiles", "Agents", "Secrets and sign-ins", "Testing", "This computer", "Extras")
 _FRONT = (("Browsers", ("open", "login", "list", "close")), ("Agents", ("connect", "do", "call")),
           ("This computer", ("setup", "doctor", "update", "uninstall")))

@@ -183,6 +183,7 @@ class EventLog:
             pending = self.last - max(after, self._start)
             missed = max(0, pending - len(self._observations))
             # Unlike legacy rows, observations have contiguous sequence numbers.
+            items: tuple[Observation, ...]
             if not pending:
                 items = ()
             elif pending >= len(self._observations):
