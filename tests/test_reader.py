@@ -92,3 +92,46 @@ def test_a_name_means_the_exact_one_before_one_that_only_holds_it():
 def test_an_option_is_meant_and_not_the_list_named_after_it():
     page = '- listbox "Zurich" [ref=e5]:\n  - option "Zurich" [ref=e6]'
     assert _match(page, "Zurich") == ["e6"]
+
+
+def test_long_find_shows_original_match_after_unicode_expansion_and_escaped_quotes():
+    quoted = r'order \"東京\"'
+    for prefix in ("ß" * 900, "İ" * 900, r'\"' * 900):
+        page = [reader.Line(prefix + quoted + "📦" * 950)]
+        excerpt, count = reader.find(page, 'Order "東京"')
+        assert count == 1 and quoted in excerpt and len(excerpt) <= 502
+        excerpt, count = reader.find(page, "ORDER")
+        assert count == 1 and quoted in excerpt
+
+
+def test_presence_stops_at_first_match_without_formatting_or_consuming_more():
+    def page():
+        yield reader.Line(r'Join \"東京\"')
+        raise AssertionError("a presence check read past a match")
+
+    assert reader.contains(page(), 'join "東京"')
+    assert not reader.contains([reader.Line("Open")], "Closed")
+
+
+def test_grouped_pages_budget_includes_gap_labels():
+    import re
+
+    page = [reader.Line(f"Row {i} in section {i // 20}", path=(str(i // 20),), role="row")
+            for i in range(2000)]
+    for numbered in (True, False):
+        text = reader.shorten(page, numbered=numbered)
+        assert len(text) <= reader.FULL
+        assert text.startswith("Row 0 ") and text.endswith(page[-1].text)
+        at = 0
+        for line in text.splitlines():
+            if line.startswith("…"):
+                if numbered:
+                    match = re.fullmatch(r"… lines (\d+)-(\d+) of 2000 not shown", line)
+                    assert int(match[1]) == at + 1
+                    at = int(match[2])
+                else:
+                    at += int(line.split()[1])
+            else:
+                assert line == page[at].text
+                at += 1
+        assert at == len(page)

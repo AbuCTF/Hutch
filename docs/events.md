@@ -305,6 +305,19 @@ Responses exceeding the 30,000-character state budget return
 `error="state_too_large"` with no usable cursor. Use a scoped observation or
 `hutch_do` with `find` for a smaller selection.
 
+## Reading a long page
+
+The default `look` summary budgets 6,000 characters including omitted-line
+markers. This limit applies to the page text alone. Headers, other steps
+and JSON escaping add to the reply size. Use `look 40-200` to read an
+omitted range or `find "Invoice 42"` to search the current page, including
+lines missing from the summary. Search is case insensitive and excerpts
+keep the original spelling.
+
+Line numbers describe one observation. If the list changes, locate the
+record again by its identifier before acting. A change summary counts
+omitted changes separately from the line numbers of the whole page.
+
 ## Lost action replies
 
 A disconnect can occur after a browser has already clicked a button, submitted

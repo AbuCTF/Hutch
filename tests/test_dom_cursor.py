@@ -203,3 +203,23 @@ async def test_batch_cannot_pair_old_address_with_new_tree(tmp_path, repeat):
         await run.page()
         assert run._raw[1] == page.url and "Save" in run._raw[2]
     assert calls == [page, page]
+
+
+@pytest.mark.asyncio
+async def test_fresh_read_does_not_probe_for_reusable_tree(tmp_path):
+    from unittest.mock import AsyncMock, Mock
+
+    from hutch import Session, steps
+
+    s = Session("local", str(tmp_path), capture=False)
+    s._context = object()
+    page = Mock(url="about:blank", frames=[], title=AsyncMock(return_value="Inbox"),
+                is_closed=Mock(return_value=False), evaluate=AsyncMock(return_value=None))
+    s._active_page = s._require_page = lambda: page
+    s._aria = AsyncMock(return_value='- button "Save" [ref=e1]')
+    s._remember_snapshot(page, page.url, "old", 0)
+    s._read_at[page] = [1, 2]
+    for action in ('find "Save"', "look", 'wait "Save" 1'):
+        assert (await steps.run(s, action))["ok"]
+    assert s._aria.await_count == 4  # wait also returns a fresh final view
+    assert all(c.args[0] != steps._unread_js() for c in page.evaluate.await_args_list)

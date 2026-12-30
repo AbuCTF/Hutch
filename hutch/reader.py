@@ -247,30 +247,54 @@ def _size(shown):
 def shorten(page, limit=FULL, numbered=True):
     """The page's lines as text of about ``limit`` chars. The longest runs of like lines (rows, list items, cards)
     lose their middle first, then the middle of the page goes; every gap says which lines it left out, or how many when the lines are not ``numbered`` (a list of changes)."""
+    def gap(start, end):
+        if numbered:
+            return f"… lines {start + 1}-{end} of {len(page)} not shown"
+        return f"… {end - start} more changed lines"
+
+    size = _size(line.text for line in page)
+    if size <= limit:
+        return "\n".join(line.text for line in page)
     keep = [True] * len(page)
-    if _size(line.text for line in page) > limit:
-        runs, start = [], 0
-        for i in range(1, len(page) + 1):
-            if i == len(page) or not _alike(page[i], page[start]):
-                if i - start > sum(_KEEP) + 2:
-                    runs.append((sum(len(line.text) for line in page[start:i]), start, i))
-                start = i
-        for _, a, b in sorted(runs, reverse=True):
-            keep[a + _KEEP[0]:b - _KEEP[1]] = [False] * (b - a - sum(_KEEP))
-            if _size(line.text for line, k in zip(page, keep) if k) <= limit:
-                break
+    runs, start = [], 0
+    for i in range(1, len(page) + 1):
+        if i == len(page) or not _alike(page[i], page[start]):
+            if i - start > sum(_KEEP) + 2:
+                runs.append((sum(len(line.text) for line in page[start:i]), start, i))
+            start = i
+    for _, a, b in sorted(runs, reverse=True):
+        lo, hi = a + _KEEP[0], b - _KEEP[1]
+        saved = _size(page[i].text for i in range(lo, hi)) - len(gap(lo, hi)) - 1
+        if saved <= 0:
+            continue
+        keep[lo:hi] = [False] * (hi - lo)
+        size -= saved
+        if size <= limit:
+            break
+    if size > limit:
+        # Reserve the widest possible central gap. Charge other gaps only
+        # when the next retained line makes them part of the head or tail.
+        budget = limit - len(gap(len(page) - 1 if numbered else 0, len(page))) - 1
         left = [i for i, k in enumerate(keep) if k]
-        if _size(page[i].text for i in left) > limit:
-            size, head = 0, 0
-            while head < len(left) and size + len(page[left[head]].text) < limit * 0.75:
-                size += len(page[left[head]].text) + 1
-                head += 1
-            tail = len(left)
-            while tail > head and size + len(page[left[tail - 1]].text) < limit:
-                tail -= 1
-                size += len(page[left[tail]].text) + 1
-            for i in left[head:tail]:
-                keep[i] = False
+        size, head, tail = 0, 0, len(left)
+        while head < tail:
+            i = left[head]
+            start = left[head - 1] + 1 if head else 0
+            cost = len(page[i].text) + 1 + (len(gap(start, i)) + 1 if start < i else 0)
+            if size + cost > budget * 0.75:
+                break
+            size += cost
+            head += 1
+        while tail > head:
+            i = left[tail - 1]
+            end = left[tail] if tail < len(left) else len(page)
+            cost = len(page[i].text) + 1 + (len(gap(i + 1, end)) + 1 if i + 1 < end else 0)
+            if size + cost > budget:
+                break
+            size += cost
+            tail -= 1
+        for i in left[head:tail]:
+            keep[i] = False
     out, i = [], 0
     while i < len(page):
         if keep[i]:
@@ -281,7 +305,7 @@ def shorten(page, limit=FULL, numbered=True):
         end = i
         while end < len(page) and not keep[end]:
             end += 1
-        out.append(f"… lines {i + 1}-{end} of {len(page)} not shown" if numbered else f"… {end - i} more changed lines")
+        out.append(gap(i, end))
         i = end
     return "\n".join(out)
 
@@ -299,6 +323,12 @@ def between(page, first, last, limit=PART):
         if size > limit:
             return "\n".join(line.text for line in part[:i]) + f"\n… lines {first + i}-{min(last, len(page))} not shown"
     return "\n".join(line.text for line in part)
+
+
+def contains(page, text):
+    """For waits and expectations, a single hit suffices."""
+    wanted = " ".join(text.split()).casefold()
+    return any(wanted in line.text.replace('\\"', '"').casefold() for line in page)
 
 
 def find(page, text, most=FOUND):
@@ -319,7 +349,20 @@ def find(page, text, most=FOUND):
 
 
 def _around(text, wanted):
-    at = text.casefold().find(wanted)
+    plain = text.replace('\\"', '"')
+    folded = plain.casefold()
+    at = folded.find(wanted)
+    if len(plain) != len(text) or len(folded) != len(plain):
+        # Search offsets count unescaped, case-folded characters. Keep the
+        # excerpt in the original spelling, including quotes and refs.
+        offset = 0
+        for i, char in enumerate(text):
+            if char == "\\" and text.startswith('\\"', i):
+                continue
+            offset += len(char.casefold())
+            if offset > at:
+                at = i
+                break
     return "…" + text[max(0, at - 200):at + 300] + "…"
 
 

@@ -537,7 +537,7 @@ class Run:
 
     async def _holds(self, text):
         page = await self.page(fresh=True)
-        return reader.find(page, text, 1)[1] > 0
+        return reader.contains(page, text)
 
     async def resolve(self, target, wait=FIND_WAIT):
         """The node a target means. Waits for one that is not there yet."""
@@ -649,7 +649,7 @@ class Run:
         if step.verb not in _READS and tab is not None:
             with contextlib.suppress(Exception):
                 await tab.evaluate(_arm_js())
-        shown_before = step.expect is not None and self._page is not None and reader.find(self._page, step.expect, 1)[1]
+        shown_before = step.expect is not None and self._page is not None and reader.contains(self._page, step.expect)
         if step.verb not in _READS:
             self.acted = True
         self.s._step = step.index
@@ -1383,7 +1383,8 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None, re
         gone = await session.missing_refs(bare)
         if gone:
             raise StepError(f"{', '.join(gone)} is no longer on the page. Nothing was done; use look or find for new refs.")
-    if steps[0].verb != "open":
+    first = steps[0]
+    if first.verb != "open" and (first.expect is not None or first.verb not in {"look", "find", "news", "wait"}):
         await r.recall()
     frames = {f.url for f in tab.frames} if tab else set()
     try:
