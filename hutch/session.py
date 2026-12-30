@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
+from . import _network_wait
 from . import browser as _browser
 from . import challenge as _challenge
 from . import devtools as _devtools
@@ -4713,38 +4714,23 @@ class Session:
         await page.wait_for_load_state(state, timeout=timeout)
         return await self.page_state()
 
-    @_retry_on_disconnect
     async def wait_for_response(self, url_glob, *, timeout=30000, body=0):
-        """Wait for a response matching ``url_glob``. With ``body`` set, also return up to that many bytes
-        of the (redacted) response body -- for diagnosing a wall, where the submit's response says whether
-        it was a captcha, a score gate or a validation error. ``body=True`` uses an 8 KB bound."""
+        """Wait on this tab for the first matching response. The timeout in milliseconds
+        includes the optional redacted body prefix (True for 8192 bytes). If only the
+        headers arrive, return them with body_error. A timeout of zero disables the timer."""
         page = self._require_page()
-        resp = await page.wait_for_event(
-            "response", predicate=lambda r: fnmatch.fnmatch(r.url, url_glob), timeout=timeout
-        )
-        out = {"url": resp.url, "status": resp.status, "headers": dict(resp.headers)}
-        limit = 8192 if body is True else int(body or 0)
-        if limit > 0:
-            try:
-                raw = await resp.body()
-                out["body"] = self.redact(raw[:limit].decode("utf-8", "replace"))
-                out["body_truncated"] = len(raw) > limit
-            except Exception as exc:
-                out["body_error"] = str(exc)[:200]
+        limit = 8192 if body is True else max(0, int(body or 0))
+        with self._until_disconnect() as lost:
+            out = await _network_wait.wait(page, lost, "response", url_glob, timeout, limit)
+        if "body" in out:
+            out["body"] = self.redact(out["body"])
         return out
 
-    @_retry_on_disconnect
     async def wait_for_request(self, url_glob, *, timeout=30000):
+        """Wait on this tab for a matching request. Timeout in milliseconds, zero disables the timer."""
         page = self._require_page()
-        req = await page.wait_for_event(
-            "request", predicate=lambda r: fnmatch.fnmatch(r.url, url_glob), timeout=timeout
-        )
-        return {
-            "url": req.url,
-            "method": req.method,
-            "headers": dict(req.headers),
-            "post_data": req.post_data,
-        }
+        with self._until_disconnect() as lost:
+            return await _network_wait.wait(page, lost, "request", url_glob, timeout)
 
     async def capture_failure(self, *, limit=4096):
         """A compact, redacted diagnostic for a failed signup step -- enough to tell a captcha from a score

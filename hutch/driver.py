@@ -69,6 +69,11 @@ def name_of(obj):
     return "patchright" if type(obj).__module__.startswith("patchright") else "playwright"
 
 
+def timeout_error(page, message):
+    """Keep the exception class expected by callers when Hutch owns a driver wait."""
+    return importlib.import_module(f"{name_of(page)}.async_api").TimeoutError(message)
+
+
 def main_world(obj):
     """Keyword arguments that make evaluate() run in the page's own world under either driver."""
     return {"isolated_context": False} if name_of(obj) == "patchright" else {}

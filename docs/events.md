@@ -140,7 +140,45 @@ listener for the next event without skipping a neighbor in this dispatch.
 `on_close` reports unexpected browser loss. Use the observation stream
 for deliberate shutdown as well.
 
+## Waiting for one network event
+
+`wait_for_request(url_glob, timeout=30000)` and
+`wait_for_response(url_glob, timeout=30000, body=0)` observe the first
+matching event on the tab selected when the wait starts. Start the
+wait before triggering the request. These methods have no replay.
+A redirect can produce several request and response pairs. A URL
+pattern alone cannot distinguish concurrent saves to the same URL.
+Confirm a write using a receipt tied to the job.
+
+The timeout is in milliseconds. Zero disables the timer. Before a
+match, timeout raises the selected driver's `TimeoutError`. Tab close,
+reported crash or disconnect raises `NotReady` without starting a
+new wait on a replacement. Cancellation removes the waiter's own
+listeners and does not stop the browser's request.
+
+A response includes `url`, `status` and `headers`. For a body prefix set
+`body` to a positive byte count or `True` for 8,192 bytes. The same
+deadline covers headers, transfer and body retrieval. A completed
+read adds redacted `body` and `body_truncated`. The prefix limits the
+returned data. The driver can still read the entire response. A failed
+or interrupted transfer after headers returns the observed metadata
+and `body_error`. Earlier builds could wait indefinitely for the body.
+URLs, headers and request `post_data` can be sensitive. Keep them out
+of agent logs.
+
+For independent high-volume jobs, consider using a fresh tab after a
+completed job and closing the old tab you own. Drivers can retain
+network objects for the lifetime of a tab, even after navigation or
+clearing Hutch's capture log. Keep the original tab if the job has
+unsaved work, pending requests, transfers or uncertain effects.
+
 ## Design references
+
+Consulted 2026-12-30. Playwright Python 1.66.1
+[request lifecycle](https://playwright.dev/python/docs/api/class-request)
+distinguishes headers from transfer completion and redirects.
+[Page requests](https://playwright.dev/python/docs/api/class-page#page-requests)
+describes differences in retention between listeners and the recent list.
 
 Consulted 2026-12-29. [CDP Target, tip of tree](https://chromedevtools.github.io/devtools-protocol/tot/Target/)
 distinguishes targets, attached sessions and crashes. [CDP Page, tip of tree](https://chromedevtools.github.io/devtools-protocol/tot/Page/)
