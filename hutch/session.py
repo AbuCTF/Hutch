@@ -908,6 +908,7 @@ class Session:
         self._leased = {}
         self._file_chooser = None
         self._chooser_event = self._chooser_target = None
+        self._chooser_cleanups = set()
         self._downloads = {}
         self._popup_waiters = {}
         self._disconnect_waiters = set()
@@ -2169,6 +2170,19 @@ class Session:
         if chooser is not None and (page is None or page is chooser.page):
             self._chooser_event["status"] = "expired"
             self._file_chooser = self._chooser_event = self._chooser_target = None
+            self._release_chooser(chooser)
+
+    def _release_chooser(self, chooser):
+        """The driver retains the input handle until navigation unless we release it."""
+        async def dispose():
+            # A navigating frame or a lost browser can already have disposed it.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(chooser.element.dispose(), 1)
+
+        task = asyncio.create_task(dispose())
+        self._chooser_cleanups.add(task)
+        task.add_done_callback(self._chooser_cleanups.discard)
+        return task
 
     def _upload_target(self, page):
         return self.events, self._target_ids.get(page), self._dom_generation.get(page)
@@ -2201,7 +2215,10 @@ class Session:
         except BaseException:
             question["status"] = "uncertain"
             raise
-        question.update(answered=True, status="answered")
+        else:
+            question.update(answered=True, status="answered")
+        finally:
+            await drain(self._release_chooser(chooser))
         return {"files": files if isinstance(files, list) else [files]}
 
     def _secret(self, value, page):
@@ -5900,6 +5917,7 @@ class Session:
         self._release_all()
         try:
             self._stop_watchdog()
+            await drain(*self._chooser_cleanups)
             await self._stop_response_hook()
             await self._drop_cdp()
             if self._browser:
@@ -5944,6 +5962,7 @@ class Session:
     async def _finish(self, keep_browser):
         if self._close_task is None or self._close_task.done():
             if not self._context:
+                await drain(*self._chooser_cleanups)
                 await self._stop_response_hook()
                 return
             self._close_task = asyncio.create_task(self._teardown(keep_browser=keep_browser))

@@ -172,3 +172,85 @@ async def test_direct_file_assignment_rechecks_before_dispatch(tmp_path, change)
     with pytest.raises(RuntimeError):
         await s.set_input_files("input", [])
     page.set_input_files.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["answered", "failed", "cancel", "pause", "new_request", "closed"])
+async def test_one_handle_release_per_retired_file_question(tmp_path, end):
+    s, page = _start(tmp_path)
+    chooser, original = _choose(s, page)
+    released = asyncio.Event()
+    chooser.element.dispose = AsyncMock(side_effect=released.set)
+    if end == "answered":
+        await s.set_files([])
+    elif end == "failed":
+        chooser.set_files.side_effect = RuntimeError("synthetic interruption")
+        with pytest.raises(RuntimeError, match="interruption"):
+            await s.set_files([])
+    elif end == "cancel":
+        entered = asyncio.Event()
+
+        async def sending(files):
+            entered.set()
+            await asyncio.Future()
+
+        chooser.set_files.side_effect = sending
+        task = asyncio.create_task(s.set_files([]))
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif end == "pause":
+        s.pause()
+    elif end == "new_request":
+        second, later = _choose(s, page)
+        second.element.dispose = AsyncMock()
+        await asyncio.sleep(0)
+        assert original["status"] == "expired"
+        assert "status" not in later
+        second.element.dispose.assert_not_awaited()
+        await s.set_files([])
+    else:
+        await asyncio.gather(s.close(), s.close())
+    await asyncio.wait_for(released.wait(), 1)
+    await s.close()
+    assert not s._chooser_cleanups
+    chooser.element.dispose.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_release_error_does_not_reverse_the_driver_result(tmp_path):
+    s, page = _start(tmp_path)
+    chooser, event = _choose(s, page)
+    chooser.element.dispose = AsyncMock(side_effect=RuntimeError("already detached"))
+    assert await s.set_files([]) == {"files": []}
+    assert event["status"] == "answered"
+    chooser.element.dispose.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_does_not_abandon_disposal(tmp_path):
+    s, page = _start(tmp_path)
+    chooser, event = _choose(s, page)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def disposal():
+        entered.set()
+        await release.wait()
+
+    chooser.element.dispose = AsyncMock(side_effect=disposal)
+    answer = asyncio.create_task(s.set_files([]))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert event["status"] == "answered"
+        answer.cancel()
+        await asyncio.sleep(0)
+        answer.cancel()
+        await asyncio.sleep(0)
+        assert not answer.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await answer
+    assert event["status"] == "answered" and not s._chooser_cleanups
+    chooser.element.dispose.assert_awaited_once_with()

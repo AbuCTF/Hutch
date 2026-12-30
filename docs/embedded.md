@@ -148,6 +148,9 @@ changing the tab's frame tree, navigation, a reported crash, tab closure,
 pausing or disconnecting expires a pending request. Check the current tab
 and ask again. An interrupted answer may already have reached the page.
 Check the application before repeating the action.
+Hutch releases the intercepted input handle after answering or expiring
+its question. Use a single owner for an intercepted chooser. Do not keep
+the driver's input handle for use after Hutch retires the question.
 
 For a button that opens a chooser, the `upload` step accepts exactly one
 new chooser observation on its own tab within three seconds of the click
