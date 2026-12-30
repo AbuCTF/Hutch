@@ -66,9 +66,8 @@ def interactive(snapshot):
     return "\n".join(out)
 
 
-def line_patch(old, new, cursor):
-    """Replace one contiguous range of LF-separated lines, only if smaller than the full tree."""
-    before, after = old.split("\n"), new.split("\n")
+def _bounds(before, after):
+    """Keep identical ends aligned even when a list repeats the same text."""
     limit = min(len(before), len(after))
     start = 0
     while start < limit and before[start] == after[start]:
@@ -76,10 +75,16 @@ def line_patch(old, new, cursor):
     tail = 0
     while tail < limit - start and before[-1 - tail] == after[-1 - tail]:
         tail += 1
-    if not (start or tail):
+    return start, len(before) - tail, len(after) - tail
+
+
+def line_patch(old, new, cursor):
+    """Replace one contiguous range of LF-separated lines, only if smaller than the full tree."""
+    before, after = old.split("\n"), new.split("\n")
+    start, stop, end = _bounds(before, after)
+    if not start and end == len(after):
         return None
-    patch = {"base_cursor": cursor, "start": start, "delete": len(before) - start - tail,
-             "insert": after[start:len(after) - tail]}
+    patch = {"base_cursor": cursor, "start": start, "delete": stop - start, "insert": after[start:end]}
 
     def size(fields):
         return len(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -92,6 +97,29 @@ def line_patch(old, new, cursor):
     return None
 
 
+def _edits(a, b):
+    first, stop, end = _bounds(a, b)
+    if stop == end:
+        # With no lines moving between changed positions, compare in place.
+        # Repeated unchanged labels are poor anchors for SequenceMatcher.
+        span = range(first, stop)
+        gone = {a[i] for i in span if a[i] != b[i]}
+        if gone.isdisjoint(b[i] for i in span if a[i] != b[i]):
+            start = first
+            for i in span:
+                if a[i] == b[i]:
+                    if start < i:
+                        yield start, i, start, i
+                    start = i + 1
+            if start < stop:
+                yield start, stop, start, stop
+            return
+    matcher = difflib.SequenceMatcher(None, a[first:stop], b[first:end], autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal":
+            yield first + i1, first + i2, first + j1, first + j2
+
+
 def diff(old, new):
     """Changed lines between two snapshots of the same page; '' when nothing changed."""
     if old == new:
@@ -100,11 +128,9 @@ def diff(old, new):
     b = [_NOISE.sub("", l) for l in new.splitlines()]
     if a == b:
         return ""
-    out = []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        if tag == "equal":
-            continue
-        parent = _parent(b, j1) if j1 < len(b) else None
+    out, parents = [], {}
+    for i1, i2, j1, j2 in _edits(a, b):
+        parent = _parent(b, j1, parents) if j1 < len(b) else None
         if parent is not None and (not out or out[-1] != "  " + _bare(b[parent])):
             out.append("  " + _bare(b[parent]))
         out.extend("- " + _bare(l) for l in a[i1:i2])
@@ -117,13 +143,18 @@ def _bare(line):
     return line[2:] if line.startswith("- ") else line
 
 
-def _parent(lines, j):
+def _parent(lines, j, parents):
+    # Changes arrive in order. At the same depth we only need to check
+    # for a newer parent since the previous change.
     depth = len(lines[j]) - len(lines[j].lstrip())
-    for k in range(j - 1, -1, -1):
+    previous, parent = parents.get(depth, (-1, None))
+    for k in range(j - 1, previous, -1):
         d = len(lines[k]) - len(lines[k].lstrip())
         if d < depth and _REF.search(lines[k]):
-            return k
-    return None
+            parent = k
+            break
+    parents[depth] = j, parent
+    return parent
 
 
 def boxes(snapshot):

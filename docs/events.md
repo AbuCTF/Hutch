@@ -333,6 +333,18 @@ For MCP, use `hutch_call` with `command="page_state"` and
 
 ### Optional line edits
 
+The `changes` summary aligns unchanged list ends before looking for
+edits. When identical status labels repeat, changing one row should
+show the old and new status, without reporting unchanged rows as moves.
+The summary still ignores focus and box changes. It is a reading aid.
+Use the full tree or a validated patch to reconstruct state.
+
+Run `python -m bench.dom_diff` to measure summary bytes and process CPU
+time on synthetic repeated lists and links. It omits driver time. The
+fast path handles independent replacements. Reordered lines can still
+require [Python's sequence alignment](https://docs.python.org/3.14/library/difflib.html#difflib.SequenceMatcher),
+which has a quadratic worst case (reviewed 2026-12-30).
+
 For a long tree with a small change, pass `dom_patch=True` **and** a
 `dom_cursor`. With a valid base, Hutch can return one lossless edit when
 it is smaller than the full tree in compact UTF-8 JSON. This saves response
