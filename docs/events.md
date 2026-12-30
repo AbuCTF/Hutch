@@ -404,6 +404,19 @@ browser check alone says nothing about the health of an individual renderer.
 
 ## Pool lifecycle
 
+Give each session **one writer at a time**. Steps within one `do()` run
+in order, but concurrent calls can interleave. For example, one job can
+edit a field while another waits for a preview button. Both calls can
+finish successfully while the preview contains the second job's text.
+Checking the button's identity does not verify the form's contents.
+
+For independent jobs use separate sessions. If callers must share a
+session, use one queue or an application lock per session covering the
+entire sequence from reading through acting and verifying the result.
+Keep event readers and approval replies able to run while a job waits.
+After an interruption, reconcile any uncertain effects before admitting
+the next writer. See [lost action replies](#lost-action-replies).
+
 Use one owner for the lifetime of a pool and run concurrent jobs within that
 lifetime. On one event loop, simultaneous `await pool.start()` calls share
 startup and return after profile discovery. The first jobs using the same
