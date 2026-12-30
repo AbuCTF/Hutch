@@ -105,6 +105,19 @@ tabs. If the selected tab changes between closes it stops with
 `NotReady` and earlier closes still count. Inspect the remaining tabs
 before resuming. A failed close alone never releases a live tab.
 
+An indexed switch reserves the tab, asks Chrome to activate it once and
+waits up to `nav_timeout` milliseconds for activation. Hutch updates its
+selection and order only after it can still confirm the target, document,
+ownership and connection. A second switch during activation raises
+`NotReady`. If activation fails or the call is cancelled during that wait,
+Hutch releases its temporary reservation. An existing claim survives a
+failed switch while the tab and connection remain live.
+
+Chrome can still bring a tab to the front after cancellation. Once
+activation succeeds, failure or cancellation while reading the new view
+leaves the selection in place. Check `pages()` and `await session.target_id()`
+before continuing. Never infer selection from which window is visible.
+
 `await session.new_page()` waits for Chrome to create the tab and for
 Hutch to identify its target within the session's `nav_timeout` budget
 (milliseconds). A timeout, a lost connection during selection, a closed

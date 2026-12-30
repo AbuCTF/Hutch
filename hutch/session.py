@@ -897,6 +897,7 @@ class Session:
         self._load_rule = None    # (callback, frames) of hold_loads
         self._write_rule = None   # (callback, what goes without a question) of hold_writes
         self._batch_active = False
+        self._switching = False
         self._approval_task = None
         self._step = None         # the number of the step of do() that is being carried out
         self._load_hold = None
@@ -2477,7 +2478,7 @@ class Session:
         tid = self._target_ids.get(page) if page is not None and not page.is_closed() else None
         return bool(tid) and tid not in self._leased and self._holder(tid) not in (None, "me")
 
-    def _lease(self, page):
+    def _lease(self, page, *, selecting=False):
         """Take the tab unless another agent holds it. In a browser this session started, what it drives is its own;
         in a person's browser their tabs are read without a lease."""
         tid = self._target_ids.get(page)
@@ -2490,7 +2491,9 @@ class Session:
             return False  # another agent's tab opened it, or it may be the one such an agent is opening right now
         if tid is None:
             return True
-        if not self._is_agent_page(page):
+        # An explicit switch reserves the tab before activation. Install
+        # its agent listeners only once activation actually succeeds.
+        if not selecting and not self._is_agent_page(page):
             if not self._owned:
                 return True
             self._claim(page)
@@ -4932,20 +4935,76 @@ class Session:
             if not pending and self._popup_waiters.get(page) is pending:
                 self._popup_waiters.pop(page)
 
-    async def switch_page(self, index):
+    async def _activate_tab(self, index):
         self._require_active()
         self._require_connected()
+        if self._switching:
+            raise NotReady("another tab switch is in progress. Check the open tabs when it finishes.")
         target = self._indexed_tab(index)
         tid = self._target_ids.get(target)
-        holder = self._holder(tid) if tid else None
+        if not tid:
+            raise NotReady("the tab has no confirmed target id. Refresh pages().")
+        holder = self._holder(tid)
         if holder and holder != "me":
-            raise RuntimeError(f"tab {index} is held by agent {holder['session']} (pid {holder['pid']})")
+            raise NotReady(f"tab {index} is held by agent {holder['session']} (pid {holder['pid']})")
+        context, stream, focus = self._context, self.events, self._focus
+        url, generation = target.url, self._dom_generation.get(target)
+        prior = self._leased.get(tid) is target
+        if not self._lease(target, selecting=True):
+            raise NotReady("cannot confirm tab ownership. Refresh pages().")
+
+        def check():
+            self._require_active()
+            if (self._context is not context or self.events is not stream or stream.terminal or self._closing
+                    or self._focus is not focus or target.is_closed() or target not in self._pages
+                    or self._target_ids.get(target) != tid or self._leased.get(tid) is not target
+                    or target.url != url or self._dom_generation.get(target) is not generation
+                    or self._holder(tid) != "me"):
+                raise NotReady("the tab or connection changed during activation. Refresh pages().")
+
+        async def activate():
+            check()
+            await target.bring_to_front()
+
+        self._switching = True
+        try:
+            with self._until_disconnect() as lost:
+                pending = asyncio.create_task(activate())
+                try:
+                    done, _ = await asyncio.wait({pending, lost}, timeout=self.nav_timeout / 1000,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if lost.done() or not done:
+                        raise NotReady("tab activation was interrupted or timed out. Refresh pages().")
+                    pending.result()
+                except _driver.ERRORS:
+                    raise NotReady("could not confirm tab activation. Refresh pages().") from None
+                finally:
+                    await cancel_and_drain(pending)
+                check()
+        except BaseException:
+            selected_elsewhere = self._focus is target and focus is not target
+            if not prior and not selected_elsewhere and self._leased.get(tid) is target:
+                self._release(tid)
+            raise
+        finally:
+            self._switching = False
+        self._take(target)
         self._pages.remove(target)
         self._pages.append(target)
         self._focus = target
-        self._take(target)
-        await target.bring_to_front()
-        return await self.page_state()
+        return target
+
+    async def switch_page(self, index):
+        """Select a confirmed tab and return its view. Refresh pages after an interrupted switch."""
+        target = await self._activate_tab(index)
+        context, stream, tid = self._context, self.events, self._target_ids[target]
+        result = await self.page_state()
+        self._require_active()
+        if (self._context is not context or self.events is not stream or stream.terminal or self._closing
+                or self._focus is not target or target.is_closed() or self._target_ids.get(target) != tid
+                or self._leased.get(tid) is not target):
+            raise NotReady("the tab or connection changed while reading the selected tab. Refresh pages().")
+        return result
 
     async def pages(self):
         if not self._context:
