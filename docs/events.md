@@ -404,11 +404,19 @@ browser check alone says nothing about the health of an individual renderer.
 
 ## Pool lifecycle
 
-Give each session **one writer at a time**. Steps within one `do()` run
-in order, but concurrent calls can interleave. For example, one job can
-edit a field while another waits for a preview button. Both calls can
-finish successfully while the preview contains the second job's text.
-Checking the button's identity does not verify the form's contents.
+Give each session **one writer at a time**. An overlapping `Session.do()`
+on the same Python object raises `hutch.errors.NotReady` before dispatch,
+including during approval callbacks, cancellation cleanup and disconnect
+recovery. This applies to read-only batches too, since they share batch
+state. No rejected steps are queued. Wait for the owner to finish and
+inspect current state before deciding what to run. An approval callback
+can read `session.observations()` without starting a nested batch.
+
+Earlier builds allowed two batches to interleave and both report success
+while previewing the wrong field value. Callers that intentionally ran
+overlapping batches should serialize them or use separate sessions.
+This guard does not cover direct input methods, other connections to the
+same browser, or gaps between batches.
 
 For independent jobs use separate sessions. If callers must share a
 session, use one queue or an application lock per session covering the

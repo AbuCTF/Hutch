@@ -764,6 +764,20 @@ def _retry_on_disconnect(method=None, *, fallback=_SENTINEL, retry=True):
     return decorator
 
 
+def _one_batch(fn):
+    """Reserve this session through cleanup and recovery. Never queue stale input."""
+    @functools.wraps(fn)
+    async def wrapper(self, *args, **kwargs):
+        if self._batch_active:
+            raise NotReady("another batch is active. This batch did not start. Check the page after the first batch ends.")
+        self._batch_active = True
+        try:
+            return await fn(self, *args, **kwargs)
+        finally:
+            self._batch_active = False
+    return wrapper
+
+
 def _takes_its_loads(fn):
     """A step that is stopped takes the loads it caused with it, also when that happens between its press and its wait."""
     @functools.wraps(fn)
@@ -868,6 +882,7 @@ class Session:
         self._seen = weakref.WeakKeyDictionary()
         self._load_rule = None    # (callback, frames) of hold_loads
         self._write_rule = None   # (callback, what goes without a question) of hold_writes
+        self._batch_active = False
         self._step = None         # the number of the step of do() that is being carried out
         self._load_hold = None
         self._unheld = False      # the hold broke: nothing may load until it is back
@@ -2840,13 +2855,15 @@ class Session:
         return await self._effect_result(
             before, timeout=limit, timeout_note=explicit_idle)
 
+    @_one_batch
     @_retry_on_disconnect(retry=False)
     async def do(self, steps, *, before=None, raw=False, retype=True, limit=None, report=False, on_clipboard_shortcut=None):
         """Run steps written one a line (click "Save" => "Saved") and return how far they got and what changed.
         See hutch/steps.py for the language, and its Run.ask for ``before``, which is awaited right before every step
         that acts and may refuse it. ``raw`` and ``retype`` are fill's, for the ``type`` steps. ``limit`` is how many
         seconds the steps share. Set report=True for per-step status, target IDs and observation cursors.
-        A sync or async on_clipboard_shortcut(index, operation) runs after copy/cut key dispatch."""
+        A sync or async on_clipboard_shortcut(index, operation) runs after copy/cut key dispatch.
+        An overlapping do() on this Session raises NotReady before any step runs."""
         with self._with_its_loads():
             return await _steps.run(self, steps, before=before, raw=raw, retype=retype, limit=limit, report=report,
                                     on_clipboard_shortcut=on_clipboard_shortcut)
