@@ -241,6 +241,34 @@ or resource measurements. The normal-job latency distribution excludes
 the interrupted job. File descriptor deltas are null without procfs.
 This tests a scripted local workflow, with no model or external site.
 
+For a longer mixed workload, run each driver separately in the same
+disposable environment. Select the short pilot first.
+
+```sh
+python -m pytest -qs tests/bench_workday.py -k pilot
+python -m pytest -qs tests/bench_workday.py -k 'long and playwright'
+python -m pytest -qs tests/bench_workday.py -k 'long and patchright'
+```
+
+Each long run processes 1,251 records. It searches a changing list, opens
+an editor, enters Unicode text, selects a team, checks a required field,
+previews, submits and returns to the queue. Editors rotate between ordinary
+HTML, nested frames, open shadow DOM and a simulated host review. Record 625
+(zero-based) interrupts a nested submission after the server records it.
+The client reconciles the saved values and restarts with the next record.
+
+The 1,250 uninterrupted batches contribute 10,000 input steps and 2,500
+waits. One recovery navigation brings the total to 12,501 confirmed steps.
+The server ledger must match all 1,251 records in order after every job.
+The pilot uses nine records with the interruption at index five.
+The run checks event waiters, child exit signals and leftover asyncio tasks.
+It prints JSON samples every 25 jobs and a final summary with median and
+95th percentile normal-job time, recovery time and encoded reply sizes.
+`model_bytes` measures `batch_text(result, max_chars=1024)` in UTF-8.
+On Linux, RSS and file descriptors refer to the Python runner only.
+Allow hours on a busy host. A local scripted workload cannot establish
+reliability on other sites or with a model in the loop.
+
 Each boundary contains `stream_id`, `cursor` and the nullable `target_id` of
 the tab Hutch would show at that point. Observation does not claim a tab lease.
 A changed target can reflect an intentional tab switch, a popup or loss of the
