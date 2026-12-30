@@ -144,6 +144,23 @@ exception, cancellation or lost response can leave the caller with no report.
 Cancellation propagates. It cannot recall input already delivered to a browser.
 Never automatically replay a batch on disconnect.
 
+### Resuming a queue
+
+For a long workflow, keep a checkpoint per record in the consuming
+application. Save its stable business ID and intended outcome before
+submitting. After a timeout, lost reply or cancellation, open the
+application's queue or receipt view in a fresh session. Check the ID and
+saved values against that checkpoint. Advance past a confirmed write. If
+the result is ambiguous, stop for reconciliation. Neither a changed URL
+nor the number of completed steps proves that the server saved a record.
+
+The loopback fixture in `tests/test_long_task.py` exercises both drivers,
+including a POST followed by a redirect. Its server counts every submission,
+even duplicates. One run misses a confirmation and another cancels after
+the server has recorded a write but before it returns a response. Both
+restart the browser and resume through the queue. The application owns
+this recovery logic. Hutch never guesses whether a write is safe to repeat.
+
 Each boundary contains `stream_id`, `cursor` and the nullable `target_id` of
 the tab Hutch would show at that point. Observation does not claim a tab lease.
 A changed target can reflect an intentional tab switch, a popup or loss of the
