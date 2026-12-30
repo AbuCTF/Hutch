@@ -141,8 +141,22 @@ finish saving before closing. The original session.events and expect_download AP
 Canceling the wait removes that waiter without canceling a transfer. Timeout returns an empty list.
 Neither target closure nor navigation is a terminal transfer notification.
 
-Chooser events are session-wide. Wait before answering. set_files consumes the pending chooser;
-an empty list clears the selection. Serialize choosers and abandon the operation after tab loss.
+Chooser events are session-wide. Serialize choosers. `set_files(files)`
+consumes the latest question from the selected agent tab before sending
+the answer. An empty list clears the selection. Replacing the question,
+changing the tab's frame tree, navigation, a reported crash, tab closure,
+pausing or disconnecting expires a pending request. Check the current tab
+and ask again. An interrupted answer may already have reached the page.
+Check the application before repeating the action.
+
+For a button that opens a chooser, the `upload` step accepts exactly one
+new chooser observation on its own tab within three seconds of the click
+returning. A replay gap, a competing question or a changed target stops
+the step. A click can already have had an effect. A page can also open a
+chooser independently, so prefer addressing a specific file input when
+possible. The approval callback still sees the proposed paths. The error
+summary omits the upload command's path arguments.
+
 Navigation completion does not imply the last WebSocket frame arrived. websocket_log is a separate
 bounded connection snapshot, with per-connection frame order and an optional close timestamp.
 There is no total ordering across that snapshot, navigation and the event log. Use an application

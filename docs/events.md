@@ -106,6 +106,13 @@ alone. Within a ten-second budget `use_tab` also gives an attached tab
 time to reach DOMContentLoaded. This last wait is best effort. Check
 for the control or application state you need before taking action.
 
+An immutable `filechooser` observation records interception only. The
+original mutable event row in `session.events` can later show `status`
+as `expired`, `answering`, `answered` or `uncertain`. Successful answers
+also keep the legacy `answered=True` flag. A reply updates its original
+row even if another chooser has since opened. These updates add no
+observation and do not confirm a server received a file.
+
 The capture log in `session.context` has a separate cursor. Its `clear()`
 method drops retained records, pending request and timing pairs, body
 accounting and the network activity timestamp. It preserves the cursor and

@@ -907,6 +907,7 @@ class Session:
         self._opening_count = 0
         self._leased = {}
         self._file_chooser = None
+        self._chooser_event = self._chooser_target = None
         self._downloads = {}
         self._popup_waiters = {}
         self._disconnect_waiters = set()
@@ -1336,6 +1337,7 @@ class Session:
         page.on("popup", listen(lambda popup: self._follow_popup(page, popup)))
 
         def crashed(p):
+            self._expire_file_chooser(p)
             self._notify_popup(p, None)
             stream.emit("crash", tab=self._tab(p), url=p.url, target_id=self._target_ids.get(p))
 
@@ -1366,6 +1368,7 @@ class Session:
                 self.events._record(kind, target_id=self._target_ids.get(page), tab=self._tab(page), state=state)
 
         def changed(kind, state=None):
+            self._expire_file_chooser(page)
             self._dom_cursors.pop(page, None)
             self._dom_generation[page] = object()
             record(kind, state)
@@ -1710,6 +1713,7 @@ class Session:
                     os.remove(os.path.join(self._opened_dir(), tid))
 
     def _on_page_closed(self, page):
+        self._expire_file_chooser(page)
         self._notify_popup(page, None)
         if self._target_jobs.pop(page, None) is None:
             return
@@ -2151,19 +2155,53 @@ class Session:
 
     def _on_file_chooser(self, chooser):
         page = chooser.page
-        if page.context is not self._context or self.events.terminal:
+        if (page.context is not self._context or self.events.terminal or page.is_closed()
+                or self.state == SessionState.PAUSED):
             return
+        self._expire_file_chooser()
         self._file_chooser = chooser
+        self._chooser_target = self._upload_target(page)
         self._chooser_event = self.events.emit("filechooser", tab=self._tab(page), url=page.url,
                                                target_id=self._target_ids.get(page), multiple=chooser.is_multiple())
 
+    def _expire_file_chooser(self, page=None):
+        chooser = self._file_chooser
+        if chooser is not None and (page is None or page is chooser.page):
+            self._chooser_event["status"] = "expired"
+            self._file_chooser = self._chooser_event = self._chooser_target = None
+
+    def _upload_target(self, page):
+        return self.events, self._target_ids.get(page), self._dom_generation.get(page)
+
+    def _check_upload(self, page, target):
+        self._require_active()
+        stream, identity, generation = target
+        if (stream is not self.events or stream.terminal or page.is_closed() or page.context is not self._context
+                or self._shown_page() is not page or self._dom_generation.get(page) is not generation
+                or (identity is not None and self._target_ids.get(page) != identity)):
+            raise NotReady("the upload target changed. Check the tab and choose the file again.")
+        self._guard_action_host(page)
+
     async def set_files(self, files):
         """Answer the file chooser an agent tab opened (see the 'filechooser' event)."""
-        chooser, self._file_chooser = self._file_chooser, None
+        chooser, question = self._file_chooser, self._chooser_event
         if chooser is None:
-            raise RuntimeError("no file chooser is open")
-        await chooser.set_files(files)
-        self._chooser_event["answered"] = True
+            raise NotReady("no file chooser is open")
+        try:
+            self._check_upload(chooser.page, self._chooser_target)
+        except RuntimeError:
+            self._expire_file_chooser()
+            raise
+        # Another question may arrive before the driver returns. Reserve and
+        # update only this one, even on cancellation or an interrupted reply.
+        self._file_chooser = self._chooser_event = self._chooser_target = None
+        question["status"] = "answering"
+        try:
+            await chooser.set_files(files)
+        except BaseException:
+            question["status"] = "uncertain"
+            raise
+        question.update(answered=True, status="answered")
         return {"files": files if isinstance(files, list) else [files]}
 
     def _secret(self, value, page):
@@ -4259,8 +4297,11 @@ class Session:
     @_takes_its_loads
     async def set_input_files(self, selector, files):
         page = self._require_page()
+        self._guard_action_host(page)
+        target = self._upload_target(page)
         before = await self._effect_start("set_input_files", page, selector)
-        await page.set_input_files(self._at(selector), files)
+        self._check_upload(page, target)
+        await page.set_input_files(self._at(selector, page), files)
         return await self._effect_result(before)
 
     @_retry_on_disconnect(retry=False)
@@ -5203,6 +5244,7 @@ class Session:
         self._pause(reason)
 
     def _pause(self, reason):
+        self._expire_file_chooser()
         self.state = SessionState.PAUSED
         self.pause_reason = reason
         # Capture this pause even when an on_pause callback resumes and pauses again.
@@ -5908,6 +5950,7 @@ class Session:
         await asyncio.shield(self._close_task)
 
     def _end_stream(self, reason):
+        self._expire_file_chooser()
         self.events.finish(reason)
         for lost in self._disconnect_waiters:
             if not lost.done():

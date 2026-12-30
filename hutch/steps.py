@@ -1206,20 +1206,28 @@ class Run:
     async def _upload(self, step):
         missing = [path for path in step.args if not os.path.isfile(path)]
         if missing:
-            raise StepError(f"there is no file {missing[0]}")
+            raise StepError("there is no file at the selected path")
         tab = self.s._require_page()
+        target = self.s._upload_target(tab)
         ref = await self._ref(step)
-        if (await self.s._on(tab, self.s._at(ref), _KIND_JS))["type"] == "file":
-            await tab.set_input_files(self.s._at(ref), step.args, timeout=5000)
+        selector = self.s._at(ref, tab)
+        kind = await self.s._on(tab, selector, _KIND_JS)
+        self.s._check_upload(tab, target)
+        if kind["type"] == "file":
+            await tab.set_input_files(selector, step.args, timeout=5000)
             return _CLICKED
         self.s._claim(tab)  # its file chooser comes to us and opens no window
-        self.s._file_chooser = None
+        stream = self.s.events
+        cursor = stream.last
         await self.s._click(tab, ref)
-        deadline = self.now() + 3
-        while self.s._file_chooser is None:
-            if self.now() > deadline:
-                raise StepError("clicking it asked for no file")
-            await asyncio.sleep(0.03)
+        requests = await stream.read(after=cursor, types=["filechooser"], timeout=3)
+        if not requests.items and not requests.missed and not requests.terminal:
+            raise StepError("clicking it asked for no file")
+        chooser = self.s._file_chooser
+        if (stream is not self.s.events or requests.missed or requests.terminal or len(requests.items) != 1
+                or chooser is None or chooser.page is not tab):
+            raise StepError("the file chooser changed. Check the tab and request before trying again.")
+        self.s._check_upload(tab, target)
         await self.s.set_files(step.args)
         return _CLICKED
 
@@ -1438,7 +1446,8 @@ async def _steps(session, r, steps, limit, report=None):
                 if isinstance(exc, _ClipboardCallbackError):
                     reason = "clipboard_callback"
                 record("uncertain", "browser_closed" if closed_browser else reason)
-                error = f"{step.where()} ({step.told()['line'][:120]}) stopped: {why}"
+                line = "upload" if step.verb == "upload" else step.told()["line"][:120]
+                error = f"{step.where()} ({line}) stopped: {why}"
             break
         done += 1
         refused = [e for e in session.events.since(seq, {"dialog"})
