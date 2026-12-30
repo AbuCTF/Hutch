@@ -19,6 +19,8 @@ import os
 import sys
 import time
 
+from ._tasks import cancel_and_drain, drain
+
 log = logging.getLogger("hutch.daemon")
 
 IDLE_REAP = 900.0          # drop a Session 15 min after its last call
@@ -30,6 +32,7 @@ _START_TIMEOUT = 8.0
 # view or image can be substantially larger than the command that produced it.
 _REQUEST_LIMIT = 64 * 1024
 _REPLY_LIMIT = 8 * 1024 * 1024
+_FRAME_TIMEOUT = 10.0
 OUTCOME_UNKNOWN = ("daemon_outcome_unknown: the command may have run. "
                    "Check the page and any receipt before retrying.")
 
@@ -167,6 +170,37 @@ class _Lock:
             os.remove(self.path)
 
 
+async def _read_request(reader):
+    """Read one complete frame, leaving the actual command outside the transfer timeout."""
+    try:
+        line = await asyncio.wait_for(reader.readuntil(b"\n"), _FRAME_TIMEOUT)
+        request = json.loads(line)
+        if isinstance(request, dict):
+            return request, None
+    except asyncio.IncompleteReadError as exc:
+        if not exc.partial:
+            return None, None  # disconnected without sending anything
+    except asyncio.TimeoutError:
+        return None, "daemon_request_timeout: command not run. Send one complete request."
+    except asyncio.LimitOverrunError:
+        return None, "daemon_request_too_large: command not run. Reduce the request to 64 KiB."
+    except (ValueError, RecursionError):
+        pass
+    return None, "daemon_request_invalid: command not run. Send a complete JSON object."
+
+
+def _reply(response):
+    try:
+        payload = json.dumps(response, default=str).encode()
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        payload = json.dumps({"ok": False, "error": "daemon_reply_invalid: the command returned a result that "
+                              "could not be encoded. Check its effects before retrying."}).encode()
+    if len(payload) > _REPLY_LIMIT:
+        payload = json.dumps({"ok": False, "error": "daemon_reply_too_large: the command returned more than "
+                              "8 MiB. Check its effects before retrying."}).encode()
+    return payload + b"\n"
+
+
 async def serve(base_dir=None):
     """Run the daemon: own a Pool, serve calls on the unix socket until shutdown. Refuses to start if another
     live daemon already owns this base_dir (logs the holder pid). The socket is 0600 in the runtime dir."""
@@ -184,41 +218,66 @@ async def serve(base_dir=None):
     await pool.start()
     last_call = {}      # session -> monotonic time of its last call
     keepalive = {}      # session -> seconds this session may stay idle (<= KEEPALIVE_CAP)
+    handlers = set()
+    stopping = False
 
     async def handle(reader, writer):
+        task = asyncio.current_task()
+        handlers.add(task)
         try:
-            line = await reader.readline()
-            if not line:
+            if stopping:
                 return
-            req = json.loads(line)
-            resp = await _dispatch(pool, req, last_call, keepalive)
-        except Exception as exc:  # never let one bad request kill the daemon
-            resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        with contextlib.suppress(Exception):
-            writer.write((json.dumps(resp, default=str) + "\n").encode())
-            await writer.drain()
-        with contextlib.suppress(Exception):
+            req, error = await _read_request(reader)
+            if stopping or (req is None and not error):
+                return
+            if error:
+                resp = {"ok": False, "error": error}
+            else:
+                try:
+                    resp = await _dispatch(pool, req, last_call, keepalive)
+                except Exception as exc:
+                    resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            writer.write(_reply(resp))
+            await asyncio.wait_for(writer.drain(), _FRAME_TIMEOUT)
             writer.close()
+            await asyncio.wait_for(writer.wait_closed(), _FRAME_TIMEOUT)
+        except (OSError, asyncio.TimeoutError):
+            writer.transport.abort()
+        finally:
+            handlers.discard(task)
+            if stopping:
+                # close() can wait indefinitely for a stalled reader to
+                # consume buffered output, blocking server.wait_closed().
+                writer.transport.abort()
+            else:
+                writer.close()
 
-    server = await asyncio.start_unix_server(handle, path=path)
+    server = await asyncio.start_unix_server(handle, path=path, limit=_REQUEST_LIMIT)
     with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
     reaper = asyncio.ensure_future(_reap_loop(pool, last_call, keepalive))
     log.info("hutch daemon up on %s (base_dir %s)", path, base_dir or ".")
-    try:
-        await server.serve_forever()
-    except asyncio.CancelledError:
-        pass  # a stop signal (SIGTERM, or a cancelled task) -- fall through and clean up
-    finally:
-        server.close()
+
+    async def shutdown():
+        await cancel_and_drain(reaper, *handlers)
         with contextlib.suppress(Exception):
             await server.wait_closed()
-        reaper.cancel()
         with contextlib.suppress(Exception):
             await pool.stop(keep_windows=True)   # leave the warm browsers running
-        lock.release()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
+        lock.release()
+
+    try:
+        # start_unix_server is already accepting calls. Closing a listener
+        # alone can leave wait_closed waiting on an idle connected client.
+        await asyncio.Future()
+    except asyncio.CancelledError:
+        stopping = True
+        server.close()
+        cleanup = asyncio.create_task(shutdown())
+        await drain(cleanup)
+        cleanup.result()
 
 
 async def _dispatch(pool, req, last_call, keepalive):

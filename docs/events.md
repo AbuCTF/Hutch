@@ -723,9 +723,16 @@ per connection. The client counts encoded bytes before the newline.
 
 | Client result | Meaning and next step |
 |---|---|
-| `daemon_request_invalid` or `daemon_request_too_large` | The client did not send the command. Use JSON arguments and keep the complete request within 64 KiB. |
+| `daemon_request_invalid` or `daemon_request_too_large` | Rejected before dispatch. Use JSON arguments and keep the complete request within 64 KiB. |
 | `daemon_outcome_unknown` | The connection failed after a write attempt or no complete valid reply within 8 MiB arrived. Reconcile the page and any external receipt before deciding whether to retry. |
+| `daemon_request_timeout` | The daemon did not receive a full request in 10 seconds. It did not start that command. Check the local connection. |
+| `daemon_reply_too_large` or `daemon_reply_invalid` | The command handler returned but its result exceeded 8 MiB or could not be encoded. Check the actual effects. A smaller read can help. |
 | A complete result | Inspect the command's own status. A delivered batch can still have partially completed. |
+
+The daemon dispatches only complete JSON objects. Request transfer and
+reply drain each have a 10-second timeout. These limits do not run while
+the command executes. Shutdown stops accepting clients and cancels
+pending handlers before the pool stops. An unread reply may be discarded.
 
 Cancelling the client stops its wait. The daemon may already be executing
 the command. Never assume that closing a socket undoes a click. Upgrade
