@@ -426,3 +426,11 @@ caller is cancelled, await stop again before cleaning up the root. Shutdown
 can take as long as the outstanding launches and browser closes. If cleanup
 fails, retain the root and check browser ownership before removing anything.
 A stopped pool can be started again. Its profiles survive a restart.
+
+For an owned private POSIX browser, after sending the close command Hutch
+waits up to 15 seconds for the process collector to confirm exit. If the
+collector cannot wait, Hutch falls back to the usual browser status check.
+A timeout logs an unconfirmed exit. In particular, a terminal event closes
+the observation stream and does not prove process exit. Check
+`session.running` after shutdown before disposing of the application-owned
+root. An attached browser remains under its original owner's control.

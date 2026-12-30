@@ -906,6 +906,7 @@ class Session:
         self._closing = False
         self._close_task = None
         self._pid = None
+        self._child_exit = None
         self._playwright = None
         self._focus = None
         self._follow_new_tab_until = 0.0
@@ -1135,6 +1136,7 @@ class Session:
         if owned:  # nobody else is in yet: the start of a browser is one program's at a time
             self._mine.update(self._context.pages)
         self._pid = info.get("pid")
+        self._child_exit = info.get("child_exit") if owned else None
         if info.get("headless") is not None:
             self.headless = info["headless"]
         if self.events.terminal is not None:
@@ -5559,6 +5561,16 @@ class Session:
             await cdp.send("Browser.close")
         except Exception:
             pass
+        if self._child_exit is not None:
+            # A zombie can already look absent to a PID probe. Wait for our
+            # exact child without polling or allocating a second wait thread.
+            exited = asyncio.wrap_future(self._child_exit)
+            await asyncio.wait({exited}, timeout=15.0)
+            if not exited.done():
+                _log.warning("private browser exit unconfirmed after 15 seconds")
+                return
+            if exited.result():
+                return
         await _browser.wait_closed(self.profile_dir, self._pid, linger=15.0 if self._relay else 3.0)
 
     async def _teardown(self, *, keep_browser=False, clear_capture=True):
@@ -5582,6 +5594,7 @@ class Session:
                     pass
             self._context = None
             self._browser = None
+            self._child_exit = None
             self._focus = None
             self._pages = []
             self._popup_pages = []

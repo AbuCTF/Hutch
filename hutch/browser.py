@@ -15,6 +15,7 @@ import time
 import urllib.parse
 import urllib.request
 import warnings
+from concurrent.futures import Future
 
 from . import pipe as _pipe
 
@@ -714,6 +715,16 @@ def refuse_external_extensions(user_data_dir):
                        lambda refused: refused if ids <= set(refused or []) else sorted(set(refused or []) | ids))
 
 
+def _reap_private(proc, exited):
+    """Report completion from the thread already collecting this child."""
+    try:
+        proc.wait()
+    except OSError:
+        exited.set_result(False)
+    else:
+        exited.set_result(True)
+
+
 def spawn(user_data_dir, *, browser=None, headless=False, debug=True, tie_to_parent=False,
           env=None, timeout=20.0, pipe=False, **kw):
     """Start a detached browser on the profile. Returns status() once it is reachable, or with ``pipe`` at once, with
@@ -824,9 +835,14 @@ def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, execut
         if tie_to_parent and sys.platform == "win32":
             with contextlib.suppress(Exception):
                 _kill_with_parent(proc)
+        exited = None
         if os.name == "posix":
             # one that ended stays in the process table, and counts as running, until its starter has asked for its result
-            threading.Thread(target=proc.wait, name=f"hutch-browser-{proc.pid}", daemon=True).start()
+            if pipe:
+                exited = Future()
+                exited.set_running_or_notify_cancel()
+            threading.Thread(target=_reap_private if pipe else proc.wait, args=(proc, exited) if pipe else (),
+                             name=f"hutch-browser-{proc.pid}", daemon=True).start()
         _write_profile_json(user_data_dir, _STATE_FILE, {
             "pid": proc.pid, "headless": headless, "browser": browser, "executable": executable,
             "debug": debug, "proxy": kw.get("proxy"), "started": time.time(),
@@ -834,7 +850,7 @@ def _launch(user_data_dir, args, popen, log, *, headless, debug, browser, execut
         })
         if pipe:
             result = {"pid": proc.pid, "port": None, "ws": None, "headless": headless, "browser": browser,
-                      "agent_access": False, "process": proc, "pipe": ours}
+                      "agent_access": False, "process": proc, "pipe": ours, "child_exit": exited}
         elif not debug:
             result = {"pid": proc.pid, "port": None, "ws": None, "headless": headless,
                       "browser": browser, "agent_access": False, "process": proc}
