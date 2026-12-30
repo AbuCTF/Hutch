@@ -9,6 +9,7 @@ import random
 import re
 import shlex
 import shutil
+import stat
 import time
 import urllib.parse
 import weakref
@@ -2458,10 +2459,16 @@ class Session:
     def _holder(self, tid):
         """'me', another live owner's lease, or None when the tab is free."""
         try:
-            with open(self._lease_file(tid)) as f:
-                lease = json.load(f)
+            with open(self._lease_file(tid), encoding="utf-8") as f:
+                return self._lease_owner(f)
         except (OSError, ValueError):
             return None
+
+    def _lease_owner(self, file):
+        lease = json.load(file)
+        if (not isinstance(lease, dict) or type(lease.get("pid")) is not int or not 0 < lease["pid"] < 2**31
+                or not isinstance(lease.get("session"), str) or not isinstance(lease.get("owner"), str)):
+            raise ValueError("invalid tab ownership record")
         if lease.get("owner") == self._owner:
             return "me"
         return lease if _browser._pid_alive(lease.get("pid")) else None
@@ -2487,20 +2494,51 @@ class Session:
             if not self._owned:
                 return True
             self._claim(page)
-        path = self._lease_file(tid)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        if holder is None:
-            with contextlib.suppress(OSError):
-                os.remove(path)
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            return self._holder(tid) == "me"
-        with os.fdopen(fd, "w") as f:
-            json.dump({"owner": self._owner, "pid": os.getpid(), "session": self.name,
-                       "since": time.time()}, f)
+        if holder is None and not self._reserve_tab(tid):
+            return False
         self._leased[tid] = page
         return True
+
+    def _reserve_tab(self, tid):
+        """Recheck ownership under a per-tab lock. A free slot can change after the first read."""
+        path = self._lease_file(tid)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = json.dumps({"owner": self._owner, "pid": os.getpid(), "session": self.name,
+                              "since": time.time()}).encode("utf-8")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "r+b", buffering=0) as file:
+            if not _browser._lock(file):
+                return False
+            try:
+                # The previous owner may have released and unlinked the record during open.
+                info = os.fstat(file.fileno())
+                try:
+                    current = os.lstat(path)
+                except FileNotFoundError:
+                    return False
+                if not stat.S_ISREG(current.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, current):
+                    return False
+                if info.st_size:
+                    try:
+                        holder = self._lease_owner(file)
+                    except ValueError:
+                        return False
+                    if holder is not None:
+                        return holder == "me"
+                # No buffered data may reach the record after unlocking. Only
+                # undo our own interrupted write, never an unknown record.
+                file.seek(0)
+                try:
+                    if os.write(file.fileno(), payload) != len(payload):
+                        raise OSError("incomplete tab ownership write")
+                    file.truncate(len(payload))
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        file.truncate(0)
+                    raise
+                return True
+            finally:
+                _browser._unlock(file)
 
     def _release(self, tid):
         self._leased.pop(tid, None)

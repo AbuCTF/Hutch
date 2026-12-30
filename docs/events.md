@@ -749,6 +749,19 @@ Keep event readers and approval replies able to run while a job waits.
 After an interruption, reconcile any uncertain effects before admitting
 the next writer. See [lost action replies](#lost-action-replies).
 
+When agents share a local profile, automatic tab selection rechecks
+ownership while holding a nonblocking OS lock on that tab's lease record.
+Other tabs have independent locks. A live owner's claim wins even if
+both agents initially saw the tab as free. A busy or incomplete, nonempty
+record cannot grant a new claim. Refresh the open tabs and choose a free
+agent tab. Never delete another agent's lease to force a retry.
+
+Use a local filesystem with working file locks and the same updated
+Hutch code across the participating processes. Older clients can remove
+a newer claim. Leases coordinate cooperative callers on one machine.
+They do not prevent direct driver calls, explicit sharing through
+`use_tab`, or concurrent input from a person.
+
 Use one owner for the lifetime of a pool and run concurrent jobs within that
 lifetime. On one event loop, simultaneous `await pool.start()` calls share
 startup and return after profile discovery. The first jobs using the same
