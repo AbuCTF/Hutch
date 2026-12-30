@@ -76,6 +76,13 @@ returned rows. After a tab closes, discard its references. If a tab index is
 reused, verify the new target ID explicitly. Stream termination can precede page
 and socket teardown, so consumers must also drop references on stream end.
 
+`await session.pages()` reports indices for the open tabs at the end of the
+read. If the tabs close, change order or get replaced while Hutch reads their
+titles, it raises `NotReady`. Refresh the list and verify the intended target
+before acting. A returned index can still change after the call. Hutch drops
+closed tabs and their snapshots even when the page closes itself or the
+caller closes it directly through the driver.
+
 The capture log in `session.context` has a separate cursor. Its `clear()`
 method drops retained records, pending request and timing pairs, body
 accounting and the network activity timestamp. It preserves the cursor and

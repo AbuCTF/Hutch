@@ -1661,6 +1661,20 @@ class Session:
             return
         tid = self._target_ids.get(page)
         self.events._record("target_closed", target_id=tid)
+        # A script or a caller holding the driver page can close it directly.
+        with contextlib.suppress(ValueError):
+            self._pages.remove(page)
+        if self._focus is page:
+            self._focus = None
+        if self._front is page:
+            self._front = None
+        if self._cdp_page is page:
+            self._cdp_page = self._cdp_session = None
+        for table in (self._seen, self._read_at, self._documents, self._dom_cursors, self._dom_generation, self._openers):
+            table.pop(page, None)
+        for child, opener in list(self._openers.items()):
+            if opener is page:
+                del self._openers[child]
         if tid:
             self._release(tid)
 
@@ -4565,21 +4579,26 @@ class Session:
     async def pages(self):
         if not self._context:
             return []
+        context = self._context
+        tabs = [p for p in self._pages if not p.is_closed()]
+        changed = "the open tabs changed while reading titles. Refresh pages before using an index."
         result = []
-        filtered_idx = 0
-        for p in self._pages:
-            if p.is_closed():
-                continue
+        for index, p in enumerate(tabs):
             tid = self._target_ids.get(p)
             holder = self._holder(tid) if tid else None
+            try:
+                title = await p.title()
+            except _driver.TARGET_CLOSED:
+                raise NotReady(changed) from None
             result.append({
-                "index": filtered_idx,
+                "index": index,
                 "url": p.url,
-                "title": await p.title(),
+                "title": title,
                 "held": "me" if holder == "me" else (f"agent {holder['session']} (pid {holder['pid']})"
                                                      if holder else None),
             })
-            filtered_idx += 1
+        if context is not self._context or tabs != [p for p in self._pages if not p.is_closed()]:
+            raise NotReady(changed)
         return result
 
     async def close_page(self, index=None):

@@ -2,6 +2,7 @@ import contextlib
 import fnmatch
 import os
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
@@ -233,7 +234,7 @@ class Context:
         self._pending = {}
         self._open = {}
         self.last_activity = 0.0
-        self._pages = set()
+        self._pages = weakref.WeakSet()
         self._last_cookies = []
         self._subscribers = []
         self._max_body_size = max_body_size
@@ -252,9 +253,10 @@ class Context:
         return self._seq
 
     def hook_page(self, page):
-        if id(page) in self._pages:
+        if page in self._pages:
             return
-        self._pages.add(id(page))
+        self._pages.add(page)
+        page.on("close", self._pages.discard)
         page.on("request", self._on_request)
         page.on("response", self._on_response)
         page.on("requestfailed", self._on_request_failed)
@@ -562,5 +564,4 @@ class Context:
         self._answered.clear()
         self._finished_early.clear()
         self.last_activity = 0.0
-        self._pages.clear()
         self._last_cookies = []
