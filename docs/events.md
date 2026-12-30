@@ -91,6 +91,14 @@ repopulate the log or reach a new observer after a late body read. Clearing
 does not cancel a browser request, recall an earlier notification or erase
 copies a caller already holds.
 
+At stream end Hutch retires its capture listeners and forgets pending
+exchanges. A queued page, socket or browser log notification from the old
+connection cannot appear as a new observation after reconnect. Socket
+close ends frame delivery for that socket. Unexpected disconnect can leave
+completed records available for diagnosis. Record `session.context.cursor`
+at reconnect and query from there, or call `clear()` to discard the history.
+The cursor is separate from the cursor in `session.observations()`.
+
 `session.context.subscribe(callback)`, `session.on_pause(callback)` and
 `session.on_close(callback)` return a synchronous release function. Call it
 in `finally`. Calling it twice is safe. Registering the same callback twice

@@ -1,5 +1,6 @@
 import contextlib
 import fnmatch
+import inspect
 import os
 import time
 import weakref
@@ -237,6 +238,7 @@ class Context:
         self._open = {}
         self.last_activity = 0.0
         self._pages = weakref.WeakSet()
+        self._listeners = weakref.WeakKeyDictionary()
         self._last_cookies = []
         self._subscribers = _Subscribers()
         self._max_body_size = max_body_size
@@ -258,15 +260,46 @@ class Context:
         if page in self._pages:
             return
         self._pages.add(page)
-        page.on("close", self._pages.discard)
-        page.on("request", self._on_request)
-        page.on("response", self._on_response)
-        page.on("requestfailed", self._on_request_failed)
-        page.on("requestfinished", self._on_finished)
-        page.on("console", self._on_console)
-        page.on("pageerror", self._on_error)
-        page.on("framenavigated", self._on_navigation)
-        page.on("websocket", self._on_websocket)
+        self._listen(page, "close", self._unhook)
+        self._listen(page, "request", self._on_request)
+        self._listen(page, "response", self._on_response)
+        self._listen(page, "requestfailed", self._on_request_failed)
+        self._listen(page, "requestfinished", self._on_finished)
+        self._listen(page, "console", self._on_console)
+        self._listen(page, "pageerror", self._on_error)
+        self._listen(page, "framenavigated", self._on_navigation)
+        self._listen(page, "websocket", self._on_websocket)
+
+    def _listen(self, source, event, callback):
+        connection = self._listeners
+        listeners = connection.setdefault(source, [])
+        # A driver can already have scheduled the coroutine at disconnect.
+        if inspect.iscoroutinefunction(callback):
+            async def receive(value):
+                if listeners and connection is self._listeners:
+                    await callback(value)
+        else:
+            def receive(value):
+                if listeners and connection is self._listeners:
+                    callback(value)
+        listeners.append((event, receive))
+        source.on(event, receive)
+
+    def _unhook(self, source):
+        self._pages.discard(source)
+        listeners = self._listeners.pop(source, [])
+        registered = tuple(listeners)
+        listeners.clear()
+        for event, callback in registered:
+            with contextlib.suppress(Exception):  # a closed driver can refuse removal
+                source.remove_listener(event, callback)
+
+    def _disconnect(self):
+        for source in list(self._listeners):
+            self._unhook(source)
+        # Queued callbacks can outlive even the weak entry for their driver.
+        self._listeners = weakref.WeakKeyDictionary()
+        self._reset_pending()
 
     def busy(self, window=1.5):
         """Requests still open that started less than ``window`` seconds ago; a long poll or a beacon ages out."""
@@ -389,9 +422,14 @@ class Context:
     def _on_websocket(self, ws):
         sock = SocketEntry(seq=self._next_seq(), url=ws.url, opened=time.time())
         self.websockets.append(sock)
-        ws.on("framesent", lambda payload: self._frame(sock, "sent", payload))
-        ws.on("framereceived", lambda payload: self._frame(sock, "received", payload))
-        ws.on("close", lambda _ws: setattr(sock, "closed", time.time()))
+
+        def closed(source):
+            sock.closed = time.time()
+            self._unhook(source)
+
+        self._listen(ws, "framesent", lambda payload: self._frame(sock, "sent", payload))
+        self._listen(ws, "framereceived", lambda payload: self._frame(sock, "received", payload))
+        self._listen(ws, "close", closed)
 
     def _frame(self, sock, direction, payload):
         text = payload[:_FRAME_TEXT_MAX] if isinstance(payload, str) else None
@@ -550,9 +588,17 @@ class Context:
             cookies_removed=cookies_removed,
         )
 
-    def clear(self):
+    def _reset_pending(self):
         # A response can still be awaiting headers, a body or transfer timing.
         self._cleared_through = self._seq
+        self._pending.clear()
+        self._open.clear()
+        self._answered.clear()
+        self._finished_early.clear()
+        self.last_activity = 0.0
+
+    def clear(self):
+        self._reset_pending()
         self.network.clear()
         self.console.clear()
         self.errors.clear()
@@ -560,9 +606,4 @@ class Context:
         self.websockets.clear()
         self.frames.clear()
         self._body_bytes = 0
-        self._pending.clear()
-        self._open.clear()
-        self._answered.clear()
-        self._finished_early.clear()
-        self.last_activity = 0.0
         self._last_cookies = []

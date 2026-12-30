@@ -1288,11 +1288,16 @@ class Session:
         if hook:
             await hook.stop()
 
-    async def _watch_log(self, page):
+    async def _watch_log(self, page, stream):
         """Chrome's browser log (Log domain): seen without touching the page's JavaScript, so it leaves no trace."""
         try:
+            if stream is not self.events or stream.terminal is not None:
+                return
             cdp = await page.context.new_cdp_session(page)
-            cdp.on("Log.entryAdded", self.context.log_entry)
+            if stream is not self.events or stream.terminal is not None or page.is_closed():
+                await cdp.detach()
+                return
+            self.context._listen(cdp, "Log.entryAdded", self.context.log_entry)
             await cdp.send("Log.enable")
         except Exception:
             pass
@@ -1341,7 +1346,7 @@ class Session:
         self._watched.add(page)
         if self.context:
             self.context.hook_page(page)
-            asyncio.ensure_future(self._watch_log(page))
+            asyncio.ensure_future(self._watch_log(page, self.events))
         page.on("request", self._current_listener(self._saw_host))
         self._track_websockets(page)
 
@@ -1388,6 +1393,8 @@ class Session:
             _log.debug("session '%s': ws opened %s", self.name, ws.url)
 
             def _on_sent(data):
+                if entry["closed_at"] is not None:
+                    return
                 payload = data.get("payload", "") if isinstance(data, dict) else str(data)
                 if isinstance(payload, bytes):
                     payload = payload.hex()
@@ -1400,6 +1407,8 @@ class Session:
                     })
 
             def _on_received(data):
+                if entry["closed_at"] is not None:
+                    return
                 payload = data.get("payload", "") if isinstance(data, dict) else str(data)
                 if isinstance(payload, bytes):
                     payload = payload.hex()
@@ -5765,6 +5774,8 @@ class Session:
 
     def _end_stream(self, reason):
         self.events.finish(reason)
+        if self.context:
+            self.context._disconnect()
         for opener in list(self._popup_waiters):
             self._notify_popup(opener, None)
         if self._handoff_active:
