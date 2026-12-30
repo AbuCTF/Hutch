@@ -2625,8 +2625,12 @@ class Session:
         self._focus = page
         return page
 
-    def _indexed_tab(self, index):
+    def _indexed_tab(self, index, *, target_id=..., stream_id=...):
         """Resolve a current zero-based index. A positional argument from the CLI may be text."""
+        # Only omission selects by position. Explicit JSON null must fail closed.
+        guarded = target_id is not ... or stream_id is not ...
+        if guarded and (index is None or not all(isinstance(v, str) and v.strip() for v in (target_id, stream_id))):
+            raise UsageError("supply index, target_id and stream_id together from pages(identify=True)")
         if isinstance(index, str) and index.isascii() and index.isdecimal():
             with contextlib.suppress(ValueError):
                 index = int(index)
@@ -2635,11 +2639,18 @@ class Session:
         pages = [p for p in self._pages if not p.is_closed()]
         if not 0 <= index < len(pages):
             raise NotReady("page index out of range. Refresh pages().")
-        return pages[index]
+        page = pages[index]
+        if guarded and (stream_id != self.events.stream_id or self.events.terminal
+                        or target_id != self._target_ids.get(page)):
+            raise NotReady("the tab or connection changed. Refresh pages(identify=True).")
+        return page
 
-    def release_tab(self, index=None):
-        """Let other agents drive this tab (the active one by default)."""
-        page = self._indexed_tab(index) if index is not None else self._shown_page()
+    def release_tab(self, index=None, *, target_id=..., stream_id=...):
+        """Let other agents drive this tab. Use all three fields of tab_target to guard a listed index."""
+        if index is None and target_id is ... and stream_id is ...:
+            page = self._shown_page()
+        else:
+            page = self._indexed_tab(index, target_id=target_id, stream_id=stream_id)
         tid = self._target_ids.get(page) if page else None
         if not tid or self._leased.get(tid) is not page:
             return {"released": False}
@@ -4935,12 +4946,12 @@ class Session:
             if not pending and self._popup_waiters.get(page) is pending:
                 self._popup_waiters.pop(page)
 
-    async def _activate_tab(self, index):
+    async def _activate_tab(self, index, *, target_id=..., stream_id=...):
         self._require_active()
         self._require_connected()
         if self._switching:
             raise NotReady("another tab switch is in progress. Check the open tabs when it finishes.")
-        target = self._indexed_tab(index)
+        target = self._indexed_tab(index, target_id=target_id, stream_id=stream_id)
         tid = self._target_ids.get(target)
         if not tid:
             raise NotReady("the tab has no confirmed target id. Refresh pages().")
@@ -4994,9 +5005,9 @@ class Session:
         self._focus = target
         return target
 
-    async def switch_page(self, index):
-        """Select a confirmed tab and return its view. Refresh pages after an interrupted switch."""
-        target = await self._activate_tab(index)
+    async def switch_page(self, index, *, target_id=..., stream_id=...):
+        """Select a tab and return its view. Use all three fields of tab_target to guard a listed index."""
+        target = await self._activate_tab(index, target_id=target_id, stream_id=stream_id)
         context, stream, tid = self._context, self.events, self._target_ids[target]
         result = await self.page_state()
         self._require_active()
@@ -5006,35 +5017,49 @@ class Session:
             raise NotReady("the tab or connection changed while reading the selected tab. Refresh pages().")
         return result
 
-    async def pages(self):
+    async def pages(self, *, identify=False):
+        """List tabs. With identify=True pass a row's tab_target to switch_page, close_page or release_tab."""
+        if type(identify) is not bool:
+            raise UsageError("identify must be a boolean")
         if not self._context:
             return []
-        context = self._context
+        context, stream = self._context, self.events
         tabs = [p for p in self._pages if not p.is_closed()]
+        documents = [(p.url, self._dom_generation.get(p), self._target_ids.get(p)) for p in tabs]
         changed = "the open tabs changed while reading titles. Refresh pages before using an index."
+        try:
+            titles = [await p.title() for p in tabs]
+        except _driver.TARGET_CLOSED:
+            raise NotReady(changed) from None
+        if (context is not self._context or stream is not self.events or stream.terminal
+                or tabs != [p for p in self._pages if not p.is_closed()]):
+            raise NotReady(changed)
         result = []
         for index, p in enumerate(tabs):
+            url, generation, known = documents[index]
             tid = self._target_ids.get(p)
+            if (p.url != url or self._dom_generation.get(p) is not generation
+                    or (known is not None and tid != known)):
+                raise NotReady(changed)
             holder = self._holder(tid) if tid else None
-            try:
-                title = await p.title()
-            except _driver.TARGET_CLOSED:
-                raise NotReady(changed) from None
-            result.append({
+            row = {
                 "index": index,
-                "url": p.url,
-                "title": title,
+                "url": url,
+                "title": titles[index],
                 "held": "me" if holder == "me" else (f"agent {holder['session']} (pid {holder['pid']})"
                                                      if holder else None),
-            })
-        if context is not self._context or tabs != [p for p in self._pages if not p.is_closed()]:
-            raise NotReady(changed)
+            }
+            if identify:
+                available = holder in (None, "me") and (self._owned or self._is_agent_page(p))
+                row["tab_target"] = {"index": index, "stream_id": stream.stream_id,
+                                     "target_id": tid if available else None}
+            result.append(row)
         return result
 
-    async def close_page(self, index=None):
-        """Close tab ``index``, or the tab this session drives (never a person's tab it only looked at)."""
+    async def close_page(self, index=None, *, target_id=..., stream_id=...):
+        """Close an agent tab. Use all three fields of tab_target to guard a listed index."""
         context, stream = self._context, self.events
-        remaining = await self._close_tab(index)
+        remaining = await self._close_tab(index, target_id=target_id, stream_id=stream_id)
         if remaining is None:
             return None
         result = await self.page_state()
@@ -5043,18 +5068,18 @@ class Session:
             return result
         return None
 
-    async def _close_tab(self, index):
+    async def _close_tab(self, index, *, target_id=..., stream_id=...):
         """Return the remaining agent tab without reading a view the action layer will discard."""
         self._require_active()
         self._require_connected()
-        if index is None:
+        if index is None and target_id is ... and stream_id is ...:
             target = self._focus
             if target is None and (self._owned or self.headless):
                 target = self._active_page()
             if target is None or target.is_closed():
                 return None
         else:
-            target = self._indexed_tab(index)
+            target = self._indexed_tab(index, target_id=target_id, stream_id=stream_id)
         tid = self._reserve_close(target)
         context, stream = self._context, self.events
         expected_focus = None if self._focus is target else self._focus

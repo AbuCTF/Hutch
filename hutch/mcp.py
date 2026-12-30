@@ -927,7 +927,8 @@ def create_mcp_server(tools=None):
                 name="hutch_pages",
                 description=(
                     "Tabs: list (also says which are held by you or another agent), switch, close, new, release "
-                    "(let others use one that you hold). Tabs that another agent holds are skipped."
+                    "(let others use one that you hold). List with identify=true and pass all three fields of "
+                    "tab_target to switch, close or release. Refresh the list if the selection changes."
                 ),
                 inputSchema={
                     "type": "object",
@@ -939,6 +940,9 @@ def create_mcp_server(tools=None):
                             "default": "list",
                         },
                         "index": {"type": "integer"},
+                        "identify": {"type": "boolean", "description": "Include tab_target in each listed row."},
+                        "stream_id": {"type": "string", "description": "Connection from the listed tab_target."},
+                        "target_id": {"type": "string", "description": "Tab from the same tab_target."},
                     },
                     "required": ["session"],
                 },
@@ -1731,25 +1735,31 @@ def create_mcp_server(tools=None):
 
         # ------ hutch_pages
         if name == "hutch_pages":
-            session = await _get_session(arguments["session"])
             action = arguments.get("action", "list")
+            guard = {key: arguments[key] for key in ("target_id", "stream_id") if key in arguments}
+            if guard and (action not in ("switch", "close", "release") or "index" not in arguments):
+                raise UsageError("use index, target_id and stream_id together to switch, close or release")
+            if "identify" in arguments and action != "list":
+                raise UsageError("identify is only available when listing tabs")
+            session = await _get_session(arguments["session"])
 
             if action == "list":
-                pages = await session.pages()
+                pages = await session.pages(identify=arguments.get("identify", False))
                 return [TextContent(type="text", text=_page_json(pages))]
 
             if action == "switch":
                 index = arguments.get("index", 0)
-                result = await session.switch_page(index)
+                result = await session.switch_page(index, **guard)
                 return [TextContent(type="text", text=_state(result))]
 
             if action == "close":
                 index = arguments.get("index")
-                result = await session.close_page(index)
+                result = await session.close_page(index, **guard)
                 return [TextContent(type="text", text=_page_json(result or {"closed": True}))]
 
             if action == "release":
-                return [TextContent(type="text", text=_page_json(session.release_tab(arguments.get("index"))))]
+                result = session.release_tab(arguments.get("index"), **guard)
+                return [TextContent(type="text", text=_page_json(result))]
 
             if action == "new":
                 page = await session.new_page()

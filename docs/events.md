@@ -77,11 +77,19 @@ reused, verify the new target ID explicitly. Stream termination can precede page
 and socket teardown, so consumers must also drop references on stream end.
 
 `await session.pages()` reports indices for the open tabs at the end of the
-read. If the tabs close, change order or get replaced while Hutch reads their
-titles, it raises `NotReady`. Refresh the list and verify the intended target
+read. If tabs close, change order, navigate or get replaced while Hutch reads
+their titles, it raises `NotReady`. Refresh the list and verify the intended target
 before acting. A returned index can still change after the call. Hutch drops
 closed tabs and their snapshots even when the page closes itself or the
 caller closes it directly through the driver.
+
+Use `pages(identify=True)` when an index crosses a call or review boundary.
+It adds a `tab_target` object per row. Pass its three fields together to
+`switch_page`, `release_tab` or `close_page` on this connection. A different
+target or stream raises `NotReady` before the action starts. An incomplete
+pair of IDs raises `UsageError`. A null target ID means Hutch cannot offer
+a confirmed selection for this row. Never drop the IDs to retry.
+See [guarded tab actions](embedded.md#guarded-tab-actions).
 
 `switch_page(index)`, `close_page(index)` and `release_tab(index)` take
 a current zero-based integer or an ASCII decimal string from the CLI.

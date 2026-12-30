@@ -166,6 +166,40 @@ async def test_only_one_starts_a_browser_at_a_time(tmp_path):
 
 # --- with one ---
 
+async def test_page_actions_can_require_the_target_returned_by_list(serve, site):
+    server = serve("full")
+    schema = (await _tools(server))["hutch_pages"].inputSchema
+    assert {"target_id", "stream_id", "identify"} <= set(schema["properties"])
+    session = "guarded"
+    text, failed = await _call(server, "hutch_sessions", action="create", name=session, headless=True)
+    assert not failed, text
+    text, failed = await _call(server, "hutch_do", session=session, steps=f"open {site}/save")
+    assert not failed, text
+
+    async def tabs(action, **args):
+        return await _call(server, "hutch_pages", session=session, action=action, **args)
+
+    async def listed():
+        text, failed = await tabs("list", identify=True)
+        assert not failed, text
+        return json.loads(text.split("<untrusted_web_content>", 1)[1].split("</untrusted_web_content>", 1)[0])
+
+    assert not (await tabs("new"))[1]
+    first, other = await listed()
+    request = first["tab_target"]
+    assert request["target_id"] and request["stream_id"]
+    assert not (await tabs("switch", **request))[1]
+    for action in ("switch", "release", "close"):
+        text, failed = await tabs(action, **request)
+        assert failed and "changed" in text
+    assert (await tabs("new", **request))[1]
+    assert (await tabs("close", target_id=request["target_id"]))[1]
+    remaining, selected = await listed()
+    assert remaining["tab_target"]["target_id"] == other["tab_target"]["target_id"]
+    assert not (await tabs("close", **selected["tab_target"]))[1]
+    assert len(await listed()) == 1
+
+
 async def test_review_specific_file_question_and_dismiss_without_path_echo(serve, site, tmp_path, monkeypatch):
     server = serve("full")
     local = tmp_path / "input.txt"

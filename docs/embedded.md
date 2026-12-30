@@ -98,6 +98,46 @@ discard partial downloads, rehash cached files and resume from the last verified
 success from EOF. Cancel before commit preserves the previous slot. After commit report the actual
 state. Resume a pending safe open only once after ready. Never replay writes on crash.
 
+## Guarded tab actions
+
+An index describes a position at the moment of the call. To act on a
+previously reviewed tab, opt into identities when listing it. Keep the
+complete selector across the review. Do not select by title or URL alone.
+
+```python
+rows = await session.pages(identify=True)
+choice = rows[0]["tab_target"]  # the row the operator chose
+if choice["target_id"] is not None:
+    state = await session.switch_page(**choice)
+```
+
+`tab_target` has `index`, `target_id` and `stream_id`, the same fields
+as a tab action in the Python approval callback. The lookup uses the
+session's known targets and takes no new lease. A personal, unidentified
+or peer-held tab can have a null target ID. A selector proves neither
+ownership nor the contents of the page. The same target can navigate
+between calls. Check the current document and obtain approval for writes.
+
+Use a fresh list after a switch, close or reconnect. A switch changes
+the ordering. Passing a stale selector stops the operation before the
+switch, close or release. `await session.close_page(**choice)` and
+`session.release_tab(**choice)` accept the same fields. Omit both IDs
+only when you mean the current position. Supplying only one ID, explicit
+nulls or empty strings raises `UsageError`.
+
+With a persistent Unix daemon, run `hutch call work pages identify=true`
+and pass the chosen values as `hutch call work switch_page index=0 target_id=ID stream_id=STREAM`.
+Use the same live connection. Independent CLI invocations without a
+daemon cannot reuse a stream ID. The separate `hutch tabs` and `--tab`
+interface uses different numbering. Keep it separate from these calls.
+
+With MCP use `hutch_pages` with `action="list"` and `identify=true`.
+Pass all three fields at the top level of the `switch`, `release` or
+`close` call. The lean tool set exposes the same operations with
+`hutch_call` and the selector as `args`. Treat page fields as untrusted
+data. Older servers can omit `tab_target`. Require it before offering
+guarded selection.
+
 ## Navigation history
 
 Use `await session.history()` for the active page, `await session.history(tab_index=0)` for a
