@@ -1129,15 +1129,19 @@ class Run:
         read = await _quietly(tab.evaluate(_read_js()))
         page = await self.page(fresh=True)
         seen = self.s._seen.get(tab)
-        full = reader.shorten(page)
-        text = full
-        if seen and seen[1] is not None and not self.whole:
+        if self.whole or not seen or seen[1] is None:
+            text = reader.shorten(page)
+        elif seen[1] == self._raw[2]:
+            text = "(nothing changed)"
+        else:
             changed = reader.changes(reader.lines(seen[1]), page)
             text = reader.shorten(changed, numbered=False)
-            if len(text) > 0.7 * len(full) and (len(changed) > 6 or seen[0] != tab.url):
-                text = full
-            elif not changed:
+            if not changed:
                 text = "(nothing changed)"
+            elif len(changed) > 6 or seen[0] != tab.url:
+                full = reader.shorten(page)
+                if len(text) > 0.7 * len(full):
+                    text = full
         self._shown()
         self.s._read_at[tab] = read
         return text

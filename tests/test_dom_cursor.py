@@ -119,3 +119,26 @@ async def test_target_switch_during_conditional_read_refuses_a_mixed_result(tmp_
     s._aria = switch
     with pytest.raises(RuntimeError, match="target changed"):
         await s.page_state(dom_cursor=cursor)
+
+
+@pytest.mark.asyncio
+async def test_unchanged_batch_reads_fresh_tree_but_parses_only_once(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from hutch import Session, steps
+
+    s = Session("local", str(tmp_path))
+    page = Mock(url="about:blank", evaluate=AsyncMock(return_value=123))
+    s._active_page = s._require_page = lambda: page
+    raw = '- button "Send" [ref=e1]'
+    s._aria = AsyncMock(return_value=raw)
+    s._remember_snapshot(page, page.url, raw, 0)
+    parse = Mock(wraps=steps.reader.lines)
+    monkeypatch.setattr(steps.reader, "lines", parse)
+    run = steps.Run(s)
+    assert await run.show() == "(nothing changed)"
+    s._aria.assert_awaited_once_with(page)
+    parse.assert_called_once_with(raw)
+    assert s._read_at[page] == 123 and s._seen[page][2] > 0
+    run.whole = True
+    assert "Send" in await run.show()

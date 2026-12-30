@@ -197,3 +197,12 @@ def test_budget_keeps_the_start_and_the_end():
     assert f"... {dropped} lines not shown ..." in lines and dropped == 1000 - (len(lines) - 1)
     one, dropped = _budget("x" * 50_000, 3_000)
     assert one.startswith("x" * 2_000) and one.endswith("(48000 more chars)") and dropped == 0
+
+
+def test_identical_and_focus_only_trees_skip_sequence_matching(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("unchanged lines should not need alignment")
+
+    monkeypatch.setattr(snapshot.difflib, "SequenceMatcher", unexpected)
+    assert snapshot.diff(_SNAP, _SNAP) == ""
+    assert snapshot.diff(_SNAP, _SNAP.replace("[active] ", "")) == ""

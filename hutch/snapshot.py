@@ -67,8 +67,12 @@ def interactive(snapshot):
 
 def diff(old, new):
     """Changed lines between two snapshots of the same page; '' when nothing changed."""
+    if old == new:
+        return ""
     a = [_NOISE.sub("", l) for l in old.splitlines()]
     b = [_NOISE.sub("", l) for l in new.splitlines()]
+    if a == b:
+        return ""
     out = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if tag == "equal":
