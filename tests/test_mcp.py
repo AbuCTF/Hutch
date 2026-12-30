@@ -268,6 +268,19 @@ async def test_calls_of_one_agent_on_one_tab_take_turns(serve, site):
     assert (await _call(server, "hutch_call", command="evaluate", args={"expression": "document.title"}))[0].count("!") == 6
 
 
+async def test_lean_call_id_retries_produce_one_browser_action(serve, site):
+    server = serve("lean")
+    assert "call_id" in (await _tools(server))["hutch_do"].inputSchema["properties"]
+    _, failed = await _call(server, "hutch_do", steps=f"open {site}/save")
+    assert not failed
+    save = {"steps": 'click "Save"', "call_id": "local-save"}
+    replies = await asyncio.gather(*(_call(server, "hutch_do", **save) for _ in range(12)))
+    assert all("done 1 of 1" in text and not error for text, error in replies)
+    assert sum(text.startswith("replayed") for text, _ in replies) == 11
+    text, failed = await _call(server, "hutch_call", command="evaluate", args={"expression": "document.title"})
+    assert not failed and "Save!" in text and text.count("!") == 1
+
+
 @pytest.mark.windowless
 async def test_what_a_page_wrote_never_stands_outside_the_envelope(serve, site):
     server = serve("full")

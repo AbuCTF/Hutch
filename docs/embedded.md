@@ -329,6 +329,13 @@ If the outcome cannot be determined, pause for review.
 
 ### MCP client and server lifetime
 
+Use a unique, opaque `call_id` string for each operation that needs a
+joinable reply. The full, lean and custom tool lists all expose it.
+Keep the ID separate from application receipts and personal data.
+Omit the field for ordinary calls. Explicit nulls, empty strings and
+whitespace-only IDs are rejected before dispatch. Older servers could
+treat an empty ID as an ordinary new call on every attempt.
+
 An MCP request can end before a browser action finishes. Cancelling an
 ordinary tool call asks the operation to unwind. When the client supplies
 a `call_id`, cancelling that caller stops its wait and leaves the operation

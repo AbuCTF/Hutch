@@ -347,7 +347,9 @@ reach everything the full list does for about a tenth of its tokens: `hutch conn
 added by name, as in `HUTCH_TOOLS=lean,network,request`. With less than the full list the agent need not name a session:
 the first call opens one called `agent` (`HUTCH_SESSION` changes that). `bench/web` measures it against browser-use.
 
-For MCP retries, supply a unique `call_id` and reuse it only with the same tool and arguments.
+For MCP retries, supply a unique nonblank string as `call_id` and reuse it only with the same tool
+and arguments. All tool selections, including `lean`, advertise it. Omit the field entirely if
+you do not need a retry ID. An empty or invalid ID stops the call before dispatch.
 One server retains up to 32 IDs. A retry joins pending work or replays a retained result.
 If all slots are pending, a new ID gets a busy error before dispatch. Wait for a slot.
 Completed results can be evicted and restarting the server clears all IDs. Verify the
