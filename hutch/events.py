@@ -52,6 +52,8 @@ class EventLog:
         self._seq = start
         self._start = start
         self._waiters = {}
+        self._ignored_kind = None
+        self._oldest_cursor = start
         self.stream_id = uuid4().hex
         self.terminal = None
 
@@ -59,11 +61,24 @@ class EventLog:
     def last(self):
         return self._seq
 
-    def _wake(self):
-        for fut in self._waiters:
+    def _wake(self, kind=None):
+        if not self._waiters:
+            return
+        evicted_through = self.last - len(self._observations)
+        # After a wake, every remaining reader ignores this kind until it loses
+        # history. Cancellations can only move the oldest cursor forward.
+        if kind is not None and kind == self._ignored_kind and evicted_through <= self._oldest_cursor:
+            return
+        self._ignored_kind = kind
+        self._oldest_cursor = self.last
+        for fut, (kinds, cursor) in tuple(self._waiters.items()):
+            # A gap is observable even when the triggering event is filtered out.
+            if kind is not None and kinds and cursor >= evicted_through and kind not in kinds:
+                self._oldest_cursor = min(self._oldest_cursor, cursor)
+                continue
+            del self._waiters[fut]
             if not fut.done():
                 fut.set_result(None)
-        self._waiters.clear()
 
     def _record(self, kind, *, tab=None, target_id=None, state=None, download_id=None, event_time=None):
         if self.terminal is not None:
@@ -77,7 +92,7 @@ class EventLog:
             state if isinstance(state, str) else None,
             download_id if isinstance(download_id, str) else None,
         ))
-        self._wake()
+        self._wake(kind)
         return observed_at
 
     def emit(self, type, **data):
@@ -92,9 +107,10 @@ class EventLog:
     def since(self, seq=0, types=None):
         return [e for e in self._items if e["seq"] > seq and (not types or e["type"] in types)]
 
-    async def _wait(self, remaining):
+    async def _wait(self, remaining, kinds=None, cursor=0):
         fut = asyncio.get_running_loop().create_future()
-        self._waiters[fut] = None
+        self._ignored_kind = None
+        self._waiters[fut] = (kinds, cursor)
         try:
             # wait_for can swallow cancellation on Python 3.10 when emit
             # completes the future in the same loop turn (CPython #86296).
@@ -143,7 +159,7 @@ class EventLog:
             remaining = deadline - loop.time()
             if items or missed or remaining <= 0 or self.terminal is not None:
                 return ObservationBatch(self.stream_id, self.last, missed, self.terminal, items)
-            await self._wait(remaining)
+            await self._wait(remaining, kinds, max(after, self._start))
 
     def finish(self, reason):
         if self.terminal is None:

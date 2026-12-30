@@ -36,6 +36,9 @@ invocations that launch new sessions cannot share a cursor.
 * A poll returns immediately by default. A finite nonnegative `timeout` in
   seconds waits until a match, loss, stream end or deadline. A quiet timeout
   returns empty items. Cancellation propagates and releases the waiter.
+  A filtered wait stays asleep through unrelated events. Those events still
+  advance the cursor and can cause loss. For example, a download reader
+  must check `missed` even if the batch contains no downloads.
 * `terminal` is null while open. The first of `closed`, `detached`,
   `disconnected` or `context_lost` freezes the stream and wakes readers.
   A requested close ends observation immediately. Await close separately for

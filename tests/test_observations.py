@@ -223,6 +223,7 @@ async def test_websocket_frames_stay_out_of_replay_and_old_callbacks_are_inert(t
 @pytest.mark.asyncio
 async def test_real_websocket_close_after_open_without_polling(tmp_path):
     from aiohttp import web
+
     from hutch import Pool
 
     async def echo(request):
@@ -321,3 +322,83 @@ async def test_replay_matches_reference_for_every_cursor(capacity):
             assert result.items == expected
             assert result.cursor == log.last
             assert result.missed == max(0, log.last - capacity - max(cursor, 12))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release", ["match", "overflow", "clear", "disconnect"])
+async def test_filtered_reader_stays_asleep_until_relevant_change(release):
+    log = EventLog(start=80, maxlen=2)
+    reader = asyncio.create_task(log.read(types=["download"], timeout=10))
+    try:
+        await asyncio.sleep(0)
+        future, = log._waiters
+        log._record("navigation")
+        log._record("navigation")
+        assert not future.done()
+        if release == "match":
+            log.emit("download")
+        elif release == "overflow":
+            log._record("navigation")
+        elif release == "clear":
+            log.clear()
+        else:
+            log.finish("disconnected")
+        assert future.done()
+        batch = await asyncio.wait_for(reader, 2)
+        assert batch.cursor == log.last
+        assert batch.missed == {"match": 1, "overflow": 1, "clear": 2, "disconnect": 0}[release]
+        assert [row.type for row in batch.items] == (["download"] if release == "match" else [])
+        assert batch.terminal == ("disconnected" if release == "disconnect" else None)
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+    assert not log._waiters
+
+
+@pytest.mark.asyncio
+async def test_filter_loss_is_relative_to_each_waiting_cursor():
+    log = EventLog(maxlen=2)
+    log.emit("dialog")
+    older, newer = [asyncio.create_task(log.read(after=i, types=["popup"], timeout=10)) for i in (0, 1)]
+    try:
+        await asyncio.sleep(0)
+        log.emit("dialog")
+        log.emit("dialog")
+        assert (await asyncio.wait_for(older, 2)).missed == 1
+        assert not newer.done()
+        log.emit("popup")
+        batch = await asyncio.wait_for(newer, 2)
+        assert batch.missed == 1 and batch.items[0].seq == 4
+    finally:
+        for reader in (older, newer):
+            reader.cancel()
+        await asyncio.gather(older, newer, return_exceptions=True)
+    assert not log._waiters
+
+
+@pytest.mark.asyncio
+async def test_repeated_unmatched_burst_skips_scans_until_a_new_subscription():
+    class Waiters(dict):
+        scans = 0
+
+        def items(self):
+            self.scans += 1
+            return super().items()
+
+    log = EventLog()
+    log._waiters = Waiters()
+    download = asyncio.create_task(log.read(types=["download"], timeout=10))
+    await asyncio.sleep(0)
+    for _ in range(100):
+        log._record("navigation")
+    scans = log._waiters.scans
+    navigation = asyncio.create_task(log.read(after=100, types=["navigation"], timeout=10))
+    await asyncio.sleep(0)
+    log._record("navigation")
+    try:
+        result = await asyncio.wait_for(navigation, 2)
+    finally:
+        log.finish("closed")
+        closed = await download
+    assert result.items[0].seq == 101 and closed.terminal == "closed"
+    assert scans <= 1 and not log._waiters
