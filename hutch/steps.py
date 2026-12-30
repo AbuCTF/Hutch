@@ -935,7 +935,6 @@ class Run:
             if step.line[:5].lower() == "press":
                 raise StepError(f"{exc}\n(a key is written without quotes, such as press Enter)") from None
             raise
-        self.s._file_chooser = None
         await self._press_it(step, tab, node)
         return _CLICKED
 
@@ -948,6 +947,7 @@ class Run:
             inside = await self.s._on(tab, self.s._at(node.ref), _INSIDE_JS)
             if inside:
                 raise StepError(f"a click on it would press {json.dumps(inside, ensure_ascii=False)} inside it; name that instead")
+        self.s._expire_file_chooser(tab)
         await self.s._click(tab, node.ref, spot)
 
     async def _uncovered(self, tab, ref):

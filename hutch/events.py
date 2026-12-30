@@ -46,6 +46,19 @@ class DownloadEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class FileRequest:
+    """One intercepted file question. The page supplies accept as an untrusted hint."""
+    request_id: str
+    stream_id: str
+    seq: int
+    target_id: str | None
+    tab: int | None
+    multiple: bool
+    directory: bool
+    accept: str
+
+
+@dataclass(frozen=True, slots=True)
 class Observation:
     """Metadata only. Page content and local file paths stay out of the stream."""
     seq: int

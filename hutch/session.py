@@ -36,7 +36,7 @@ from . import writes as _writes
 from ._tasks import cancel_and_drain, drain
 from .context import Context, Snapshot
 from .errors import NotReady, UsageError
-from .events import DownloadEvent, EventLog, ObservationBatch, _Subscribers
+from .events import DownloadEvent, EventLog, FileRequest, ObservationBatch, _Subscribers
 from .response_hook import ResponseHook
 
 # both drivers' error classes, so isinstance() and except clauses work under either
@@ -160,6 +160,17 @@ class SessionState(Enum):
     ACTIVE = "active"
     PAUSED = "paused"
     HIBERNATED = "hibernated"
+
+
+@dataclass(slots=True)
+class _FileQuestion:
+    chooser: object
+    target: tuple
+    row: dict
+    seq: int
+    tab: int | None
+    multiple: bool
+    offered: FileRequest | None = None
 
 
 @dataclass
@@ -906,8 +917,7 @@ class Session:
         self._owner = f"{os.getpid()}-{os.urandom(3).hex()}"
         self._opening_count = 0
         self._leased = {}
-        self._file_chooser = None
-        self._chooser_event = self._chooser_target = None
+        self._pending_file = None
         self._chooser_cleanups = set()
         self._downloads = {}
         self._popup_waiters = {}
@@ -1250,7 +1260,6 @@ class Session:
             return
         self._end_stream("disconnected")
         self._downloads.clear()
-        self._file_chooser = None
         self._browser_cdp = None
         _log.info("session '%s': browser gone, hibernating", self.name)
         self._stop_watchdog()
@@ -2154,22 +2163,31 @@ class Session:
         """Whether a person has the window for now: the page's questions and file windows are theirs then."""
         return self.state == SessionState.PAUSED and not self.headless
 
+    @property
+    def _file_chooser(self):
+        return self._pending_file.chooser if self._pending_file else None
+
     def _on_file_chooser(self, chooser):
         page = chooser.page
         if (page.context is not self._context or self.events.terminal or page.is_closed()
-                or self.state == SessionState.PAUSED):
+                or chooser is self._file_chooser):
+            return
+        if self.state == SessionState.PAUSED:
+            # A headless page stays subscribed during a handoff.
+            self._release_chooser(chooser)
             return
         self._expire_file_chooser()
-        self._file_chooser = chooser
-        self._chooser_target = self._upload_target(page)
-        self._chooser_event = self.events.emit("filechooser", tab=self._tab(page), url=page.url,
-                                               target_id=self._target_ids.get(page), multiple=chooser.is_multiple())
+        tab, multiple = self._tab(page), chooser.is_multiple()
+        row = self.events.emit("filechooser", tab=tab, url=page.url,
+                               target_id=self._target_ids.get(page), multiple=multiple)
+        # The compatibility event is mutable. Keep its identity and constraints independently.
+        self._pending_file = _FileQuestion(chooser, self._upload_target(page), row, self.events.last, tab, multiple)
 
     def _expire_file_chooser(self, page=None):
         chooser = self._file_chooser
         if chooser is not None and (page is None or page is chooser.page):
-            self._chooser_event["status"] = "expired"
-            self._file_chooser = self._chooser_event = self._chooser_target = None
+            self._pending_file.row["status"] = "expired"
+            self._pending_file = None
             self._release_chooser(chooser)
 
     def _release_chooser(self, chooser):
@@ -2196,29 +2214,90 @@ class Session:
             raise NotReady("the upload target changed. Check the tab and choose the file again.")
         self._guard_action_host(page)
 
-    async def set_files(self, files):
-        """Answer the file chooser an agent tab opened (see the 'filechooser' event)."""
-        chooser, question = self._file_chooser, self._chooser_event
-        if chooser is None:
-            raise NotReady("no file chooser is open")
+    async def file_request(self) -> FileRequest | None:
+        """Inspect the pending file chooser. Treat its accept hint as untrusted page text."""
+        pending = self._pending_file
+        if pending is None:
+            return None
+        chooser = pending.chooser
+        changed = "the file chooser changed or is unavailable. Check the tab and request again."
         try:
-            self._check_upload(chooser.page, self._chooser_target)
-        except RuntimeError:
-            self._expire_file_chooser()
-            raise
+            self._check_upload(chooser.page, pending.target)
+            facts = await _steps.within(time.monotonic, chooser.element.evaluate("""e =>
+                e.isConnected && e.type === 'file' && !e.matches(':disabled') && e.accept.length <= 1024
+                  ? [e.accept, e.multiple, !!e.webkitdirectory] : null"""),
+                time.monotonic() + min(5, self.nav_timeout / 1000))
+            if self._pending_file is not pending:
+                raise NotReady(changed)
+            self._check_upload(chooser.page, pending.target)
+            if (not isinstance(facts, list) or len(facts) != 3 or not isinstance(facts[0], str)
+                    or len(facts[0]) > 1024 or facts[1] is not pending.multiple or type(facts[2]) is not bool):
+                raise NotReady(changed)
+            stream, tid, _ = pending.target
+            current = FileRequest(request_id=f"file-{stream.stream_id}-{pending.seq}", stream_id=stream.stream_id,
+                                  seq=pending.seq, target_id=tid, tab=pending.tab, multiple=pending.multiple,
+                                  directory=facts[2], accept=facts[0])
+            if pending.offered is not None and current != pending.offered:
+                raise NotReady(changed)
+            pending.offered = current
+            return current
+        except _driver.ERRORS + (RuntimeError, asyncio.TimeoutError, TimeoutError):
+            if self._pending_file is pending:
+                self._expire_file_chooser()
+            raise NotReady(changed) from None
+
+    def _reviewed_chooser(self, request_id):
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise UsageError("request_id must be a nonempty string from file_request()")
+        pending = self._pending_file
+        if pending is None or pending.offered is None or pending.offered.request_id != request_id:
+            raise NotReady("that file chooser is no longer pending. Review the current request.")
+        return pending
+
+    async def dismiss_file_chooser(self, request_id: str):
+        """Retire a reviewed file request without changing any files already selected."""
+        pending = self._reviewed_chooser(request_id)
+        self._pending_file = None
+        pending.row["status"] = "dismissed"
+        await drain(self._release_chooser(pending.chooser))
+        return {"request_id": request_id, "status": "dismissed"}
+
+    async def set_files(self, files, *, request_id=...):
+        """Answer a file chooser. Pass the request_id from file_request() to bind a reviewed answer."""
+        # Only omission selects the latest chooser for legacy clients. A missing JSON value is never consent.
+        reviewed = request_id is not ...
+        pending = self._reviewed_chooser(request_id) if reviewed else self._pending_file
+        if pending is None:
+            raise NotReady("no file chooser is open")
+        chooser, question = pending.chooser, pending.row
+        count = len(files) if isinstance(files, (list, tuple)) else 1
+        if pending.offered is not None:
+            await self.file_request()
+            if count > 1 and not pending.multiple:
+                raise UsageError("this file chooser accepts only one file")
+        else:
+            try:
+                self._check_upload(chooser.page, pending.target)
+            except RuntimeError:
+                self._expire_file_chooser()
+                raise
         # Another question may arrive before the driver returns. Reserve and
         # update only this one, even on cancellation or an interrupted reply.
-        self._file_chooser = self._chooser_event = self._chooser_target = None
+        self._pending_file = None
         question["status"] = "answering"
         try:
             await chooser.set_files(files)
-        except BaseException:
+        except BaseException as exc:
             question["status"] = "uncertain"
+            if reviewed and isinstance(exc, Exception):
+                raise NotReady("file chooser answer interrupted. Check the selection before retrying.") from None
             raise
         else:
             question.update(answered=True, status="answered")
         finally:
             await drain(self._release_chooser(chooser))
+        if reviewed:
+            return {"request_id": request_id, "status": "answered", "count": count}
         return {"files": files if isinstance(files, list) else [files]}
 
     def _secret(self, value, page):
@@ -5938,7 +6017,6 @@ class Session:
             self._forget_pages()
             self._downloads = {}
             self._websockets = deque(maxlen=_WS_CONN_CAP)
-            self._file_chooser = None
             self._browser_cdp = None
             for view in list(self._views):
                 await view.stop()

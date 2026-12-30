@@ -596,7 +596,7 @@ async def cmd_call(pool, args):
             print(result["dom"])
     elif isinstance(result, str):
         print(result)
-    elif result is not None:
+    elif result is not None or args.cmd == "file_request":
         print(json.dumps(result, indent=2))
 
 

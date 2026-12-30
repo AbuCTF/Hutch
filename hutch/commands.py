@@ -26,7 +26,8 @@ GROUPS = {
              "release_tab bring_to_front page_state content set_content status",
     "saved routes": "save_route routes change_route delete_route",
     "acting": "click dblclick right_click tap hover focus fill type type_text press check uncheck set_checked select_option "
-              "set_input_files set_files scroll drag drag_and_drop dispatch_event locator_click locator_fill expect_popup "
+              "set_input_files file_request set_files dismiss_file_chooser scroll drag drag_and_drop dispatch_event "
+              "locator_click locator_fill expect_popup "
               "expect_download download_events",
     "mouse and keyboard": "mouse_click mouse_dblclick mouse_down mouse_move mouse_up mouse_wheel keyboard_down "
                           "keyboard_insert_text keyboard_press keyboard_type keyboard_up",

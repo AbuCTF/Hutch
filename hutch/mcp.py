@@ -271,9 +271,10 @@ def create_mcp_server(tools=None):
             target = e.get("path") or e.get("url")
             return f"#{e['seq']} download {e['state']}: {e.get('filename')} {target or ''}".rstrip()
         if t == "filechooser":
-            if e.get("answered"):
-                return f"#{e['seq']} file chooser on{where}, answered"
-            return (f"#{e['seq']} file chooser on{where}, answer with hutch_events action=files"
+            status = e.get("status") or ("answered" if e.get("answered") else None)
+            if status in ("expired", "answering", "answered", "uncertain", "dismissed"):
+                return f"#{e['seq']} file chooser on{where}, {status}"
+            return (f"#{e['seq']} file chooser on{where}, review with hutch_events action=chooser"
                     + (" (multiple)" if e.get("multiple") else ""))
         if t == "popup":
             return f"#{e['seq']} popup{where} from tab {e.get('opener')}: {e.get('url')}"
@@ -362,6 +363,18 @@ def create_mcp_server(tools=None):
 
     def _page_json(obj) -> str:
         return _untrusted(_json(obj))
+
+    async def _file_answer(answer):
+        """Keep caller paths and driver file errors out of the model's receipt."""
+        try:
+            result = await answer
+        except Exception as exc:
+            if isinstance(exc, _OWN_WORDS):
+                raise
+            raise NotReady("file chooser answer failed. Check the selected input before retrying.") from None
+        if "files" in result:  # legacy callers can still supply files without a request id
+            return {"status": "answered", "count": len(result["files"])}
+        return result
 
     def _save(path, text) -> dict:
         path = os.path.abspath(os.path.expanduser(path))
@@ -1031,7 +1044,9 @@ def create_mcp_server(tools=None):
                     "Dialogs, downloads, file choosers, new tabs and crashes, in order; new ones also come with "
                     "every result. Alerts are accepted, confirm and prompt are dismissed, unless told otherwise. "
                     "list (after since), wait (for one of types), dialog (answer the next one: accept, text), "
-                    "policy (the same answer for all), files (give an open file chooser its files)."
+                    "policy (the same answer for all), chooser (review the pending file request), "
+                    "files (answer with request_id and files, [] clears the input), "
+                    "dismiss_files (retire that request_id without changing the selection)."
                 ),
                 inputSchema={
                     "type": "object",
@@ -1039,7 +1054,7 @@ def create_mcp_server(tools=None):
                         "session": {"type": "string"},
                         "action": {
                             "type": "string",
-                            "enum": ["list", "wait", "dialog", "policy", "files"],
+                            "enum": ["list", "wait", "dialog", "policy", "chooser", "files", "dismiss_files"],
                             "default": "list",
                         },
                         "since": {"type": "integer", "default": 0, "description": "Only events with a higher seq"},
@@ -1053,6 +1068,7 @@ def create_mcp_server(tools=None):
                         "accept": {"type": "boolean", "default": True},
                         "text": {"type": "string", "description": "Prompt answer"},
                         "policy": {"type": "string", "enum": ["accept", "dismiss", "auto"]},
+                        "request_id": {"type": "string", "minLength": 1, "description": "From action=chooser"},
                         "files": {"type": "array", "items": {"type": "string"}, "description": "Absolute file paths"},
                     },
                     "required": ["session"],
@@ -1793,7 +1809,10 @@ def create_mcp_server(tools=None):
                 raise UsageError("'session' is required")
             session = await _get_session(arguments["session"])
             options = arguments.get("args") or {}
-            result = await commands.call(session, command, options)
+            pending = commands.call(session, command, options)
+            result = await _file_answer(pending) if command == "set_files" else await pending
+            if command == "file_request":
+                return [TextContent(type="text", text=_page_json(result))]
             if command == "page_state" and options.get("dom_cursor") is not None:
                 # Escape inside JSON so parsing restores literal envelope tags.
                 text = _json(result).replace("<", "\\u003c")
@@ -1829,8 +1848,17 @@ def create_mcp_server(tools=None):
             if action == "policy":
                 session.handle_dialog(arguments.get("policy", "auto"), arguments.get("text"))
                 return [TextContent(type="text", text=f"dialog policy: {arguments.get('policy', 'auto')}")]
+            if action == "chooser":
+                from .commands import plain
+                return [TextContent(type="text", text=_page_json(plain(await session.file_request())))]
             if action == "files":
-                return [TextContent(type="text", text=_json(await session.set_files(arguments["files"])))]
+                if "files" not in arguments:
+                    raise UsageError("files requires a list. To keep the current selection, use dismiss_files.")
+                answer = await _file_answer(session.set_files(arguments["files"], request_id=arguments.get("request_id", ...)))
+                return [TextContent(type="text", text=_json(answer))]
+            if action == "dismiss_files":
+                answer = await session.dismiss_file_chooser(arguments.get("request_id"))
+                return [TextContent(type="text", text=_json(answer))]
             raise UsageError(f"unknown action '{action}'")
 
         if name == "hutch_handoff":

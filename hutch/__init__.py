@@ -26,7 +26,7 @@ _HOME = {
     "ConsoleEntry": "context", "Context": "context", "Diff": "context", "ErrorEntry": "context",
     "NavigationEntry": "context", "NetworkEntry": "context", "Snapshot": "context",
     "ResponseDiff": "differ", "diff_responses": "differ",
-    "DownloadEvent": "events", "Observation": "events", "ObservationBatch": "events",
+    "DownloadEvent": "events", "FileRequest": "events", "Observation": "events", "ObservationBatch": "events",
     "Pool": "pool",
     "ChallengeBlocked": "session", "ProxyConfig": "session", "Session": "session", "SessionState": "session",
 }

@@ -141,12 +141,79 @@ finish saving before closing. The original session.events and expect_download AP
 Canceling the wait removes that waiter without canceling a transfer. Timeout returns an empty list.
 Neither target closure nor navigation is a terminal transfer notification.
 
-Chooser events are session-wide. Serialize choosers. `set_files(files)`
-consumes the latest question from the selected agent tab before sending
-the answer. An empty list clears the selection. Replacing the question,
-changing the tab's frame tree, navigation, a reported crash, tab closure,
-pausing or disconnecting expires a pending request. Check the current tab
-and ask again. An interrupted answer may already have reached the page.
+## Reviewing a file request
+
+Serialize chooser flows. There is one pending request per live Session.
+Keep local paths and the decision to share a file inside the host. A
+page's file type hint can contain arbitrary text. Show it as data only.
+
+```python
+target = await session.target_id()
+before = await session.observations()
+await session.click("#attach")
+batch = await session.observations(after=before.cursor, stream_id=before.stream_id,
+                                   types=["filechooser"], timeout=3)
+request = await session.file_request()
+if (not request or batch.missed or batch.terminal or len(batch.items) != 1
+        or request.stream_id != batch.stream_id or request.seq != batch.items[0].seq
+        or not target or request.target_id != target):
+    raise RuntimeError("Check the current tab and file request")
+
+# A host callback returns approved paths or None for dismissal.
+paths = await choose_locally(request)
+if paths is None:
+    receipt = await session.dismiss_file_chooser(request.request_id)
+else:
+    receipt = await session.set_files(paths, request_id=request.request_id)
+```
+
+`file_request()` returns `None` when nothing is pending. A frozen
+`hutch.FileRequest` contains `request_id`, `stream_id`, `seq`, the nullable
+`target_id` and `tab` at interception, `multiple`, `directory` and the
+untrusted `accept` string. The last two come from the associated input.
+A stale, detached or disabled input, an unreadable request or a hint over
+1,024 UTF-16 code units can raise `NotReady`. A reviewed answer rechecks
+the same request, input and file constraints before dispatch. The ID
+correlates one live question and conveys no authority to read files.
+Reject a directory unless the person deliberately selected that scope.
+
+An answer returns `request_id`, `status="answered"` and `count` of supplied
+entries. It does not confirm an upload to the server. Dismissal returns
+`request_id` and `status="dismissed"`. It retires the intercepted question,
+preserves any prior input selection and sends no synthetic DOM event.
+An empty file list deliberately **clears** that selection. An old ID
+cannot consume a replacement question. Never automatically replay an
+interrupted answer. Recheck both the input and the application's receipt.
+
+Use the Python methods or the same names through `hutch_call`. A full
+MCP server also offers `hutch_events` with `action=chooser`, `action=files`
+and `action=dismiss_files`. Pass `request_id` on both kinds of answer.
+CLI and MCP encode no pending question as JSON `null`. On Unix, separate
+CLI calls require the same live daemon session. With `HUTCH_DAEMON=1`
+already set and the question opened in that session, for example
+
+```sh
+hutch call work file_request
+hutch call work dismiss_file_chooser request_id="$REQUEST_ID"
+```
+
+Use the returned ID for `REQUEST_ID`. For an approved selection the other
+command is `hutch call work set_files request_id="$REQUEST_ID" 'files:=["report.txt"]'`.
+Use an absolute path when the daemon's working directory is uncertain.
+For private paths prefer the in-process API to shell arguments. Separate
+short-lived sessions cannot exchange live requests. On Windows use a
+long-lived Python or MCP session.
+
+For compatibility, omitting `request_id` from `set_files(files)` consumes
+the latest pending question for the selected tab. Explicit null and
+empty IDs are invalid. The legacy Python and CLI result still includes
+the supplied files. MCP now returns a count in place of echoing paths.
+Replacing the question, changing the tab's frame tree, navigation, a
+reported crash, tab closure, pausing or disconnecting expires a pending
+request. A batch click on the same tab expires the request just before
+dispatch, after any approval. A declined click leaves it pending.
+Check the current tab and ask again. An interrupted answer may already
+have reached the page.
 Check the application before repeating the action.
 Hutch releases the intercepted input handle after answering or expiring
 its question. Use a single owner for an intercepted chooser. Do not keep
@@ -159,6 +226,8 @@ the step. A click can already have had an effect. A page can also open a
 chooser independently, so prefer addressing a specific file input when
 possible. The approval callback still sees the proposed paths. The error
 summary omits the upload command's path arguments.
+
+## Connection lifetime
 
 Navigation completion does not imply the last WebSocket frame arrived. websocket_log is a separate
 bounded connection snapshot, with per-connection frame order and an optional close timestamp.
