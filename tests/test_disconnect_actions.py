@@ -24,9 +24,33 @@ async def test_locator_click_commits_once_when_the_reply_is_lost(tmp_path, backe
         s._recover_page.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["playwright", "patchright"])
+async def test_file_assignment_is_not_repeated_when_the_reply_is_lost(tmp_path, backend, monkeypatch):
+    upload = tmp_path / "example.txt"
+    upload.write_text("local example")
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        s = await pool.create("worker", headless=True, driver=backend, private=True)
+        await s.goto("""data:text/html,<title>0</title><input type=file onchange="document.title=+document.title+1">""")
+        page = s._require_page()
+        send = AsyncMock(wraps=page.set_input_files)
+        monkeypatch.setattr(page, "set_input_files", send)
+        s._recover_page = AsyncMock(return_value=True)
+        s._effect_result = AsyncMock(side_effect=Closed("lost reply"))
+        with pytest.raises(Closed, match="lost reply"):
+            await s.set_input_files("input", str(upload))
+        send.assert_awaited_once_with("input", str(upload))
+        assert await page.title() == "1"
+        assert await page.evaluate("document.querySelector('input').files[0].name") == upload.name
+        s._recover_page.assert_awaited_once()
+
+
 def session_with_page(tmp_path):
     s = Session("local", str(tmp_path))
-    page = AsyncMock()
+    s._context = Mock()
+    page = AsyncMock(context=s._context, is_closed=Mock(return_value=False), url="about:blank")
+    s._pages.append(page)
+    s._target_ids[page] = "local"
     s._active_page = Mock(return_value=page)
     s._recover_page = AsyncMock(return_value=True)
     s._effect_start = AsyncMock()
@@ -44,12 +68,15 @@ def session_with_page(tmp_path):
     ("go_back", ()), ("go_forward", ()), ("reload", ()),
 ])
 async def test_effect_failure_does_not_restart_the_action(tmp_path, name, args):
-    s, _ = session_with_page(tmp_path)
+    s, page = session_with_page(tmp_path)
     s._through_history = AsyncMock()
     s._drag_to = AsyncMock()
-    with pytest.raises(Closed):
+    with pytest.raises(Closed, match="lost reply"):
         await getattr(s, name)(*args)
+    if name == "set_input_files":
+        page.set_input_files.assert_awaited_once_with(*args)
     s._effect_start.assert_awaited_once()
+    s._effect_result.assert_awaited_once()
     s._recover_page.assert_awaited_once()
 
 
