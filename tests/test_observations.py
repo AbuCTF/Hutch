@@ -274,3 +274,50 @@ async def test_cancellation_wins_over_same_turn_delivery(cancel_first, legacy):
         await pending
     assert not log._waiters
     assert (await log.read()).items[0].type == "dialog"
+
+
+@pytest.mark.asyncio
+async def test_cursor_reads_only_the_unseen_tail():
+    from collections import deque
+
+    visits = []
+
+    class Counted(deque):
+        def __iter__(self):
+            for row in super().__iter__():
+                visits.append(row.seq)
+                yield row
+
+        def __reversed__(self):
+            for row in super().__reversed__():
+                visits.append(row.seq)
+                yield row
+
+    log = EventLog(start=93)
+    log._observations = Counted(maxlen=500)
+    for _ in range(501):
+        log._record("navigation")
+    assert not (await log.read(after=log.last)).items
+    assert not visits
+    cursor = log.last
+    for kind in ("popup", "navigation", "popup"):
+        log.emit(kind)
+    result = await log.read(after=cursor, types=["popup"])
+    assert [e.seq for e in result.items] == [cursor + 1, cursor + 3]
+    assert len(visits) <= 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capacity", [0, 1, 4, 500])
+async def test_replay_matches_reference_for_every_cursor(capacity):
+    log = EventLog(start=12, maxlen=capacity)
+    for i in range(25):
+        log._record("dialog" if i % 2 else "popup")
+    for cursor in [0, *range(12, log.last + 1)]:
+        for types in [None, [], ["popup"], ["download"]]:
+            result = await log.read(after=cursor, types=types)
+            expected = tuple(row for row in log._observations
+                             if row.seq > cursor and (not types or row.type in types))
+            assert result.items == expected
+            assert result.cursor == log.last
+            assert result.missed == max(0, log.last - capacity - max(cursor, 12))

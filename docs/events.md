@@ -31,6 +31,8 @@ invocations that launch new sessions cannot share a cursor.
   `missed` counts evictions since the cursor before filtering. The newest
   500 observations survive. On loss, reconcile current state before acting.
   Keep independent cursors for independent filters.
+  Reuse the returned cursor even after an empty poll. A caught-up reader
+  skips the retained history, and an incremental read examines only new rows.
 * A poll returns immediately by default. A finite nonnegative `timeout` in
   seconds waits until a match, loss, stream end or deadline. A quiet timeout
   returns empty items. Cancellation propagates and releases the waiter.

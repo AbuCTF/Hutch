@@ -4,6 +4,7 @@ import asyncio
 import time
 from collections import deque
 from dataclasses import dataclass
+from itertools import islice
 from uuid import uuid4
 
 
@@ -128,8 +129,17 @@ class EventLog:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         while True:
-            missed = max(0, self.last - len(self._observations) - max(after, self._start))
-            items = tuple(e for e in self._observations if e.seq > after and (not kinds or e.type in kinds))
+            pending = self.last - max(after, self._start)
+            missed = max(0, pending - len(self._observations))
+            # Unlike legacy rows, observations have contiguous sequence numbers.
+            if not pending:
+                items = ()
+            elif pending >= len(self._observations):
+                items = tuple(self._observations)
+            else:
+                items = tuple(islice(reversed(self._observations), pending))[::-1]
+            if kinds:
+                items = tuple(e for e in items if e.type in kinds)
             remaining = deadline - loop.time()
             if items or missed or remaining <= 0 or self.terminal is not None:
                 return ObservationBatch(self.stream_id, self.last, missed, self.terminal, items)
