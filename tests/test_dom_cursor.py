@@ -171,3 +171,35 @@ async def test_navigation_during_conditional_read_cannot_issue_a_cursor(tmp_path
     fresh = await s.page_state(dom_cursor=first["dom_cursor"], dom_patch=True)
     assert fresh["dom"] == "current" and not fresh.get("dom_patch")
     assert "obsolete" not in (fresh["changes"] or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat", [True, False])
+async def test_batch_cannot_pair_old_address_with_new_tree(tmp_path, repeat):
+    from unittest.mock import Mock
+
+    from hutch import Session, steps
+
+    s = Session("local", str(tmp_path))
+    page = Mock(url="about:blank")
+    s._require_page = lambda: page
+    calls = []
+
+    async def navigate(tab):
+        calls.append(tab)
+        if len(calls) == 1 or repeat:
+            tab.url = "data:text/html,editor"
+            s._dom_generation[tab] = object()
+            return '- button "obsolete" [ref=e1]'
+        return '- button "Save" [ref=e2]'
+
+    s._aria = navigate
+    run = steps.Run(s)
+    if repeat:
+        with pytest.raises(steps.StepError, match="navigation"):
+            await run.page()
+        assert run._raw is None
+    else:
+        await run.page()
+        assert run._raw[1] == page.url and "Save" in run._raw[2]
+    assert calls == [page, page]

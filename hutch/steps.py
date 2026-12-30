@@ -54,7 +54,7 @@ _VERBS = frozenset({"open", "back", "forward", "reload", "look", "find", "news",
                     "type", "replace", "select", "check", "uncheck", "press", "scroll", "drag", "upload", "wait", "dialog", "tab"})
 _ALSO = {"set": "type", "key": "press", "toggle": "check"}   # understood as well, for agents that know them from programs
 _READS = frozenset({"look", "find", "news", "read", "dialog"})
-_QUIET = frozenset({"type", "replace"})   # leaves names and refs as they were
+_EDITS = frozenset({"type", "replace"})
 
 _KIND_JS = """e => ({tag: e.tagName, type: (e.type || '').toLowerCase(),
     suggests: e.getAttribute('role') === 'combobox' || e.type === 'search' || !!e.getAttribute('aria-autocomplete')
@@ -197,8 +197,16 @@ class StepError(Exception):
     """Written for the agent: why a step was not done."""
 
 
+class _UnstablePage(StepError):
+    """Navigation invalidated both attempts to read the same tab."""
+
+
 class _BeforeDispatch(StepError):
     """The selected page changed before the step handler could start."""
+
+
+class _ElementChanged(StepError):
+    """An earlier edit changed the intended control before dispatch."""
 
 
 class _ClipboardCallbackError(StepError):
@@ -489,6 +497,7 @@ class Run:
         self.dismissals = 0   # dialogs that the steps want dismissed
         self.whole = False    # whether to show all of the page and not only its changes
         self._page = None     # the last snapshot's lines, until a step may have changed them
+        self._before_edit = None
         self._raw = None
         self._step_page = None
         self._followed_tab = session._followed_tab
@@ -501,9 +510,17 @@ class Run:
         """The active tab as reader lines."""
         if self._page is None or fresh:
             tab = self.s._require_page()
-            taken = time.monotonic()
-            self._raw = (tab, tab.url, await self.s._aria(tab), taken)
-            self._page = reader.lines(self._raw[2])
+            for _ in range(2):
+                url, generation = tab.url, self.s._dom_generation.get(tab)
+                taken = time.monotonic()
+                tree = await self.s._aria(tab)
+                if url == tab.url and generation is self.s._dom_generation.get(tab):
+                    self._raw = (tab, url, tree, taken)
+                    self._page = reader.lines(tree)
+                    break
+            else:
+                self._page = self._raw = None
+                raise _UnstablePage("navigation interrupted the page read twice. Use look when the page settles.")
         return self._page
 
     async def recall(self):
@@ -595,6 +612,34 @@ class Run:
         self._step_page, self._followed_tab = tab, followed
         return tab
 
+    @staticmethod
+    def _candidates(target, page, raw):
+        if target.ref:
+            return [n for n in reader.controls(page) if n.ref == target.ref]
+        matches = reader.match(page, target.name, target.role)
+        if target.beside and matches:
+            matches = reader.beside(raw, page, matches, target.beside)
+        return matches
+
+    async def _after_edit(self, step, tab):
+        """An input handler can relabel, replace or duplicate a later control."""
+        previous, (old_tab, url, raw, _), generation = self._before_edit
+        self._before_edit = None
+        if tab is not old_tab or tab.url != url or generation is not self.s._dom_generation.get(tab):
+            raise _ElementChanged
+        current = await self.page(fresh=True)
+        self._batch_page(allow_popup=False)
+        if tab.url != url or generation is not self.s._dom_generation.get(tab):
+            raise _ElementChanged
+        for target in (step.target, step.to):
+            if target is None:
+                continue
+            old = self._candidates(target, previous, raw)
+            if len(old) == 1:
+                new = self._candidates(target, current, self._raw[2])
+                if len(new) != 1 or (old[0].ref, old[0].role, old[0].name) != (new[0].ref, new[0].role, new[0].name):
+                    raise _ElementChanged
+
     async def step(self, step, last):
         tab = self._batch_page(allow_popup=True)
         if step.verb != "type":
@@ -619,9 +664,17 @@ class Run:
             raise StepError(f"this route was never on {_routes.host_of(note['url']) or 'this page'}, only on "
                             + ", ".join(step.route["hosts"]))
         note["pages"] = self._used
+        if self._before_edit and step.target and step.verb not in _READS:
+            await self._after_edit(step, tab)
+        generation = self.s._dom_generation.get(tab) if step.verb in _EDITS and tab else None
         settle = await getattr(self, f"_{step.verb}")(step)
-        if step.verb not in _READS | _QUIET:
-            self._page = None
+        if step.verb not in _READS:
+            if step.verb in _EDITS and self._page is not None:
+                # An expectation can replace _page before the next action.
+                self._before_edit = (self._page, self._raw, generation)
+            else:
+                self._before_edit = None
+                self._page = None
         if last:
             await self._keep_typed()
         if step.expect is not None:
@@ -1243,6 +1296,10 @@ async def _steps(session, r, steps, limit, report=None):
         seq = session.events.last
         try:
             await within(r.now, r.step(step, i == len(steps) - 1), deadline)
+        except _ElementChanged:
+            record("not_started", "element_changed")
+            error = f"{step.where()} was not started because the control changed after editing. Use look and check the target."
+            break
         except _BeforeDispatch as exc:
             record("not_started", f"target_{exc}")
             error = f"{step.where()} was not started because the target {exc}. Select a tab and check its state first."
@@ -1349,6 +1406,9 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None, re
     seen = session._seen.get(now) if now else None
     try:
         shown = await r.show() if r.acted else ""
+    except _UnstablePage as exc:
+        shown = ""
+        notes.append(str(exc))
     finally:
         held = await looking if looking else None
     if done and session._journal and session._journal[-1]["step"] is steps[done - 1] and shown:

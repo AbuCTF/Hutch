@@ -34,3 +34,80 @@ async def test_named_ref_cannot_follow_a_replacement(tmp_path, driver, change):
         assert not result["ok"] and result["done"] == 0
         assert original in result["error"] and "no longer" in result["error"]
         assert (await session.do(f'click {current} "Send"'))["title"] == "sent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver", ["playwright", "patchright"])
+async def test_edits_cannot_redirect_a_later_action(tmp_path, driver):
+    mutations = [
+        "b.textContent='Archive'",
+        "b.textContent='Save and send'",
+        "b.after(b.cloneNode(true))",
+        "b.replaceWith(b.cloneNode(true))",
+        "b.setAttribute('aria-label','Discard')",
+    ]
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        s = await pool.create("edits", private=True, driver=driver, headless=True)
+        page = s._require_page()
+        for change in mutations:
+            await page.set_content(f"""<title>quiet</title><label>Note<input oninput="{change}"></label>
+                <button id=b onclick="document.title='sent'">Save</button>""")
+            result = await s.do('type "Note" "Mira"\nclick "Save"\nread document.title', report=True)
+            assert await page.title() == "quiet" and result["done"] == 1, change
+            assert [row["status"] for row in result["report"]] == ["completed", "not_started"]
+            assert result["report"][-1]["reason"] == "element_changed"
+            assert "look" in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_replacement_field_cannot_take_next_input(tmp_path):
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        s = await pool.create("edits", private=True, headless=True)
+        page = s._require_page()
+        await page.set_content("""<label>First<input oninput="b.setAttribute('aria-label','Other')"></label>
+            <input id=b aria-label="Last" oninput="document.title='typed'">""")
+        result = await s.do('type "First" "A"\ntype "Last" "B"', report=True)
+        assert result["done"] == 1 and await page.input_value("#b") == ""
+        assert result["report"][-1]["reason"] == "element_changed"
+
+
+@pytest.mark.asyncio
+async def test_edit_expectation_cannot_authorize_renamed_save(tmp_path):
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        s = await pool.create("edits", private=True, headless=True)
+        page = s._require_page()
+        await page.set_content("""<title>quiet</title>
+            <label>Note<input oninput="b.textContent='Save and send'; msg.textContent='Ready'"></label>
+            <p id=msg></p><button id=b onclick="document.title='sent'">Save</button>""")
+        result = await s.do('type "Note" "Mira" => "Ready"\nclick "Save"', report=True)
+        assert result["done"] == 1 and await page.title() == "quiet"
+        assert result["report"][-1]["reason"] == "element_changed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["rename", "clone", "duplicate", "stable", "new"])
+async def test_edit_preflight_matches_exact_control(tmp_path, change):
+    from unittest.mock import AsyncMock, Mock
+
+    from hutch import Session
+
+    s = Session("local", str(tmp_path))
+    tab = Mock(url="about:blank", is_closed=Mock(return_value=False))
+    s._active_page = s._require_page = lambda: tab
+    run = steps.Run(s)
+    run._step_page = tab
+    save = '- button "Save" [ref=e1]'
+    old = "" if change == "new" else save
+    s._aria = AsyncMock(return_value=old)
+    prior = await run.page()
+    run._before_edit = (prior, run._raw, None)
+    clone = save.replace("e1", "e2")
+    s._aria.return_value = {"rename": save.replace("Save", "Save and send"), "clone": clone,
+                            "duplicate": save + "\n" + clone}.get(change, save)
+    action, = steps.parse('click "Save"')
+    if change in ("new", "stable"):
+        await run._after_edit(action, tab)
+        assert (await run.resolve(action.target)).ref == "e1"
+    else:
+        with pytest.raises(steps._ElementChanged):
+            await run._after_edit(action, tab)

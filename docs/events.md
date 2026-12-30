@@ -107,6 +107,7 @@ and approval details. Other fields of the legacy result can contain page content
 | stopped | dialog_dismissed, hold_lost, browser_closed, load_refused or write_refused | The handler returned and counts toward done. Honor the stop. Resolve the policy or session state before proceeding. |
 | uncertain | step_error, timeout, clipboard_callback, target_changed or browser_closed | The handler raised. Inspect state before deciding what to do. Even a failed expectation can follow a successful submission. |
 | not_started | deadline, target_closed or target_changed | This line did not run. Check the target and earlier effects before resuming. |
+| not_started | element_changed | A control changed after an edit. Use `look` to identify the intended control again. Keep earlier completed edits. |
 
 Hutch remembers the active page before preflight. It checks page identity
 between lines, after preparation and when an element lookup returns. If the previous tab closes unexpectedly or another tab takes
@@ -124,6 +125,19 @@ prepared for the old target stops. For an intentional popup flow, wait for
 expected content on the new page and verify its identity before submitting.
 These checks cannot establish the origin of a popup or detect every document
 replacement within the same tab. A page can still close after input dispatch.
+
+Typing and replacing text can run input handlers. Before the next targeted
+action in that batch, Hutch refreshes the tree when it has a pre-edit view.
+If a previously unique control now has a different ref, role or name, is
+missing, or has become ambiguous, the action stops. A newly revealed control
+can still be selected by name. An expectation such as `=> "Ready"` does not
+approve a changed control. This check cannot detect changes confined to
+application code, such as a new click handler behind an identical button.
+
+If navigation overlaps a batch snapshot, Hutch discards the mixed result
+and tries the read once more. A second interruption stops a lookup. During
+the final report it leaves the page text empty and adds a note so the caller
+can still inspect the step results. Only the observation is retried.
 
 The first stop ends the report. Later steps were never dispatched. A preflight
 exception, cancellation or lost response can leave the caller with no report.
