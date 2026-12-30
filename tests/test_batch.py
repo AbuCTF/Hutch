@@ -171,3 +171,76 @@ async def test_cancel_waits_for_approval_cleanup_and_ignores_late_answer(tmp_pat
         release.set()
         await asyncio.wait_for(asyncio.gather(pending, *callbacks, return_exceptions=True), 2)
     assert pending.cancelled() and callbacks[0].done() and not s._held[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_repeated_cancel_keeps_batch_until_child_settles(tmp_path, monkeypatch, cleanup_fails):
+    from hutch.errors import NotReady
+
+    session = Session("local", str(tmp_path))
+    started, cleaning, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    children = []
+
+    async def work():
+        children.append(asyncio.current_task())
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await finish.wait()
+            if cleanup_fails:
+                raise RuntimeError("cleanup failed")
+
+    async def run(session, text, **kwargs):
+        if text == "owner":
+            await steps.within(lambda: 0, work(), 30)
+        return text
+
+    monkeypatch.setattr(steps, "run", run)
+    task = asyncio.create_task(session.do("owner"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        await asyncio.wait_for(cleaning.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        with pytest.raises(NotReady):
+            await session.do("second")
+    finally:
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(task, *children, return_exceptions=True), 2)
+    assert task.cancelled() and children[0].done()
+    assert await session.do("third") == "third"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_timeout_drains_work_even_if_caller_cancels_during_cleanup(cancel):
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def work():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            raise RuntimeError("late cleanup failure")
+
+    child = asyncio.create_task(work())
+    await asyncio.wait_for(started.wait(), 2)
+    owner = asyncio.create_task(steps.within(lambda: 10, child, 5))
+    try:
+        await asyncio.wait_for(cleaning.wait(), 2)
+        if cancel:
+            owner.cancel()
+            await asyncio.sleep(0)
+        assert not owner.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(owner, child, return_exceptions=True), 2)
+    with pytest.raises(asyncio.CancelledError if cancel else asyncio.TimeoutError):
+        owner.result()

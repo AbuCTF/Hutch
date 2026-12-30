@@ -153,7 +153,10 @@ can still inspect the step results. Only the observation is retried.
 
 The first stop ends the report. Later steps were never dispatched. A preflight
 exception, cancellation or lost response can leave the caller with no report.
-Cancellation propagates. It cannot recall input already delivered to a browser.
+Cancellation propagates after the active step finishes unwinding. Repeated
+cancellation does not free the batch for another caller during that cleanup.
+Keep callback cleanup bounded. Cancelling cannot recall input already
+delivered to a browser.
 Never automatically replay a batch on disconnect.
 
 ### Resuming a queue

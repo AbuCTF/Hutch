@@ -1275,11 +1275,22 @@ async def within(now, work, deadline):
             if left <= 0:
                 raise asyncio.TimeoutError
             await asyncio.wait({task}, timeout=max(0.05, left))
-        return task.result()
-    finally:
-        if not task.done():
-            task.cancel()
-            await asyncio.wait({task})
+    except BaseException:
+        # A second cancellation must not release the session while the
+        # step is still unwinding an approval, input or clipboard callback.
+        task.cancel()
+        interrupted = None
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError as exc:
+                interrupted = exc
+        if not task.cancelled():
+            task.exception()  # observe cleanup failure without replacing the original stop
+        if interrupted is not None:
+            raise interrupted
+        raise
+    return task.result()
 
 
 def _boundary(session):
