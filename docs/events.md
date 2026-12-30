@@ -140,6 +140,29 @@ listener for the next event without skipping a neighbor in this dispatch.
 `on_close` reports unexpected browser loss. Use the observation stream
 for deliberate shutdown as well.
 
+## Waiting for a document
+
+`await session.wait_for_load_state("domcontentloaded")` checks the
+current document. An already loaded page can satisfy this call
+immediately. To wait for a destination use
+`await session.wait_for(url="**/receipt", timeout=15000)`. This checks
+the driver's URL pattern and waits for load on the selected tab.
+Neither wait starts a navigation. Check a job-specific condition on
+the destination before proceeding.
+
+Timeouts use milliseconds and default to 30,000. Zero disables the
+timer. A timeout raises the driver's `TimeoutError`. A lost or replaced
+tab raises `NotReady`. Reselect the target and check the document
+before deciding whether to wait again. A new navigation can supersede
+a pending load notification. If the document or its frame tree changes
+during the final read, request fresh state.
+
+Cancellation removes the waiter's subscriptions. Allow a short cleanup
+interval for the driver's own listeners to retire. In particular,
+`networkidle` has no public page event. Hutch uses the driver's native
+wait in intervals of at most 200 ms. An idle network cannot confirm a
+save or that an application finished rendering.
+
 ## Waiting for one network event
 
 `wait_for_request(url_glob, timeout=30000)` and
@@ -179,6 +202,9 @@ Consulted 2026-12-30. Playwright Python 1.66.1
 distinguishes headers from transfer completion and redirects.
 [Page requests](https://playwright.dev/python/docs/api/class-page#page-requests)
 describes differences in retention between listeners and the recent list.
+[Frame load state](https://playwright.dev/python/docs/api/class-frame#frame-wait-for-load-state)
+and [URL waits](https://playwright.dev/python/docs/api/class-frame#frame-wait-for-url)
+inform cached readiness and URL matching.
 
 Consulted 2026-12-29. [CDP Target, tip of tree](https://chromedevtools.github.io/devtools-protocol/tot/Target/)
 distinguishes targets, attached sessions and crashes. [CDP Page, tip of tree](https://chromedevtools.github.io/devtools-protocol/tot/Page/)

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
-from . import _network_wait
+from . import _document_wait, _network_wait
 from . import browser as _browser
 from . import challenge as _challenge
 from . import devtools as _devtools
@@ -922,6 +922,7 @@ class Session:
         self._chooser_cleanups = set()
         self._downloads = {}
         self._popup_waiters = {}
+        self._popup_reports = set()
         self._disconnect_waiters = set()
         self._browser_cdp = None
         self._cdp_lock = asyncio.Lock()
@@ -1765,7 +1766,9 @@ class Session:
             (self._take if opener in self._mine or self._target_ids.get(opener) in self._leased else self._claim)(popup)
         elif opener in self._watched:
             self._watch(popup)
-        asyncio.ensure_future(self._report_popup(opener, popup, self.events))
+        report = asyncio.create_task(self._report_popup(opener, popup, self.events))
+        self._popup_reports.add(report)
+        report.add_done_callback(self._popup_reports.discard)
 
     def _maybe_follow_new_tab(self, page):
         """Follow a tab opened as a direct result of an agent action -- a verify link's target=_blank, which
@@ -1787,8 +1790,11 @@ class Session:
         asyncio.ensure_future(_bring_front())
 
     async def _report_popup(self, opener, popup, stream):
+        if stream.terminal or stream is not self.events:
+            return
         try:
-            await popup.wait_for_load_state("commit", timeout=5000)
+            with self._until_disconnect() as lost:
+                await _document_wait.wait(popup, lost, "commit", 5000)
         except Exception:
             pass
         stream.emit("popup", target_id=self._target_ids.get(popup), tab=self._tab(popup), opener=self._tab(opener),
@@ -2539,37 +2545,11 @@ class Session:
 
     @staticmethod
     async def _settle_tab(page, lost, deadline):
-        """Give an attached document time to load without leaving a driver waiter on cancellation."""
-        ready = asyncio.get_running_loop().create_future()
-
-        def loaded(*_):
-            if not ready.done():
-                ready.set_result(None)
-
-        def closed(*_):
-            if not lost.done():
-                lost.set_result(None)
-
-        listeners = []
-        try:
-            for kind, callback in (("domcontentloaded", loaded), ("close", closed), ("crash", closed)):
-                page.on(kind, callback)
-                listeners.append((kind, callback))
-            # A tab may already be ready. Probe the driver's cached load state once, after subscribing.
-            # Patchright retains listeners if its own timer is cancelled. Let that short probe finish.
-            # Bound cleanup separately in case the driver stops honouring its own timeout.
-            limit = min(0.25, max(0, deadline - time.monotonic()))
-            probe = asyncio.create_task(asyncio.wait_for(page.wait_for_load_state("domcontentloaded", timeout=1), limit))
-            await drain(probe)
-            try:
-                probe.result()
-            except _driver.TIMEOUTS + (asyncio.TimeoutError,):
-                await asyncio.wait({ready, lost}, timeout=max(0, deadline - time.monotonic()),
-                                   return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            ready.cancel()
-            for kind, callback in listeners:
-                page.remove_listener(kind, callback)
+        """Give an attached tab the rest of the selection budget to load."""
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            with contextlib.suppress(*_driver.TIMEOUTS):
+                await _document_wait.wait(page, lost, "domcontentloaded", remaining * 1000)
 
     async def use_tab(self, target_id):
         """Drive the tab with this target id from now on, even one another agent holds: asked for by name."""
@@ -2834,7 +2814,8 @@ class Session:
             if not wait_after:
                 return None, None
             try:
-                await page.wait_for_load_state(wait_after, timeout=timeout)
+                with self._until_disconnect() as lost:
+                    await _document_wait.wait(page, lost, wait_after, timeout)
                 return (True if wait_after == "networkidle" else None), None
             except _driver.TIMEOUTS:
                 return False, "network_idle_timeout" if wait_after == "networkidle" else "load_state_timeout"
@@ -2851,10 +2832,15 @@ class Session:
                     if attempt or page.is_closed():
                         return False, f"dom_quiet_error: {type(exc).__name__}"
                     with contextlib.suppress(Exception):
-                        await page.wait_for_load_state("domcontentloaded", timeout=_DOM_QUIET_MAX)
+                        with self._until_disconnect() as lost:
+                            await _document_wait.wait(page, lost, "domcontentloaded", _DOM_QUIET_MAX)
 
-        (network_ok, network_reason), (dom_ok, dom_reason) = await asyncio.gather(
-            network_idle(), dom_quiet())
+        checks = (asyncio.create_task(network_idle()), asyncio.create_task(dom_quiet()))
+        try:
+            (network_ok, network_reason), (dom_ok, dom_reason) = await asyncio.gather(*checks)
+        finally:
+            # gather can return when only the first cancelled check has finished.
+            await cancel_and_drain(*checks)
         reasons = [reason for reason in (network_reason, dom_reason) if reason]
         return {
             "network_idle": network_ok,
@@ -3768,6 +3754,25 @@ class Session:
                 await page.evaluate(_solver.hook_js(self._solver_key), **_driver.main_world(page))
         return {"armed": True, "key": self._solver_key}
 
+    async def _wait_for_document(self, page, state, timeout, *, url=None):
+        stream = self.events
+        target = self._target_ids.get(page)
+
+        def check():
+            if (stream is not self.events or stream.terminal or page.is_closed() or self._shown_page() is not page
+                    or (target is not None and self._target_ids.get(page) != target)):
+                raise NotReady("the tab changed during the wait. Check the open tabs.")
+
+        with self._until_disconnect() as lost:
+            await _document_wait.wait(page, lost, state, timeout, url=url)
+        check()
+        document = self._dom_generation.get(page)
+        result = await self.page_state()
+        check()
+        if self._dom_generation.get(page) is not document:
+            raise NotReady("the document changed while reading the result. Check the tab and wait again.")
+        return result
+
     @_retry_on_disconnect
     async def wait_for(self, selector=None, *, state="visible",
                        url=None, timeout=30000):
@@ -3777,7 +3782,7 @@ class Session:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
         if url:
-            await page.wait_for_url(url, timeout=timeout)
+            return await self._wait_for_document(page, "load", timeout, url=url)
         elif selector:
             await page.wait_for_selector(self._at(selector), state=state, timeout=timeout)
         return await self.page_state()
@@ -4708,11 +4713,9 @@ class Session:
         await page.wait_for_function(expression, timeout=timeout)
         return await self.page_state()
 
-    @_retry_on_disconnect
     async def wait_for_load_state(self, state="load", *, timeout=30000):
-        page = self._require_page()
-        await page.wait_for_load_state(state, timeout=timeout)
-        return await self.page_state()
+        """Wait on the selected tab for the given load state. Timeout in milliseconds."""
+        return await self._wait_for_document(self._require_page(), state, timeout)
 
     async def wait_for_response(self, url_glob, *, timeout=30000, body=0):
         """Wait on this tab for the first matching response. The timeout in milliseconds
@@ -5982,7 +5985,7 @@ class Session:
         self._release_all()
         try:
             self._stop_watchdog()
-            await drain(*self._chooser_cleanups)
+            await drain(*self._chooser_cleanups, *self._popup_reports)
             await self._stop_response_hook()
             await self._drop_cdp()
             if self._browser:
@@ -6026,7 +6029,7 @@ class Session:
     async def _finish(self, keep_browser):
         if self._close_task is None or self._close_task.done():
             if not self._context:
-                await drain(*self._chooser_cleanups)
+                await drain(*self._chooser_cleanups, *self._popup_reports)
                 await self._stop_response_hook()
                 return
             self._close_task = asyncio.create_task(self._teardown(keep_browser=keep_browser))
