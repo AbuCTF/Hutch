@@ -2,7 +2,6 @@ import asyncio
 import functools
 import http.server
 import os
-import shutil
 import threading
 
 import pytest
@@ -10,7 +9,6 @@ import pytest_asyncio
 
 from hutch.pool import Pool
 
-_TEST_BASE = os.path.expanduser("~/.hutch/test-actions-profiles")
 _FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 
 _FORM_PAGE = """data:text/html,
@@ -39,16 +37,9 @@ _FORM_PAGE = """data:text/html,
 
 
 @pytest_asyncio.fixture
-async def pool():
-    if os.path.isdir(_TEST_BASE):
-        shutil.rmtree(_TEST_BASE)
-    os.makedirs(_TEST_BASE, exist_ok=True)
-    p = Pool(base_dir=_TEST_BASE, max_sessions=5)
-    await p.start()
-    yield p
-    await p.stop()
-    if os.path.isdir(_TEST_BASE):
-        shutil.rmtree(_TEST_BASE)
+async def pool(tmp_path):
+    async with Pool(base_dir=str(tmp_path / "profiles")) as p:
+        yield p
 
 
 @pytest_asyncio.fixture
@@ -160,29 +151,30 @@ class TestCookiesAndStorage:
         assert "localStorage" in store
         assert "sessionStorage" in store
 
-    async def test_set_storage(self, pool):
-        s = await pool.create("act-st2", headless=True)
+    @pytest.mark.parametrize("driver", ["playwright", "patchright"])
+    async def test_set_storage(self, pool, local_document, driver):
+        s = await pool.create("act-st2", headless=True, driver=driver)
         page = await s.new_page()
-        await page.goto(_FORM_PAGE)
-        await asyncio.sleep(0.2)
-        try:
-            await s.set_storage("token", "abc123")
-            val = await s.evaluate('localStorage.getItem("token")')
-            assert val == "abc123"
-        except Exception:
-            pytest.skip("localStorage not available on data: URLs")
+        await page.goto(local_document)
+        await s.set_storage("theme", "abc123")
+        assert await s.evaluate('localStorage.getItem("theme")') == "abc123"
+        other = await s.new_page()
+        await other.goto(local_document)
+        assert (await s.storage())["localStorage"]["theme"] == "abc123"
 
-    async def test_set_session_storage(self, pool):
-        s = await pool.create("act-st3", headless=True)
+    @pytest.mark.parametrize("driver", ["playwright", "patchright"])
+    async def test_set_session_storage(self, pool, local_document, driver):
+        s = await pool.create("act-st3", headless=True, driver=driver)
         page = await s.new_page()
-        await page.goto(_FORM_PAGE)
-        await asyncio.sleep(0.2)
-        try:
-            await s.set_storage("csrf", "xyz", session_storage=True)
-            val = await s.evaluate('sessionStorage.getItem("csrf")')
-            assert val == "xyz"
-        except Exception:
-            pytest.skip("sessionStorage not available on data: URLs")
+        await page.goto(local_document)
+        await s.set_storage("layout", "xyz", session_storage=True)
+        assert await s.evaluate('sessionStorage.getItem("layout")') == "xyz"
+        await page.reload()
+        assert (await s.storage())["sessionStorage"]["layout"] == "xyz"
+        other = await s.new_page()
+        await other.goto(local_document)
+        assert "layout" not in (await s.storage())["sessionStorage"]
+        assert await page.evaluate('sessionStorage.getItem("layout")') == "xyz"
 
 
 # v0.41 action-layer robustness (React controlled fill, Radix/hidden-input redirect), served from local fixtures.
