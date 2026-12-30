@@ -90,6 +90,28 @@ inform single resolution. [Tokio broadcast](https://docs.rs/tokio/latest/tokio/s
 informs explicit lag reporting and bounded replay. Links without a fixed version
 refer to the rolling documentation on the consultation date.
 
+## Manual review
+
+`await session.await_human("Review totals", screenshot=False, stay_paused=True)`
+lets a person review the current page. Disable screenshots when the host already
+shows the browser. The operator can call `session.resume()`. Wait for the handoff
+to return before driving the session again. Resuming signals that control is
+available. It does not approve a transaction or confirm a submission.
+
+One `Session` accepts one handoff at a time, including preparation and reporting.
+A competing handoff or `do` raises `hutch.errors.NotReady` before it starts.
+An existing batch can request a review by directly awaiting `await_human` in
+its `before` callback. A separate task cannot take over the batch. Make the
+approval decision independently and return `True` only if it still applies.
+If a timeout leaves the session paused, the batch stops with its existing
+step report and omits the final page, title and URL. A later pause belongs to
+its own reviewer. Closing or replacing the connection ends an active review
+with `closed`. A disconnect during preparation raises before publishing a request.
+
+This is per Python session object. Serialize direct calls and access from other
+processes in the host. Avoid putting private data in a reason or sharing raw
+handoff events, which can contain local paths and page addresses.
+
 ## Action boundaries
 
 `Session.do(steps, report=True)` adds a JSON-compatible `report` list. The default

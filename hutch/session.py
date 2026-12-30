@@ -770,6 +770,8 @@ def _one_batch(fn):
     async def wrapper(self, *args, **kwargs):
         if self._batch_active:
             raise NotReady("another batch is active. This batch did not start. Check the page after the first batch ends.")
+        if self._handoff_active:
+            raise NotReady("a handoff is active. This batch did not start. Check the page after the handoff ends.")
         self._batch_active = True
         try:
             return await fn(self, *args, **kwargs)
@@ -853,6 +855,7 @@ class Session:
         self.state = SessionState.ACTIVE
         self.pause_reason = None
         self.handoff_request = None  # what await_human is waiting on, while it waits
+        self._handoff_active = False
 
         self._context = None
         self._browser = None
@@ -883,6 +886,7 @@ class Session:
         self._load_rule = None    # (callback, frames) of hold_loads
         self._write_rule = None   # (callback, what goes without a question) of hold_writes
         self._batch_active = False
+        self._approval_task = None
         self._step = None         # the number of the step of do() that is being carried out
         self._load_hold = None
         self._unheld = False      # the hold broke: nothing may load until it is back
@@ -4942,9 +4946,13 @@ class Session:
     def pause(self, reason="manual"):
         if self.state == SessionState.PAUSED:
             return
+        self._pause(reason)
+
+    def _pause(self, reason):
         self.state = SessionState.PAUSED
         self.pause_reason = reason
-        self._resume_event.clear()
+        # Capture this pause even when an on_pause callback resumes and pauses again.
+        signal = self._resume_event = asyncio.Event()
         self._load_drop = 0.0
         if not self.headless:
             for page in list(self._agent_pages):
@@ -4955,6 +4963,7 @@ class Session:
                 cb(self.name, reason)
             except Exception:
                 pass
+        return signal
 
     def resume(self):
         if self.state != SessionState.PAUSED:
@@ -5179,9 +5188,22 @@ class Session:
 
         Nothing here answers a challenge. A person does that in the window, or in
         ``hutch show NAME`` when the browser is headless.
+        Only one handoff can own this Session, including setup and final reporting.
         """
+        if self._handoff_active:
+            raise NotReady("a handoff is already active. Wait for its result before starting another.")
+        if self._batch_active and self._approval_task is not asyncio.current_task():
+            raise NotReady("a batch is active. Wait for it to finish before starting a handoff.")
+        self._handoff_active = True
+        try:
+            return await self._await_human(reason, until, timeout, poll, screenshot, artifacts, stay_paused)
+        finally:
+            self._handoff_active = False
+
+    async def _await_human(self, reason, until, timeout, poll, screenshot, artifacts, stay_paused):
         from hutch import handoff as _handoff
         check, needed = _handoff.condition(until)
+        stream = self.events
         if not self.is_alive:
             raise RuntimeError(f"session '{self.name}' not launched")
         page = self._active_page()
@@ -5197,6 +5219,8 @@ class Session:
             except Exception as exc:
                 _log.warning("session '%s': handoff screenshot failed: %s", self.name, exc)
         before = await self._handoff_marks(page)
+        if stream is not self.events or stream.terminal or not self.is_alive:
+            raise NotReady("the browser closed during handoff setup. Check the session before trying again.")
         started = time.time()
         self.handoff_request = {
             "session": self.name,
@@ -5217,22 +5241,23 @@ class Session:
                                        if k != "session"})
         if self.state == SessionState.PAUSED:
             self.pause_reason = reason  # already paused by a health alert: callbacks have fired
+            signal = self._resume_event
         else:
-            self.pause(reason)
+            signal = self._pause(reason)
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, timeout)
         outcome, streak = "timeout", 0
         try:
             while True:
-                if self._resume_event.is_set():
+                if stream is not self.events or stream.terminal or not self.is_alive:
+                    outcome = "closed"
+                    break
+                if signal.is_set():
                     outcome = "resumed"
                     break
                 if self.profile_dir and _handoff.resume_requested(self.profile_dir, started):
                     outcome = "resumed"
-                    break
-                if not self.is_alive:
-                    outcome = "closed"
                     break
                 if check is not None:
                     try:
@@ -5247,26 +5272,28 @@ class Session:
                 if remaining <= 0:
                     break
                 try:
-                    await asyncio.wait_for(self._resume_event.wait(), min(poll, remaining))
+                    await asyncio.wait_for(signal.wait(), min(poll, remaining))
                 except asyncio.TimeoutError:
                     pass
         finally:
             if self.profile_dir:
                 _handoff.clear_request(self.profile_dir)
             self.handoff_request = None
-            if self.is_alive:
-                if not (stay_paused and outcome == "timeout"):
-                    self.resume()
-            elif self.state == SessionState.PAUSED:
-                self.state = SessionState.HIBERNATED
-                self.pause_reason = None
-                self._resume_event.set()
+            if self.events is stream and signal is self._resume_event:
+                if self.is_alive and not stream.terminal:
+                    if not (stay_paused and outcome == "timeout"):
+                        self.resume()
+                elif self.state == SessionState.PAUSED:
+                    self.state = SessionState.HIBERNATED
+                    self.pause_reason = None
+                    signal.set()
         waited = round(time.time() - started, 2)
-        page = self._active_page() if self.is_alive else None
+        current = self.events is stream and signal is self._resume_event and not stream.terminal
+        page = self._active_page() if current and self.is_alive else None
         url = page.url if page else None
         report = await self._handoff_report(page, before, outcome)
-        self.events.emit("handoff_end", outcome=outcome, reason=reason, waited_s=waited, url=url,
-                         person_acted=report["person_acted"])
+        stream.emit("handoff_end", outcome=outcome, reason=reason, waited_s=waited, url=url,
+                    person_acted=report["person_acted"])
         return {"outcome": outcome, "reason": reason, "waited_s": waited, "screenshot": shot,
                 "url": url, **report}
 
@@ -5323,7 +5350,7 @@ class Session:
         if self.state == SessionState.PAUSED:
             raise NotReady(
                 f"session '{self.name}' is paused ({self.pause_reason}) "
-                "— resolve the challenge and call resume()")
+                "— finish the manual review and call resume()")
         if self.state == SessionState.HIBERNATED:
             raise NotReady(f"session '{self.name}' is hibernated — relaunch first")
         if self._unheld:

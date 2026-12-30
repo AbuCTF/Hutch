@@ -742,6 +742,7 @@ class Run:
             raise StepError(f"nobody approved it ({why})")
         if answer.result() is not True:
             raise StepError("it was not approved" + (f": {answer.result()}" if isinstance(answer.result(), str) else ""))
+        self.s._require_active()
         if node is None and focused is None:
             same = tab is self.s._active_page() and (tab.url if tab else "") == told["url"]
         else:
@@ -759,8 +760,12 @@ class Run:
             raise StepError("the page changed while it was being approved")
 
     async def _answer(self, told, element):
-        answer = self.before(told, element)
-        return await answer if inspect.isawaitable(answer) else answer
+        self.s._approval_task = asyncio.current_task()
+        try:
+            answer = self.before(told, element)
+            return await answer if inspect.isawaitable(answer) else answer
+        finally:
+            self.s._approval_task = None
 
     async def _again(self, node):
         """The same element in a fresh look at the page. Chrome's tree gives a renamed element a new ref."""
@@ -1435,6 +1440,14 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None, re
             session._dialog_plans.pop()
             r.said.append("note: no dialog came, so the answer for it was dropped")
     notes = []
+    if session.state.value == "paused":
+        # A reviewer can keep control after an approval timeout. Do not
+        # inspect the page or discard the report trying to read it.
+        return session.redact({
+            **({"report": rows} if report else {}),
+            "ok": False, "done": done, "steps": len(steps),
+            "error": error or "the session is paused. Check the page after manual review.",
+            "url": "", "title": "", "said": r.said, "page": "", "notes": notes, "since": started, "routes": []})
     if session.auto_clear and r.acted:
         challenge = await session._intercept_challenge()
         if challenge:
