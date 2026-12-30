@@ -196,6 +196,23 @@ review the destination and start a new batch. This check cannot detect
 changes confined to application code, such as a new click handler behind
 an identical button.
 
+With `before=callback`, Hutch checks the native submit button and effective
+form action, method, encoding, target and validation setting around the
+approval. This includes the default submitter for Enter and button-specific
+overrides. The callback still receives `form_button`. The comparison adds
+no form destination or other fields to the callback or action report.
+For `type … enter` and targeted Enter or Space, Hutch checks again after
+typing or focusing, in the final focus lookup. If those settings changed,
+it withholds the key. The line can be `uncertain` because typing may already
+have run input handlers. Check the current field and server state before
+continuing. Never replay the whole line automatically.
+
+This checks native settings at specific points. Scripts can still change
+the page after a check or send a request independently. Use `hold_writes`
+for request approval. See the [HTML form submission rules](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm)
+and [implicit submission](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission)
+(reviewed 2026-12-30).
+
 If navigation overlaps a batch snapshot, Hutch discards the mixed result
 and tries the read once more. A second interruption stops a lookup. During
 the final report it leaves the page text empty and adds a note so the caller

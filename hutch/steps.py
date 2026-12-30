@@ -143,24 +143,13 @@ _COVER_JS = r"""e => {
 }"""
 
 
-# What a step is about to use. ``values`` are the texts typed into fields that its name could have been made from.
-# ``sends``: this step presses Enter or the space bar on it, or clicks it.
-_FACTS_JS = r"""(e, [does, editing]) => {
+# Shared by the approval check and the last focus check before a keypress.
+_SUBMISSION_JS = r"""
     const up = n => n.assignedSlot || n.parentNode || n.host;
     const near = (n, css) => { for (; n && n !== document; n = up(n)) if (n.matches && n.matches(css)) return n; return null; };
     const text = n => (n.getAttribute('aria-label') || n.value || n.innerText || n.title || n.alt || '').replace(/\s+/g, ' ').trim();
     const sends = n => n && !n.disabled && n.form && (n.tagName === 'BUTTON' ? n.type === 'submit'
         : n.tagName === 'INPUT' && (n.type === 'submit' || n.type === 'image'));
-    const input = 'input:not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=checkbox]):not([type=radio])';
-    const fields = [], seen = new Set();
-    const collect = n => { if (!n || seen.has(n)) return; seen.add(n);
-        if (n.matches && (n.matches(input) || n.matches('textarea'))) fields.push(n.value);
-        else if (n.isContentEditable) fields.push(n.innerText);
-        if (n.shadowRoot) collect(n.shadowRoot);
-        for (const kid of n.children || []) collect(kid); };
-    collect(e);
-    const refs = (e.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => e.getRootNode().getElementById?.(id));
-    for (const label of [...(e.labels || []), near(e, 'label'), ...refs]) collect(label);
     let button = null;
     const pressed = near(e, 'button, input');
     const labelled = near(e, 'label')?.control;
@@ -173,9 +162,35 @@ _FACTS_JS = r"""(e, [does, editing]) => {
             button = first ? (first.disabled ? null : first) : '';
         }
     }
+    const form_button = button === '' ? '' : button ? text(button) || 'unnamed button' : null;
+    let submission = null;
+    const form = button === '' ? e.form : button?.form;
+    if (form) {
+        // A field named "action" can hide form.action. Read the native properties.
+        const value = key => Reflect.get(HTMLFormElement.prototype, key, form);
+        const effective = (key, override) => button && button.hasAttribute('form' + key) ? button[override] : value(key);
+        const target = button && button.hasAttribute('formtarget') ? button.formTarget
+            : Element.prototype.getAttribute.call(form, 'target') ?? document.querySelector('base[target]')?.target ?? '';
+        submission = [form_button, effective('action', 'formAction'), effective('method', 'formMethod'),
+            effective('enctype', 'formEnctype'), target, value('noValidate') || !!button.formNoValidate];
+    }
+"""
+
+# ``values`` are the texts typed into fields that the element's name could have been made from.
+_FACTS_JS = "(e, does) => {" + _SUBMISSION_JS + r"""
+    const input = 'input:not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=checkbox]):not([type=radio])';
+    const fields = [], seen = new Set();
+    const collect = n => { if (!n || seen.has(n)) return; seen.add(n);
+        if (n.matches && (n.matches(input) || n.matches('textarea'))) fields.push(n.value);
+        else if (n.isContentEditable) fields.push(n.innerText);
+        if (n.shadowRoot) collect(n.shadowRoot);
+        for (const kid of n.children || []) collect(kid); };
+    collect(e);
+    const refs = (e.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => e.getRootNode().getElementById?.(id));
+    for (const label of [...(e.labels || []), near(e, 'label'), ...refs]) collect(label);
     return {tag: e.tagName.toLowerCase(), type: (e.type || '').toString().toLowerCase(), link: near(e, 'a[href]')?.href || null,
         editable: e.isContentEditable || (!e.readOnly && !e.disabled && (e.matches(input) || e.tagName === 'TEXTAREA')),
-        form_button: button === '' ? '' : button ? text(button) || 'unnamed button' : null, values: fields.filter(Boolean)};
+        form_button, submission, values: fields.filter(Boolean)};
 }"""
 # What a click on the middle of an element would press instead of it: a control of its own inside it.
 _INSIDE_JS = r"""e => {
@@ -192,6 +207,7 @@ _INSIDE_JS = r"""e => {
 _ACTIVE_JS = """() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
     return e === document.body || e === document.documentElement ? null : e; }"""
 _FOCUSED_JS = "e => e.getRootNode().activeElement === e || (e.isContentEditable && document.activeElement?.contains(e))"
+_FOCUSED_FORM_JS = "(e, does) => {" + _SUBMISSION_JS + "return {focused: (" + _FOCUSED_JS + ")(e), submission}; }"
 
 
 class StepError(Exception):
@@ -705,10 +721,13 @@ class Run:
 
     async def _ref(self, step, does="", target=None):
         """The ref a step may act on, once ``before`` agreed."""
+        ref, _ = await self._approved_ref(step, does, target)
+        return ref
+
+    async def _approved_ref(self, step, does, target=None):
         self.s._guard_action_host(self.s._require_page())
         node = await self.resolve(target or step.target)
-        await self.ask(step, node, does=does)
-        return node.ref
+        return node.ref, await self.ask(step, node, does=does)
 
     async def ask(self, step, node=None, to=None, does="", focused=None):
         """Has the caller's ``before(step, element)`` agree to a step, right before it acts. Does nothing without one.
@@ -727,10 +746,10 @@ class Run:
         tab = self.s._require_page() if node or focused else self.s._active_page()
         told = step.told()
         element = await self._facts(tab, node, does, focused)
-        goal = await self._facts(tab, to, "") if to else None
-        told.update(url=tab.url if tab else "", tab=self.s._tab(tab) if tab else None, to=goal)
+        goal = await self._facts(tab, to, "")
+        told.update(url=tab.url if tab else "", tab=self.s._tab(tab) if tab else None, to=goal[0])
         with self.s.held():
-            answer = asyncio.ensure_future(self._answer(told, element))
+            answer = asyncio.ensure_future(self._answer(told, element[0]))
             try:
                 await asyncio.wait({answer})
             except asyncio.CancelledError:
@@ -758,6 +777,7 @@ class Run:
                 same = await self._facts(tab, None, does, await self._focus()) == element
         if not same:
             raise StepError("the page changed while it was being approved")
+        return element[1]
 
     async def _answer(self, told, element):
         self.s._approval_task = asyncio.current_task()
@@ -776,11 +796,12 @@ class Run:
         return found
 
     async def _facts(self, tab, node, does, focused=None):
+        """Public approval fields and a private comparison of native submission settings."""
         if node is None and focused is None:
-            return None
+            return None, None
         handle = focused or await self.s._handle(tab, self.s._at(node.ref))
         try:
-            facts = await handle.evaluate(_FACTS_JS, [does, True])
+            facts = await handle.evaluate(_FACTS_JS, does)
             frame = await handle.owner_frame()
             if node is None:
                 role, name = await handle.evaluate("""e => [e.getAttribute('role') || '', (e.getAttribute('aria-label')
@@ -799,8 +820,10 @@ class Run:
                 name = name.replace(value, "…")
                 if facts["form_button"]:
                     facts["form_button"] = facts["form_button"].replace(value, "…")
-        return self.s.redact({"ref": node.ref if node else None, "role": role, "name": name, **facts,
-                              "frame_url": frame.url if frame else tab.url})
+        submission = facts.pop("submission")
+        public = self.s.redact({"ref": node.ref if node else None, "role": role, "name": name, **facts,
+                                "frame_url": frame.url if frame else tab.url})
+        return public, submission
 
     async def _focus(self):
         """The element a key goes to, through frames and shadow roots, or None."""
@@ -933,7 +956,7 @@ class Run:
 
     async def _type(self, step):
         text, enter = step.args
-        ref = await self._ref(step, "enter" if enter else "")
+        ref, submission = await self._approved_ref(step, "enter" if enter else "")
         tab = self.s._require_page()
         kind = await self.s._on(tab, self.s._at(ref), _KIND_JS)
         if kind["tag"] == "SELECT":
@@ -961,8 +984,8 @@ class Run:
                     await self._keep_typed()  # within the step that was agreed to
         if enter:
             await self._keep_typed()
-            await self._still_focused(tab, ref)
             await self._note_masked(tab)
+            await self._still_focused(tab, ref, "enter", submission)
             await tab.keyboard.press("Enter")
             self._page = None
             return _CLICKED
@@ -1000,9 +1023,16 @@ class Run:
             if not tab.is_closed() and not await self.s._took_value(tab, self.s._at(ref), length):
                 await self.s._fill(tab, ref, text, raw=self.raw)
 
-    async def _still_focused(self, tab, ref):
+    async def _still_focused(self, tab, ref, does, submission):
         """A key addressed to a particular element must still go to that element."""
-        if await self.s._on(tab, self.s._at(ref), _FOCUSED_JS):
+        if self.before is not None and does:
+            check = await self.s._on(tab, self.s._at(ref), _FOCUSED_FORM_JS, does)
+            if check["submission"] != submission:
+                raise StepError("the form changed after approval, so the key was not pressed. Check the field before continuing.")
+            focused = check["focused"]
+        else:
+            focused = await self.s._on(tab, self.s._at(ref), _FOCUSED_JS)
+        if focused:
             return
         raise StepError("the page moved the focus to something else, so the key was not pressed")
 
@@ -1081,9 +1111,9 @@ class Run:
         last = "+" if step.args[0].endswith("+") else step.args[0].rsplit("+", 1)[-1]
         does = "enter" if last in ("Enter", "NumpadEnter", "\r", "\n") else "space" if last in (" ", "Space") else ""
         if step.target is not None:
-            ref = await self._ref(step, does)
+            ref, submission = await self._approved_ref(step, does)
             await tab.focus(self.s._at(ref), timeout=5000)
-            await self._still_focused(tab, ref)
+            await self._still_focused(tab, ref, does, submission)
         elif self.before is not None:
             await self.ask(step, does=does, focused=await self._focus())
         try:
