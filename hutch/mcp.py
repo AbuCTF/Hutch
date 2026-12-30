@@ -26,6 +26,7 @@ from collections import Counter
 from dataclasses import asdict
 
 from . import __version__
+from ._tasks import cancel_and_drain, drain
 from .browser import BrowserError
 from .errors import NotFound, NotReady, UsageError
 from .presentation import _untrusted, batch_text, check_budget
@@ -201,6 +202,9 @@ def create_mcp_server(tools=None):
     _notes = {}  # session name: what the agent should hear with its next result
     _seen = {}   # session name: the address its tab showed after the last call
     _told = set()
+    calls = {}
+    workers = set()
+    stopping = None
 
     # ------------------------------------------------------------------ pool
     async def _get_pool():
@@ -210,7 +214,15 @@ def create_mcp_server(tools=None):
             async with _lock("pool"):
                 if _pool is None:
                     pool = Pool()
-                    await pool.start()
+                    try:
+                        await pool.start()
+                    except BaseException:
+                        # Pool.start shields its driver. No other caller owns
+                        # this pool yet, even when startup was cancelled.
+                        cleanup = asyncio.create_task(pool.stop(keep_windows=True))
+                        await drain(cleanup)
+                        cleanup.result()
+                        raise
                     _pool = pool
         return _pool
 
@@ -250,12 +262,22 @@ def create_mcp_server(tools=None):
                             "sign-ins are kept, what was typed and not sent is gone")
             return session
 
-    async def _stop_pool():
-        """The client has gone. Windows stay for the person, browsers without one end."""
+    async def _shutdown():
         nonlocal _pool
-        pool, _pool = _pool, None
-        if pool is not None:
-            await pool.stop(keep_windows=True)
+        try:
+            await cancel_and_drain(*workers)
+        finally:
+            calls.clear()
+            pool, _pool = _pool, None
+            if pool is not None:
+                await pool.stop(keep_windows=True)
+
+    async def _stop_pool():
+        """End this server once. Windows stay for the person, browsers without one end."""
+        nonlocal stopping
+        if stopping is None:
+            stopping = asyncio.create_task(_shutdown())
+        await asyncio.shield(stopping)
 
     server.hutch_stop = _stop_pool
 
@@ -1126,13 +1148,26 @@ def create_mcp_server(tools=None):
     chosen = offered(tools or os.environ.get("HUTCH_TOOLS"), known)
 
     # ---------------------------------------------------------- call_tool
-    calls = {}
+    def _finished(task):
+        workers.discard(task)
+        if not task.cancelled():
+            task.exception()  # a disconnected client may never read a retained failure
+
+    def _start_call(name, arguments):
+        # Own just the tool operation. Never cancel the caller's transport task.
+        task = asyncio.create_task(_call(name, arguments))
+        workers.add(task)
+        task.add_done_callback(_finished)
+        return task
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict):
+        if stopping is not None:
+            raise ToolFailed("error: the MCP server has stopped. Start a new server and check the session.")
+        arguments = dict(arguments)
         call_id = arguments.pop("call_id", None)
         if not call_id:
-            return await _call(name, arguments)
+            return await _start_call(name, arguments)
         key = json.dumps([name, arguments], sort_keys=True, default=str)
         if call_id in calls:
             first, task = calls[call_id]
@@ -1149,7 +1184,7 @@ def create_mcp_server(tools=None):
             if finished is None:
                 raise ToolFailed("error: call_id cache busy. This call did not start. Wait for a pending call to finish.")
             del calls[finished]
-        task = asyncio.ensure_future(_call(name, arguments))
+        task = _start_call(name, arguments)
         calls[call_id] = (key, task)
         return await asyncio.shield(task)
 

@@ -326,3 +326,24 @@ inspection or scripts. Neither compact output nor a cached MCP call ID is a dura
 Before submitting, persist the application's operation identifier. After a disconnect,
 cancellation or uncertain result, read the authoritative record before resuming.
 If the outcome cannot be determined, pause for review.
+
+### MCP client and server lifetime
+
+An MCP request can end before a browser action finishes. Cancelling an
+ordinary tool call asks the operation to unwind. When the client supplies
+a `call_id`, cancelling that caller stops its wait and leaves the operation
+available to join on the same running server. Retry with exactly the same
+tool, arguments and ID only while the operation is known to be retained.
+The cache has 32 entries. A failed call can be replayed too.
+
+If you host `create_mcp_server()` in Python, await `server.hutch_stop()`
+before closing the event loop. Concurrent stops share one shutdown.
+Cancelling a shutdown waiter leaves that shutdown in progress. The server
+stops taking calls, cancels and drains its tool operations, clears the
+replay cache and stops its pool. The pool leaves owned native windows
+open for the person, closes owned headless browsers and detaches from
+external browsers. An interrupted driver start also gets cleaned up.
+
+Shutdown is terminal for that server object. Create a fresh server to
+reconnect. Neither a successful shutdown nor the absence of a cached
+result rules out a completed write. Reconcile it in the application.
