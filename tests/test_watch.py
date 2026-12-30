@@ -22,8 +22,8 @@ _PAGES = {
         <div style="height:3000px"></div>
         <script>const seen = []; for (const t of ['mousedown', 'mouseup', 'dblclick', 'contextmenu', 'keydown', 'keyup', 'wheel', 'compositionupdate'])
             addEventListener(t, e => seen.push([t, e.clientX ?? e.key ?? e.data, e.clientY ?? e.code, e.detail, e.shiftKey, e.location, e.repeat, e.isTrusted]), true);
-        const run = n => { let i = 0; const next = () => { box.style.marginLeft = i++ * 5 + 'px'; if (i < n) requestAnimationFrame(next);
-            else box.style.background = 'rgb(0,255,0)'; }; next(); };</script>""",
+        const run = (n, done = () => {}) => { let i = 0; const next = () => { box.style.marginLeft = i++ * 5 + 'px'; if (i < n) requestAnimationFrame(next);
+            else { box.style.background = 'rgb(0,255,0)'; done(); } }; next(); };</script>""",
     "/two": "<title>Second</title><h1>Second page</h1>",
     "/popup": "<title>Popup</title><h1>Popup</h1>",
     "/white": "<title>White</title>",
@@ -197,8 +197,14 @@ async def test_a_page_gets_narrower_than_its_window_can(shown, monkeypatch):
 async def test_the_last_picture_is_the_page_as_it_ended(shown, slow):
     session, view, viewer = shown
     viewer.slow = slow
-    await _in_page(session, "run(40)")
-    await asyncio.sleep(2)
+    # Chrome can take longer than two seconds to schedule 40 animation frames.
+    # Measure delivery from the final mutation and check the actual JPEG.
+    await asyncio.wait_for(_in_page(session, "new Promise(done => run(40, done))"), 10)
+    def delivered():
+        red, green, _ = viewer.colour(195 + 30, 30)
+        return green > 200 and red < 100
+
+    await until(delivered, seconds=2)
     red, green, _ = viewer.colour(195 + 30, 30)
     assert green > 200 > 100 > red, len(viewer.pictures)
     count = len(viewer.pictures)
