@@ -2901,6 +2901,7 @@ class Session:
         See hutch/steps.py for the language, and its Run.ask for ``before``, which is awaited right before every step
         that acts and may refuse it. ``raw`` and ``retype`` are fill's, for the ``type`` steps. ``limit`` is how many
         seconds the steps share. Set report=True for per-step status, target IDs and observation cursors.
+        With reporting, view_status="unavailable" means the final read failed. Check the tab with look.
         A sync or async on_clipboard_shortcut(index, operation) runs after copy/cut key dispatch.
         An overlapping do() on this Session raises NotReady before any step runs."""
         with self._with_its_loads():

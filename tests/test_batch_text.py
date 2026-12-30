@@ -23,6 +23,19 @@ def test_agent_keeps_stop_boundary_without_host_metadata():
     assert "host-only" not in text and result == before
 
 
+def test_missing_view_is_distinct_from_a_failed_action_even_at_minimum_budget():
+    result = sample()
+    result.update(done=3, ok=True, error=None, url="", title="", page="", view_status="unavailable",
+                  report=[{"status": "completed"}], notes=["new view needed", "x" * 2000])
+    text = hutch.batch_text(result, max_chars=256)
+    header, _ = text.split("<untrusted_web_content>")
+    assert "done 3 of 3, view unavailable" in header and "stopped" not in header
+    assert len(text) <= 256
+    result.pop("view_status")
+    result["title"] = "view unavailable"
+    assert "view unavailable" not in hutch.batch_text(result).split("<untrusted_web_content>")[0]
+
+
 @pytest.mark.parametrize("limit", [256, 512, 4096, 6000])
 def test_budget_keeps_stop_and_complete_data_envelope(limit):
     result = sample()

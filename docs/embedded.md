@@ -182,6 +182,11 @@ the stop status when the report supplies `uncertain` or `not_started`. Text insi
 tags can include page data, errors and notes. Treat it all as untrusted. Apply your own
 privacy policy before sending anything to a model. The formatter does no secret redaction.
 
+If `result.get("view_status") == "unavailable"`, preserve the step receipts
+and check the selected tab before requesting a fresh view. The header keeps
+`view unavailable` even when the body is truncated. A missing final view
+alone gives no reason to submit anything again.
+
 A truncated reply is marked in the header and retains the beginning and end. Use a focused
 `find` or `look` for missing context. Never act on a clipped reference. Use a screenshot
 when layout matters. The limit bounds the rendered text only. Transport encoding, model

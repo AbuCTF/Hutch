@@ -279,9 +279,18 @@ and [implicit submission](https://html.spec.whatwg.org/multipage/form-control-in
 (reviewed 2026-12-30).
 
 If navigation overlaps a batch snapshot, Hutch discards the mixed result
-and tries the read once more. A second interruption stops a lookup. During
-the final report it leaves the page text empty and adds a note so the caller
-can still inspect the step results. Only the observation is retried.
+and tries the tree read once more. A second interruption stops a lookup.
+Only the observation is retried.
+
+When a switch, navigation, newer snapshot or driver error interrupts the
+final view, Hutch keeps the action outcome, leaves `page`, `title` and
+`url` empty and adds a note. With `report=True` the result also has
+`view_status="unavailable"`. A successful click can therefore return
+`ok=True` with no view. Verify the selected tab and use `look`. Do not
+replay the click. Any earlier `said` items describe their own steps.
+An unavailable view does not advance the snapshot cache. The absence of
+`view_status` does not promise a full tree. For example, `find` can return
+only the matching lines.
 
 The first stop ends the report. Later steps were never dispatched. A preflight
 exception, cancellation or lost response can leave the caller with no report.

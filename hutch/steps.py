@@ -18,11 +18,12 @@ import os
 import re
 import time
 
+from . import driver as _driver
 from . import news as _news
 from . import reader
 from . import routes as _routes
 from ._tasks import cancel_and_drain
-from .errors import NotFound, UsageError
+from .errors import NotFound, NotReady, UsageError
 
 HELP = '''One step a line. TARGET is a ref (e12), a ref with its name (e12 "Save") or a name ("Save", button "Save",
 "Delete" in "INV-12" for the one in that row or card).
@@ -219,6 +220,9 @@ class StepError(Exception):
 
 class _UnstablePage(StepError):
     """Navigation invalidated both attempts to read the same tab."""
+
+
+_FINAL_CHANGED = "the final view changed while reading. Check the tab and use look again."
 
 
 class _BeforeDispatch(StepError):
@@ -520,6 +524,7 @@ class Run:
         self._before_edit = None
         self._first_edit = None
         self._raw = None
+        self._pending_view = None
         self._step_page = None
         self._followed_tab = session._followed_tab
         self._typed = []
@@ -1265,14 +1270,22 @@ class Run:
         self.s._remember_snapshot(tab, url, raw, taken)
         self.whole = self.acted = False
 
-    async def show(self):
+    async def show(self, *, defer=False):
         """The page as it is now, or what changed on it since the agent last saw it."""
         tab = self.s._active_page()
         if tab is None:
             return ""
+        stream, generation = self.s.events, self.s._dom_generation.get(tab)
         read = await _quietly(tab.evaluate(_read_js()))
-        page = await self.page(fresh=True)
+        if self.s.events is not stream or stream.terminal or tab is not self.s._active_page():
+            raise _UnstablePage(_FINAL_CHANGED)
         seen = self.s._seen.get(tab)
+        page = await self.page(fresh=True)
+        if tab is not self._raw[0] or tab is not self.s._active_page():
+            raise _UnstablePage(_FINAL_CHANGED)
+        if generation is not self.s._dom_generation.get(tab):
+            read = None  # the tree read retried after navigation
+        self._pending_view = (stream, self.s._dom_generation.get(tab), seen, read)
         if self.whole or not seen or seen[1] is None:
             text = reader.shorten(page)
         elif seen[1] == self._raw[2]:
@@ -1286,9 +1299,21 @@ class Run:
                 full = reader.shorten(page)
                 if len(text) > 0.7 * len(full):
                     text = full
+        if not defer:
+            self.publish_view()
+        return text
+
+    def publish_view(self):
+        """Advance the cache only once the rest of the final report is ready."""
+        stream, generation, seen, read = self._pending_view
+        tab, url, _, taken = self._raw
+        if (stream is not self.s.events or stream.terminal or tab is not self.s._active_page()
+                or generation is not self.s._dom_generation.get(tab) or tab.url != url):
+            raise _UnstablePage(_FINAL_CHANGED)
+        self.s._previous_snapshot(tab, seen, taken, "final view")
         self._shown()
         self.s._read_at[tab] = read
-        return text
+        self._pending_view = None
 
 
 # (s without a change once the step changed something, s when it changed nothing)
@@ -1505,22 +1530,41 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None, re
     new = now is not tab or r.whole or error or (now and not {f.url for f in now.frames} <= frames)
     looking = asyncio.create_task(session.blocking_challenge()) if r.acted and new and not session.auto_clear else None
     seen = session._seen.get(now) if now else None
+    view_error = None
+    shown = ""
     try:
-        shown = await r.show() if r.acted else ""
+        if r.acted:
+            shown = await r.show(defer=True)
     except _UnstablePage as exc:
-        shown = ""
-        notes.append(str(exc))
+        view_error = str(exc)
+    except (*_driver.ERRORS, NotReady, asyncio.TimeoutError):
+        view_error = "the final view could not be read. Check the tab and use look again."
     finally:
         held = await looking if looking else None
-    if done and session._journal and session._journal[-1]["step"] is steps[done - 1] and shown:
-        session._journal[-1]["outcome"] = (seen and seen[1], r._raw[2])
     if held:
         notes.append(f"a check for people holds this page ({held})")
     tab = session._active_page()
     title = ""
-    if tab is not None:
+    if tab is not now:
+        view_error = _FINAL_CHANGED
+    if tab is not None and not view_error:
+        stream, generation, url = session.events, session._dom_generation.get(tab), tab.url
         with contextlib.suppress(Exception):
             title = await tab.title()
+        if r._pending_view is not None:
+            try:
+                r.publish_view()
+            except (_UnstablePage, NotReady):
+                view_error = _FINAL_CHANGED
+        elif (tab is not session._active_page() or stream is not session.events or stream.terminal
+              or generation is not session._dom_generation.get(tab) or tab.url != url):
+            view_error = _FINAL_CHANGED
+    if view_error:
+        notes.append(view_error)
+        shown = title = ""
+        tab = None
+    if done and session._journal and session._journal[-1]["step"] is steps[done - 1] and shown:
+        session._journal[-1]["outcome"] = (seen and seen[1], r._raw[2])
     if session.context:
         failed = [e for e in session.context.network.since(cursor)
                   if e.resource_type in ("document", "xhr", "fetch") and (e.status == 0 or (e.status or 0) >= 400)
@@ -1530,6 +1574,7 @@ async def run(session, text, before=None, raw=False, retype=True, limit=None, re
         notes += [f"page error: {e.message[:200]}" for e in session.context.errors.since(cursor)[:2]]
     return session.redact({
         **({"report": rows} if report else {}),
+        **({"view_status": "unavailable"} if report and view_error else {}),
         "ok": error is None, "done": done, "steps": len(steps), "error": error, "url": tab.url if tab else "",
         "title": title, "said": r.said, "page": shown, "notes": notes, "since": started,
         "routes": _hints(session, steps[done] if error and done < len(steps) else None, tab)})

@@ -46,6 +46,8 @@ def batch_text(result: Mapping[str, Any], *, max_chars: int = 6000) -> str:
             header += f" ({status})"
         if result["error"]:
             parts.append(result["error"])
+    if result.get("view_status") == "unavailable":
+        header += ", view unavailable"
     parts.append(f"{result['url']} — {result['title']}")
     parts.extend(result["said"])
     if result["page"]:
