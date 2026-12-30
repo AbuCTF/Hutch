@@ -904,6 +904,7 @@ class Session:
         self._front = None
         self._hosts = {}
         self._owner = f"{os.getpid()}-{os.urandom(3).hex()}"
+        self._opening_count = 0
         self._leased = {}
         self._file_chooser = None
         self._downloads = {}
@@ -1230,6 +1231,16 @@ class Session:
             stream.emit("download", state="canceled", error=str(exc), **info)
 
 
+    def _forget_pages(self):
+        """A disconnect can precede (or replace) every per-page close event."""
+        self._release_all()
+        self._focus = self._front = self._followed_tab = None
+        self._pages = []
+        for table in (self._agent_pages, self._target_ids, self._target_jobs, self._watched, self._mine,
+                      self._openers, self._dom_cursors, self._dom_generation, self._seen, self._read_at,
+                      self._documents, self._dialog_frames):
+            table.clear()
+
     def _on_browser_gone(self):
         """Window closed / browser exited outside our control: drop refs, keep the profile."""
         if self._closing or self._browser is None:
@@ -1253,8 +1264,7 @@ class Session:
             asyncio.ensure_future(hook.stop())
         self._context = None
         self._browser = None
-        self._focus = None
-        self._pages = []
+        self._forget_pages()
         self._cdp_session = self._cdp_page = None
         self._webauthn_cdp = None
         self._authenticator_id = None
@@ -1489,7 +1499,7 @@ class Session:
                     self._end_stream("context_lost")
                     self._cdp_session = self._cdp_page = None
                     self._context = None
-                    self._pages = []
+                    self._forget_pages()
                     self.state = SessionState.HIBERNATED
                     self._stop_watchdog()
                     return False
@@ -1571,19 +1581,51 @@ class Session:
             pass
 
     async def new_page(self):
+        """Open one tab and confirm its identity before selecting it. Recheck pages after interruption."""
         self._require_active()
         if not self._context:
             raise RuntimeError(f"session '{self.name}' not launched")
+        context, stream = self._context, self.events
+
+        def check(page=None):
+            if (context is not self._context or stream is not self.events or stream.terminal
+                    or self._closing or (page is not None and page.is_closed())):
+                raise NotReady("the connection or tab changed while opening. Check the open tabs before retrying.")
+            if page is not None:
+                self._require_active()
+
+        check()
+        # Chrome announces a tab before new_page returns. Keep an implicit
+        # selection from drifting to that tab if the caller is interrupted.
+        prior = self._shown_page() if self._focus is None and self._front is None else None
+        if prior is not None and self._is_agent_page(prior):
+            self._front = prior
         # _on_new_page handler (registered in launch()) appends the page
         # to self._pages and calls _setup_page -- no explicit append here
         with self._opening():
-            page = await self._context.new_page()
-            self._focus = page
+            deadline = time.monotonic() + self.nav_timeout / 1000
+            try:
+                page = await _steps.within(time.monotonic, context.new_page(), deadline)
+            except asyncio.TimeoutError:
+                raise NotReady("opening a tab timed out. Check the open tabs before retrying.") from None
+            check(page)
+            job = self._target_jobs.get(page)
+            if job and not job.done():
+                # Other readers share this lookup. Cancelling this wait must leave it running.
+                await asyncio.wait({job}, timeout=max(0, deadline - time.monotonic()))
+                check(page)
+            tid = self._target_ids.get(page)
+            if not tid or (job and not job.done()):
+                raise NotReady("the new tab has no confirmed target id. Check the open tabs before retrying.")
+            if self._holder(tid) not in (None, "me"):
+                raise NotReady("the new tab is held by another agent. Check the open tabs.")
             self._take(page)
-            if (job := self._target_jobs.get(page)):
-                await job
-            self._lease(page)
-        self._mark_opened(self._target_ids.get(page))
+            if not self._lease(page):
+                raise NotReady("the new tab is held by another agent. Check the open tabs.")
+            self._focus = page
+            if self._front is prior:
+                self._front = None
+        self._mark_opened(tid)
         self._last_activity = time.time()
         return page
 
@@ -1603,11 +1645,14 @@ class Session:
         with contextlib.suppress(OSError):
             os.makedirs(self._opening_dir(), exist_ok=True)
             open(mark, "w").close()
+        self._opening_count += 1
         try:
             yield
         finally:
-            with contextlib.suppress(OSError):
-                os.remove(mark)
+            self._opening_count -= 1
+            if not self._opening_count:
+                with contextlib.suppress(OSError):
+                    os.remove(mark)
 
     def _another_opens(self):
         """Whether another agent is opening a tab in this browser right now."""
@@ -5748,8 +5793,7 @@ class Session:
             self._context = None
             self._browser = None
             self._child_exit = None
-            self._focus = None
-            self._pages = []
+            self._forget_pages()
             self._downloads = {}
             self._websockets = deque(maxlen=_WS_CONN_CAP)
             self._file_chooser = None
@@ -5763,18 +5807,6 @@ class Session:
             relay, self._relay = self._relay, None
             if relay:
                 await relay.stop()
-            self._agent_pages = weakref.WeakSet()
-            self._target_ids = weakref.WeakKeyDictionary()
-            self._target_jobs = weakref.WeakKeyDictionary()
-            self._watched = weakref.WeakSet()
-            self._mine = weakref.WeakSet()
-            self._openers = weakref.WeakKeyDictionary()
-            self._dom_cursors.clear()
-            self._dom_generation.clear()
-            self._seen = weakref.WeakKeyDictionary()
-            self._read_at = weakref.WeakKeyDictionary()
-            self._documents = weakref.WeakKeyDictionary()
-            self._front = None
             self._launched_at = None
             if clear_capture and self.context:
                 self.context.clear()

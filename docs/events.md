@@ -83,6 +83,17 @@ before acting. A returned index can still change after the call. Hutch drops
 closed tabs and their snapshots even when the page closes itself or the
 caller closes it directly through the driver.
 
+`await session.new_page()` waits for Chrome to create the tab and for
+Hutch to identify its target within the session's `nav_timeout` budget
+(milliseconds). A timeout, a lost connection during selection, a closed
+tab, an unconfirmed identity or a conflicting lease can raise `NotReady`.
+Cancelling the caller leaves a shared target lookup available to other
+readers. A new tab may already exist even when the call is interrupted.
+Check `pages()` and verify the intended target before opening another.
+Hutch keeps the previous agent tab selected when it can, even if that
+selection had been implicit. On disconnect it drops live tab identities,
+snapshots and its own leases even if no page-close notification arrived.
+
 The capture log in `session.context` has a separate cursor. Its `clear()`
 method drops retained records, pending request and timing pairs, body
 accounting and the network activity timestamp. It preserves the cursor and
