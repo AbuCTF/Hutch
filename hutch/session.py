@@ -907,8 +907,8 @@ class Session:
         self._leased = {}
         self._file_chooser = None
         self._downloads = {}
+        self._popup_waiters = {}
         self._browser_cdp = None
-        self._popup_pages = []
         self._cdp_lock = asyncio.Lock()
         self._cdp_session = self._cdp_page = None
         self._webauthn_cdp = None       # a page CDP session with the WebAuthn domain enabled; off unless used
@@ -1319,8 +1319,12 @@ class Session:
         page.on("dialog", listen(lambda d: asyncio.ensure_future(self._on_dialog(page, d, stream))))
         page.on("download", listen(lambda d: asyncio.ensure_future(self._on_pw_download(page, d, stream))))
         page.on("popup", listen(lambda popup: self._follow_popup(page, popup)))
-        page.on("crash", listen(lambda p: stream.emit("crash", tab=self._tab(p), url=p.url,
-                                                       target_id=self._target_ids.get(p))))
+
+        def crashed(p):
+            self._notify_popup(p, None)
+            stream.emit("crash", tab=self._tab(p), url=p.url, target_id=self._target_ids.get(p))
+
+        page.on("crash", listen(crashed))
         page.on("close", listen(self._on_page_closed))
         self._target_jobs[page] = asyncio.ensure_future(self._remember_target(page, stream))
         if self.headless:
@@ -1474,7 +1478,7 @@ class Session:
                     if not current():
                         return False
                     _log.error("session '%s': cannot open page, context broken", self.name)
-                    stream.finish("context_lost")
+                    self._end_stream("context_lost")
                     self._cdp_session = self._cdp_page = None
                     self._context = None
                     self._pages = []
@@ -1652,6 +1656,7 @@ class Session:
                     os.remove(os.path.join(self._opened_dir(), tid))
 
     def _on_page_closed(self, page):
+        self._notify_popup(page, None)
         if self._target_jobs.pop(page, None) is None:
             return
         tid = self._target_ids.get(page)
@@ -1659,10 +1664,17 @@ class Session:
         if tid:
             self._release(tid)
 
+    def _notify_popup(self, opener, popup):
+        for waiter in self._popup_waiters.pop(opener, ()):
+            if not waiter.done():
+                waiter.set_result(popup)
+
     def _follow_popup(self, opener, popup):
         self._openers[popup] = opener
         if self._held_elsewhere(opener):  # what another agent's tab opens is that agent's
+            self._notify_popup(opener, None)
             return
+        self._notify_popup(opener, popup)
         if self._focus is None or self._focus is opener:
             self._focus = popup
             self._followed_tab = weakref.ref(popup)
@@ -4494,20 +4506,42 @@ class Session:
     # --- popup / new tab handling ---
 
     async def expect_popup(self, action_selector, *, click_action=True):
+        """Observe the next popup from this tab, optionally clicking once to open it."""
         page = self._require_page()
-        async with page.expect_popup() as popup_info:
+        stream = self.events
+        lost = "the popup or its opener was lost. Check the open tabs before acting again."
+        if stream.terminal or page.is_closed():
+            raise NotReady(lost)
+        if click_action:
+            self._guard_action_host(page)
+        opened = asyncio.get_running_loop().create_future()
+        pending = self._popup_waiters.setdefault(page, set())
+        pending.add(opened)
+        deadline = self._clock() + self.nav_timeout / 1000
+        try:
             if click_action:
-                await page.click(self._at(action_selector))
-        popup = popup_info.value
-        # _on_new_page handler already appended popup to self._pages
-        # and called _setup_page (which hooks context + intercepts + ws)
-        self._popup_pages.append(popup)
-        pages = [p for p in self._pages if not p.is_closed()]
-        return {
-            "url": popup.url,
-            "title": await popup.title(),
-            "page_index": len(pages) - 1,
-        }
+                with self._with_its_loads():
+                    await page.click(self._at(action_selector, page), timeout=self.nav_timeout)
+            popup = await _steps.within(self._clock, opened, deadline)
+            if popup is None or stream is not self.events or stream.terminal or popup.is_closed():
+                raise NotReady(lost)
+            url = popup.url
+            title = await _steps.within(self._clock, popup.title(), deadline)
+            index = self._tab(popup)
+            if stream is not self.events or stream.terminal or index is None:
+                raise NotReady(lost)
+            if popup.url != url:
+                raise NotReady("the popup navigated while reading its title. Check the open tabs before acting again.")
+            return {"url": url, "title": title, "page_index": index}
+        except _driver.TIMEOUTS + (asyncio.TimeoutError,):
+            raise TimeoutError("popup wait timed out. Check the open tabs before clicking again.") from None
+        except _driver.TARGET_CLOSED:
+            raise NotReady(lost) from None
+        finally:
+            opened.cancel()
+            pending.discard(opened)
+            if not pending and self._popup_waiters.get(page) is pending:
+                self._popup_waiters.pop(page)
 
     async def switch_page(self, index):
         if not self._context:
@@ -5669,7 +5703,6 @@ class Session:
             self._child_exit = None
             self._focus = None
             self._pages = []
-            self._popup_pages = []
             self._downloads = {}
             self._websockets = deque(maxlen=_WS_CONN_CAP)
             self._file_chooser = None
@@ -5715,6 +5748,8 @@ class Session:
 
     def _end_stream(self, reason):
         self.events.finish(reason)
+        for opener in list(self._popup_waiters):
+            self._notify_popup(opener, None)
         if self._handoff_active:
             self._resume_event.set()
 

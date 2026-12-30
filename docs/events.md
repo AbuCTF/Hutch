@@ -199,6 +199,22 @@ expected content on the new page and verify its identity before submitting.
 These checks cannot establish the origin of a popup or detect every document
 replacement within the same tab. A page can still close after input dispatch.
 
+`await session.expect_popup("#receipt")` subscribes before clicking once.
+Use `click_action=False` to observe without clicking. The next popup from
+that opener supplies `url`, `title` and its zero-based `page_index` at
+the end of the read. Concurrent observers of the same opener can see the
+same popup. An unrelated tab appearing later does not change the choice.
+The [popup event](https://playwright.dev/python/docs/pages#handling-popups)
+can arrive before the document has finished loading. The title may be
+empty. Wait for the content you need before acting on it.
+
+Hutch uses its existing popup listener. It drops each pending wait on
+completion, cancellation or timeout. An observed opener close, crash or
+session end stops the wait. A lost popup or URL change during the title
+read raises `NotReady`. The wait and title read share the session navigation
+deadline. On timeout inspect open tabs before continuing. A click can
+have taken effect even if no popup was returned.
+
 Typing, replacing text, selecting an option and changing a checkbox can
 run input handlers. Before the next targeted action in that batch, Hutch
 refreshes the tree when it has a pre-edit view. For a custom menu the
