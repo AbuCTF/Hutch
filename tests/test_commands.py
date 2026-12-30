@@ -100,6 +100,21 @@ async def test_mcp_call_tool(tmp_path):
                 assert state["dom_cursor"] == cursor
             cursor = state["dom_cursor"]
             assert cursor
+        html = "".join(f"<button>Item {i}</button>" for i in range(40))
+        await client.call_tool("hutch_call", {"session": "m", "command": "set_content", "args": {"html": html}})
+        request = {"session": "m", "command": "page_state", "args": {"dom_cursor": "", "dom_patch": True}}
+        first = await client.call_tool("hutch_call", request)
+        base = json.loads(first.content[0].text.splitlines()[1])
+        request["args"]["dom_cursor"] = base["dom_cursor"]
+        await client.call_tool("hutch_call", {
+            "session": "m", "command": "evaluate",
+            "args": {"expression": "document.querySelector('button').textContent = 'Updated'"},
+        })
+        reply = await client.call_tool("hutch_call", request)
+        text = reply.content[0].text
+        assert text.startswith("<untrusted_web_content>\n") and text.endswith("\n</untrusted_web_content>")
+        patch = json.loads(text.splitlines()[1])["dom_patch"]
+        assert patch["base_cursor"] == base["dom_cursor"] and "Updated" in patch["insert"][0]
         res = await client.call_tool("hutch_call", {"session": "m", "command": "screenshot"})
         assert res.content[0].type == "image"
         res = await client.call_tool("hutch_call", {"session": "m", "command": "click", "args": {"x": 1}})

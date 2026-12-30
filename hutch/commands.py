@@ -65,7 +65,7 @@ NOTES = {
     "mock_response": "Answer requests that match a URL pattern with this response instead of the server's.",
     "modify_request": "Change the headers, body or method of requests that match a URL pattern.",
     "observe": "The older numbered list of elements; view and aria_snapshot are shorter.",
-    "page_state": "URL, title, accessibility snapshot and changes. Pass an empty dom_cursor to start conditional reads.",
+    "page_state": "URL, title, accessibility snapshot and changes. Start with dom_cursor='' and opt into line edits with dom_patch=true.",
     "query": "The elements that match, with tag, text and whether they show.",
     "route_from_har": "Answer requests from a HAR file.",
     "save_state": "Write cookies and storage to storage_state.json in the profile.",

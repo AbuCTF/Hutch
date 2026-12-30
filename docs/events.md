@@ -226,6 +226,48 @@ shared live session should expect full responses.
 
 For MCP, use `hutch_call` with `command="page_state"` and
 `args={"dom_cursor": ""}`. The JSON stays inside the untrusted content envelope.
+
+### Optional line edits
+
+For a long tree with a small change, pass `dom_patch=True` **and** a
+`dom_cursor`. With a valid base, Hutch can return one lossless edit when
+it is smaller than the full tree in compact UTF-8 JSON. This saves response
+bytes. Hutch still takes a fresh accessibility snapshot. The default remains
+a full tree on change. Check for `dom_patch` in the command signature before
+using this option with older versions.
+
+The edit replaces `delete` lines starting at zero-based `start` with the
+strings in `insert`. Split only on LF, preserving empty lines, indentation,
+carriage returns and Unicode. A patch response has `dom: null`,
+`dom_reused: false` and a new cursor. Apply it once to the complete tree
+identified by `base_cursor`. Never apply edits to the `changes` summary.
+
+```python
+async def refresh(session, tree, cursor):
+    state = await session.page_state(dom_cursor=cursor, dom_patch=True)
+    edit = state.get("dom_patch")
+    if state.get("dom") is not None:
+        tree = state["dom"]
+    elif tree is not None and cursor and edit and edit["base_cursor"] == cursor:
+        lines = tree.split("\n")
+        start, count = edit["start"], edit["delete"]
+        if start < 0 or count < 0 or start + count > len(lines):
+            return None, ""
+        lines[start:start + count] = edit["insert"]
+        tree = "\n".join(lines)
+    elif not (cursor and state.get("dom_reused") and state.get("dom_cursor") == cursor):
+        return None, ""
+    return tree, state["dom_cursor"]
+```
+
+Start with `tree=None, cursor=""`. On a missing base, unavailable tree or
+interrupted reply, discard the pair and request a fresh tree. Serialize
+updates to each cache. A reconstructed tree carries the same trust and
+reference limits as the original. A patch does not authorize a click.
+
+For CLI use `hutch call work page_state dom_cursor=d… dom_patch=true` with
+a persistent session. MCP accepts the same fields in `hutch_call` arguments.
+Existing MCP size limits still apply to the first tree and later replies.
 Responses exceeding the 30,000-character state budget return
 `error="state_too_large"` with no usable cursor. Use a scoped observation or
 `hutch_do` with `find` for a smaller selection.

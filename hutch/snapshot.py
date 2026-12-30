@@ -1,6 +1,7 @@
 """Shape aria snapshots for agents: changes only, interactive elements only, element boxes."""
 
 import difflib
+import json
 import re
 
 INTERACTIVE = frozenset({
@@ -63,6 +64,32 @@ def interactive(snapshot):
         if text and p["role"] not in INTERACTIVE:
             near = text[:60]
     return "\n".join(out)
+
+
+def line_patch(old, new, cursor):
+    """Replace one contiguous range of LF-separated lines, only if smaller than the full tree."""
+    before, after = old.split("\n"), new.split("\n")
+    limit = min(len(before), len(after))
+    start = 0
+    while start < limit and before[start] == after[start]:
+        start += 1
+    tail = 0
+    while tail < limit - start and before[-1 - tail] == after[-1 - tail]:
+        tail += 1
+    if not (start or tail):
+        return None
+    patch = {"base_cursor": cursor, "start": start, "delete": len(before) - start - tail,
+             "insert": after[start:len(after) - tail]}
+
+    def size(fields):
+        return len(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    # Each character occupies at least one byte. Usually this avoids encoding
+    # the entire tree just to decide whether to omit it.
+    cost = size({"dom": None, "dom_patch": patch})
+    if cost < len(new) or cost < size({"dom": new}):
+        return patch
+    return None
 
 
 def diff(old, new):

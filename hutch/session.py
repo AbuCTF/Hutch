@@ -3564,10 +3564,12 @@ class Session:
         return await self._shoot(page, kwargs, mask_secrets)
 
     @_retry_on_disconnect(fallback=lambda: {"url": "", "title": "", "dom": None})
-    async def page_state(self, *, dom_cursor=None):
-        """Pass an empty string for a full tree and cursor, then pass the cursor to omit identical trees."""
+    async def page_state(self, *, dom_cursor=None, dom_patch=False):
+        """Pass a dom_cursor to omit identical trees. Opt into lossless line edits with dom_patch=True."""
         if dom_cursor is not None and not isinstance(dom_cursor, str):
             raise ValueError("dom_cursor must be a string")
+        if type(dom_patch) is not bool or (dom_patch and dom_cursor is None):
+            raise ValueError("dom_patch must be a boolean and requires dom_cursor when enabled")
         page = self._active_page()
         if not page:
             raise self._detached_error()
@@ -3592,8 +3594,9 @@ class Session:
         if dom_cursor is not None:
             # A summary can omit focus changes. Compare the complete redacted
             # snapshot, including refs, before allowing the caller to reuse it.
-            reuse = bool(dom_cursor and validator == (self.events.stream_id, dom_cursor)
-                         and previous and previous[0] == url and previous[1] == dom)
+            valid = bool(dom_cursor and validator == (stream.stream_id, dom_cursor)
+                         and previous and previous[0] == url and previous[1] is not None and dom is not None)
+            reuse = valid and previous[1] == dom
             cursor = None
             if dom is not None:
                 cursor = dom_cursor if reuse else "d" + os.urandom(16).hex()
@@ -3601,6 +3604,10 @@ class Session:
             result.update(dom_cursor=cursor, dom_reused=reuse)
             if reuse:
                 result["dom"] = None
+            elif dom_patch and valid:
+                patch = _snapshot.line_patch(previous[1], dom, dom_cursor)
+                if patch is not None:
+                    result.update(dom=None, dom_patch=patch)
         return result
 
     def _remember_snapshot(self, page, url, snap, taken):
