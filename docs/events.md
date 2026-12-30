@@ -447,6 +447,12 @@ if cursor and first.get("dom") is not None:
   A late read superseded by a newer snapshot raises instead of overwriting
   the newer cache entry. Serialize updates in the host. These checks do not
   freeze script-driven changes within a document.
+* `await session.aria_snapshot()` also checks the tab, connection, URL
+  and frame changes before returning, including while restoring refs after
+  a selector read or looking up interactive labels. An interrupted or
+  superseded read can raise `NotReady` (a `RuntimeError`). Check the target
+  and request a new tree. A cancelled label lookup leaves the last delivered
+  snapshot and its cursor intact. Only `diff=True` computes a change summary.
 
 `hutch call work page_state dom_cursor=` prints JSON. Pass the returned token
 with `dom_cursor=d…` on the next call. Independent CLI processes without a

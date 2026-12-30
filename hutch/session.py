@@ -3678,10 +3678,7 @@ class Session:
                 break
             if dom_cursor is not None or attempt:
                 raise RuntimeError("page_state navigation or frame change during read. Request a fresh tree with dom_cursor=''.")
-        previous = self._seen.get(page)
-        # Two reads can start in the same monotonic clock tick.
-        if previous is not initial and previous and previous[2] >= taken:
-            raise RuntimeError("page_state superseded by a newer observation. Use the latest tree or read again.")
+        previous = self._previous_snapshot(page, initial, taken, "page_state")
         if dom_cursor is not None:
             validator = self._dom_cursors.get(page)
         if dom is None:
@@ -3711,6 +3708,13 @@ class Session:
                     result.update(dom=None, dom_patch=patch)
         return result
 
+    def _previous_snapshot(self, page, initial, taken, operation):
+        previous = self._seen.get(page)
+        # Two reads can start in the same monotonic clock tick.
+        if previous is not initial and previous and previous[2] >= taken:
+            raise NotReady(f"{operation} superseded by a newer observation. Use the latest tree or read again.")
+        return previous
+
     def _remember_snapshot(self, page, url, snap, taken):
         self._dom_cursors.pop(page, None)
         self._seen[page] = (url, snap, taken)
@@ -3732,16 +3736,32 @@ class Session:
         diff: only what changed since this tab was last snapshotted; the full tree after a navigation.
         """
         page = self._require_page()
+        stream, url, generation = self.events, page.url, self._dom_generation.get(page)
+        initial, taken = self._seen.get(page), time.monotonic()
+
+        def check():
+            if self.events is not stream or stream.terminal or self._active_page() is not page:
+                raise NotReady("aria_snapshot target changed while reading. Select a tab and request a fresh tree.")
+            if page.url != url or generation is not self._dom_generation.get(page):
+                raise NotReady("aria_snapshot navigation or frame change during read. Request a fresh tree.")
+            return self._previous_snapshot(page, initial, taken, "aria_snapshot")
+
         if selector:
             snap = await self._aria(page, page.locator(self._at(selector)))
+            check()
             await _quietly(page.aria_snapshot(mode="ai"), None)  # a part's snapshot drops every ref outside it
         else:
-            taken = time.monotonic()
             snap = await self._aria(page)
-            delta = self._delta(page, page.url, snap, taken)
-            if diff and delta is not None:
-                return delta or "no changes"
-        return await self._name_unnamed(page, _snapshot.interactive(snap)) if interactive else snap
+        previous = check()
+        if not selector and diff and previous and previous[0] == url:
+            return self._delta(page, url, snap, taken) or "no changes"
+        result = snap
+        if interactive:
+            result = await self._name_unnamed(page, _snapshot.interactive(snap))
+            check()
+        if not selector:
+            self._remember_snapshot(page, url, snap, taken)
+        return result
 
     async def _aria(self, page, target=None, **kwargs):
         named = await self._past_loads(lambda: self._remember_masked(page))
