@@ -726,6 +726,8 @@ per connection. The client counts encoded bytes before the newline.
 | `daemon_request_invalid` or `daemon_request_too_large` | Rejected before dispatch. Use JSON arguments and keep the complete request within 64 KiB. |
 | `daemon_outcome_unknown` | The connection failed after a write attempt or no complete valid reply within 8 MiB arrived. Reconcile the page and any external receipt before deciding whether to retry. |
 | `daemon_request_timeout` | The daemon did not receive a full request in 10 seconds. It did not start that command. Check the local connection. |
+| `daemon_session_closing` | Idle cleanup is in progress. This command did not start. Wait for cleanup, then list tabs again and verify the document before continuing. |
+| `daemon_keepalive_invalid` | The keepalive request was rejected. Supply a finite duration in seconds. |
 | `daemon_reply_too_large` or `daemon_reply_invalid` | The command handler returned but its result exceeded 8 MiB or could not be encoded. Check the actual effects. A smaller read can help. |
 | A complete result | Inspect the command's own status. A delivered batch can still have partially completed. |
 
@@ -746,6 +748,15 @@ to finish and retry startup. A stale socket can be rebound. A different
 file or symlink at the socket path blocks startup. Do not delete another
 process's runtime files to force a restart. A failed start releases its
 own lock after stopping the pool.
+
+An idle session is eligible for cleanup 15 minutes after its last
+active call finishes, including an error or cancellation. The daemon
+checks every 30 seconds. A keepalive can extend the idle window up to
+two hours. A running command, including one waiting for human review,
+does not consume that window. Cleanup closes an owned browser or
+detaches from an external one. The profile remains. A failed close
+keeps that session unavailable until cleanup succeeds on a later sweep.
+After reopening, obtain fresh identities and cursors.
 
 A disconnect can occur after a browser has already clicked a button, submitted
 a form or changed a field. Hutch's disconnect handler attempts to recover the

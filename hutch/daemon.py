@@ -8,17 +8,19 @@ After a write attempt an unconfirmed reply stops the call. The daemon runs as th
 operator, the same uid as ``hutch call`` today, and changes no scope or egress: every forwarded call runs the
 same ``commands.call``, so redaction, the scope gate and every guard are identical. One live daemon owns a
 base_dir (a lock names the holder on refusal); a session idle past the reap window is dropped unless a hunt set
-a keepalive. Reaping drops the in-process Session only -- the warm browser and its cookies stay.
+a keepalive. Reaping closes an owned browser or detaches from an external one, leaving its profile in place.
 """
 import asyncio
 import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import stat
 import sys
 import time
+from dataclasses import dataclass
 
 from ._tasks import cancel_and_drain, drain
 
@@ -259,8 +261,7 @@ async def serve(base_dir=None):
 
 
 async def _serve_pool(pool, path):
-    last_call = {}      # session -> monotonic time of its last call
-    keepalive = {}      # session -> seconds this session may stay idle (<= KEEPALIVE_CAP)
+    activity = {}
     handlers = set()
     stopping = False
 
@@ -277,7 +278,7 @@ async def _serve_pool(pool, path):
                 resp = {"ok": False, "error": error}
             else:
                 try:
-                    resp = await _dispatch(pool, req, last_call, keepalive)
+                    resp = await _dispatch(pool, req, activity)
                 except Exception as exc:
                     resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             writer.write(_reply(resp))
@@ -316,7 +317,7 @@ async def _serve_pool(pool, path):
         original = bound
         os.chmod(path, 0o600)
         await server.start_serving()
-        reaper = asyncio.create_task(_reap_loop(pool, last_call, keepalive))
+        reaper = asyncio.create_task(_reap_loop(pool, activity))
         log.info("hutch daemon ready")
         # The server is already accepting calls. Closing a listener
         # alone can leave wait_closed waiting on an idle connected client.
@@ -331,26 +332,59 @@ async def _serve_pool(pool, path):
         cleanup.result()
 
 
-async def _dispatch(pool, req, last_call, keepalive):
+@dataclass
+class _Activity:
+    busy: int = 0
+    opened: bool = False
+    closing: bool = False
+    idle_since: float = 0.0
+    keepalive: float | None = None
+
+
+async def _dispatch(pool, req, activity):
     op = req.get("op", "call")
     if op == "ping":
         return {"ok": True, "result": "pong"}
-    if op == "keepalive":
-        session = req["session"]
-        keepalive[session] = min(float(req.get("seconds", IDLE_REAP)), KEEPALIVE_CAP)
-        return {"ok": True, "result": keepalive[session]}
-    if op != "call":
+    if op not in ("call", "keepalive"):
         return {"ok": False, "error": f"unknown op '{op}'"}
-    from hutch import commands
     session = req["session"]
-    pool.discover()  # pick up a profile created since the daemon started (skips known ones)
-    s = await pool.get(session, launch=True)
-    if req.get("tab") is not None:
-        from hutch.cli import _tab_target
-        await s.use_tab(await _tab_target(s, req["tab"]))
-    result = await commands.call(s, req["cmd"], req.get("kw") or {}, req.get("positional") or [])
-    last_call[session] = time.monotonic()
-    return {"ok": True, "result": result}
+    state = activity.get(session)
+    if state and state.closing:
+        return {"ok": False, "error": "daemon_session_closing: command not started. "
+                "Wait for idle cleanup, then check the session and target."}
+    if op == "keepalive":
+        try:
+            seconds = float(req.get("seconds", IDLE_REAP))
+            if not math.isfinite(seconds):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            return {"ok": False, "error": "daemon_keepalive_invalid: use a finite duration in seconds."}
+        if state is None:
+            state = activity[session] = _Activity(idle_since=time.monotonic())
+        state.keepalive = min(seconds, KEEPALIVE_CAP)
+        return {"ok": True, "result": state.keepalive}
+
+    from hutch import commands
+    if state is None:
+        state = activity[session] = _Activity()
+    # Claim before the first await, including launch and tab selection.
+    state.busy += 1
+    try:
+        pool.discover()  # pick up profiles created since the daemon started
+        s = await pool.get(session, launch=True)
+        state.opened = True
+        if req.get("tab") is not None:
+            from hutch.cli import _tab_target
+            await s.use_tab(await _tab_target(s, req["tab"]))
+        result = await commands.call(s, req["cmd"], req.get("kw") or {}, req.get("positional") or [])
+        return {"ok": True, "result": result}
+    finally:
+        state.busy -= 1
+        if not state.busy:
+            if state.opened:
+                state.idle_since = time.monotonic()
+            elif state.keepalive is None:
+                del activity[session]
 
 
 def _reap_window(keepalive_secs):
@@ -359,15 +393,25 @@ def _reap_window(keepalive_secs):
     return min(max(keepalive_secs or IDLE_REAP, IDLE_REAP), KEEPALIVE_CAP)
 
 
-async def _reap_loop(pool, last_call, keepalive):
+async def _reap_loop(pool, activity):
     while True:
         await asyncio.sleep(_REAP_TICK)
-        now = time.monotonic()
-        for session, seen in list(last_call.items()):
-            window = _reap_window(keepalive.get(session))
-            if now - seen >= window:
-                last_call.pop(session, None)
-                keepalive.pop(session, None)
-                with contextlib.suppress(Exception):
-                    await pool.close(session)   # drop the in-process Session; the warm browser stays
-                log.info("reaped idle session '%s' (idle %.0fs)", session, now - seen)
+        for session in list(activity):
+            # A previous close may have yielded to newer calls on other sessions.
+            state = activity.get(session)
+            if state is None or state.busy:
+                continue
+            idle = time.monotonic() - state.idle_since
+            if idle < _reap_window(state.keepalive):
+                continue
+            if state.opened:
+                state.closing = True
+                try:
+                    await pool.close(session)
+                except Exception as exc:
+                    # Retry cleanup on the next tick. Don't dispatch onto a
+                    # session whose shutdown may have partially completed.
+                    log.warning("idle session close failed (%s), will retry", type(exc).__name__)
+                    continue
+                log.info("reaped idle session (idle %.0fs)", idle)
+            del activity[session]
