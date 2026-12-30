@@ -33,7 +33,7 @@ from . import solver as _solver
 from . import steps as _steps
 from . import watch as _watch
 from . import writes as _writes
-from ._tasks import cancel_and_drain
+from ._tasks import cancel_and_drain, drain
 from .context import Context, Snapshot
 from .errors import NotReady, UsageError
 from .events import DownloadEvent, EventLog, ObservationBatch, _Subscribers
@@ -909,6 +909,7 @@ class Session:
         self._file_chooser = None
         self._downloads = {}
         self._popup_waiters = {}
+        self._disconnect_waiters = set()
         self._browser_cdp = None
         self._cdp_lock = asyncio.Lock()
         self._cdp_session = self._cdp_page = None
@@ -2371,20 +2372,98 @@ class Session:
             self._release(tid)
 
 
+    @contextlib.contextmanager
+    def _until_disconnect(self):
+        if not self._context or self.events.terminal or self._closing:
+            raise NotReady("the session is disconnected. Reconnect and check the open tabs.")
+        lost = asyncio.get_running_loop().create_future()
+        self._disconnect_waiters.add(lost)
+        try:
+            yield lost
+        finally:
+            self._disconnect_waiters.discard(lost)
+            lost.cancel()
+
+    async def _find_target(self, pages, target_id, lost, deadline=None):
+        jobs = None
+        while not lost.done():
+            page = next((p for p in pages if not p.is_closed() and self._target_ids.get(p) == target_id), None)
+            if page is not None:
+                return page
+            if jobs is None:
+                jobs = {self._target_jobs[p] for p in pages if p in self._target_jobs and not p.is_closed()}
+            if not jobs:
+                return None
+            # Other tab readers share these lookups. Do not cancel them or wait for unrelated targets.
+            remaining = None if deadline is None else max(0, deadline - time.monotonic())
+            done, _ = await asyncio.wait(jobs | {lost}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+            jobs.difference_update(done)
+        raise NotReady("could not confirm the target id. Check the open tabs.")
+
+    @staticmethod
+    async def _settle_tab(page, lost, deadline):
+        """Give an attached document time to load without leaving a driver waiter on cancellation."""
+        ready = asyncio.get_running_loop().create_future()
+
+        def loaded(*_):
+            if not ready.done():
+                ready.set_result(None)
+
+        def closed(*_):
+            if not lost.done():
+                lost.set_result(None)
+
+        listeners = []
+        try:
+            for kind, callback in (("domcontentloaded", loaded), ("close", closed), ("crash", closed)):
+                page.on(kind, callback)
+                listeners.append((kind, callback))
+            # A tab may already be ready. Probe the driver's cached load state once, after subscribing.
+            # Patchright retains listeners if its own timer is cancelled. Let that short probe finish.
+            # Bound cleanup separately in case the driver stops honouring its own timeout.
+            limit = min(0.25, max(0, deadline - time.monotonic()))
+            probe = asyncio.create_task(asyncio.wait_for(page.wait_for_load_state("domcontentloaded", timeout=1), limit))
+            await drain(probe)
+            try:
+                probe.result()
+            except _driver.TIMEOUTS + (asyncio.TimeoutError,):
+                await asyncio.wait({ready, lost}, timeout=max(0, deadline - time.monotonic()),
+                                   return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ready.cancel()
+            for kind, callback in listeners:
+                page.remove_listener(kind, callback)
+
     async def use_tab(self, target_id):
         """Drive the tab with this target id from now on, even one another agent holds: asked for by name."""
-        await asyncio.gather(*(self._target_jobs[p] for p in self._pages if p in self._target_jobs))
-        page = next((p for p in self._pages if not p.is_closed() and self._target_ids.get(p) == target_id), None)
-        if page is None:
-            raise RuntimeError(f"session '{self.name}' has no tab {target_id}")
+        if not isinstance(target_id, str) or not target_id.strip():
+            raise ValueError("target_id must be a nonempty string. Use switch_page for an index.")
+        context, stream, focus = self._context, self.events, self._focus
+        deadline = time.monotonic() + _ATTACH_READY_TIMEOUT
+        changed = "the tab or connection changed during selection. Check the open tabs."
+        with self._until_disconnect() as lost:
+            page = await self._find_target(tuple(self._pages), target_id, lost, deadline)
+            if page is None:
+                raise NotReady("unknown or closed target id. Check the open tabs.")
+
+            def check():
+                if (lost.done() or self.events is not stream or stream.terminal or self._context is not context
+                        or self._focus is not focus or page.is_closed() or page not in self._pages
+                        or self._target_ids.get(page) != target_id):
+                    raise NotReady(changed)
+
+            check()
+            try:
+                await self._settle_tab(page, lost, deadline)
+            except _driver.ERRORS:
+                raise NotReady(changed) from None
+            check()
         self._take(page)
         if not self._lease(page):
             self._leased[target_id] = page
         self._focus = page
-        # a tab attached over CDP may still be loading its document; the next read returns '' if it races
-        # ahead of readiness, so settle it here before handing control over
-        with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
-            await asyncio.wait_for(page.wait_for_load_state("domcontentloaded"), _ATTACH_READY_TIMEOUT)
         return page
 
     def release_tab(self, index=None):
@@ -3992,13 +4071,14 @@ class Session:
         pages = [p for p in self._pages if not p.is_closed()]
         if tab_index is not None and (type(tab_index) is not int or not 0 <= tab_index < len(pages)):
             raise ValueError("tab_index must be a current zero-based index from pages()")
-        context = self._context
+        context, stream = self._context, self.events
         if context is None:
             raise NotReady("session is closed; launch it before reading history")
 
-        def check(page):
+        def check(page, expected=target_id):
             self._require_active()
-            if page.is_closed() or context is not self._context:
+            if (page.is_closed() or context is not self._context or self.events is not stream or stream.terminal
+                    or page not in self._pages or (expected is not None and self._target_ids.get(page) != expected)):
                 raise NotReady("target closed or session changed; refresh pages")
             if self._held_elsewhere(page):
                 raise NotReady("target is held by another agent; refresh pages")
@@ -4007,27 +4087,28 @@ class Session:
 
         async def read():
             if target_id is not None:
-                jobs = [self._target_jobs[p] for p in pages if p in self._target_jobs]
-                if jobs:
-                    await asyncio.wait(jobs)
-                page = next((p for p in pages if self._target_ids.get(p) == target_id), None)
+                with self._until_disconnect() as lost:
+                    page = await self._find_target(pages, target_id, lost)
                 if page is None:
                     raise ValueError("unknown or closed target_id; refresh pages and read history again")
             else:
                 page = pages[tab_index] if tab_index is not None else self._require_page()
             check(page)
+            identity = self._target_ids.get(page)
             cdp = await context.new_cdp_session(page)
             try:
-                identity = self._target_ids.get(page)
+                check(page, identity)
                 if not identity:
                     identity = (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+                    check(page)
+                    if not identity or self._target_ids.get(page, identity) != identity:
+                        raise NotReady("target changed during identification; refresh pages")
                     self._target_ids[page] = identity
-                check(page)
                 data = await cdp.send("Page.getNavigationHistory")
             finally:
                 with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
                     await asyncio.wait_for(cdp.detach(), 1)
-            check(page)
+            check(page, identity)
             return {"target_id": identity, "current_index": data["currentIndex"],
                     "entries": [{k: entry[k] for k in ("id", "url", "title")} for entry in data["entries"]]}
 
@@ -5828,6 +5909,10 @@ class Session:
 
     def _end_stream(self, reason):
         self.events.finish(reason)
+        for lost in self._disconnect_waiters:
+            if not lost.done():
+                lost.set_result(None)
+        self._disconnect_waiters.clear()
         if self.context:
             self.context._disconnect()
         for opener in list(self._popup_waiters):

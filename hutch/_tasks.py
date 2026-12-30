@@ -7,6 +7,11 @@ async def cancel_and_drain(*tasks):
     """Stop owned tasks, consume late failures and propagate repeated cancellation."""
     for task in tasks:
         task.cancel()
+    await drain(*tasks)
+
+
+async def drain(*tasks):
+    """Let owned tasks finish their cleanup even if the caller is cancelled again."""
     interrupted = None
     while any(not task.done() for task in tasks):
         try:

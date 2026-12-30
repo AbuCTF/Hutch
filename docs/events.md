@@ -94,6 +94,18 @@ Hutch keeps the previous agent tab selected when it can, even if that
 selection had been implicit. On disconnect it drops live tab identities,
 snapshots and its own leases even if no page-close notification arrived.
 
+`await session.use_tab(target_id)` takes a nonempty string. Use the
+ID from the same live connection. Selecting a target by name deliberately
+allows sharing even a tab held by another agent. Coordinate those writers
+in the application. For an index, use `switch_page(index)` instead.
+Selection and `history(target_id=...)` can proceed as soon as that target
+is known. Cancelling either call leaves shared identity lookups intact.
+If focus, tab identity or connection changes during selection, refresh
+the tab list after `NotReady`. Cancellation before selection leaves focus
+alone. Within a ten-second budget `use_tab` also gives an attached tab
+time to reach DOMContentLoaded. This last wait is best effort. Check
+for the control or application state you need before taking action.
+
 The capture log in `session.context` has a separate cursor. Its `clear()`
 method drops retained records, pending request and timing pairs, body
 accounting and the network activity timestamp. It preserves the cursor and
