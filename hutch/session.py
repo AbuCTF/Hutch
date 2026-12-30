@@ -3491,8 +3491,9 @@ class Session:
                 if wrong:
                     said = str((wrong.get("exception") or {}).get("description") or wrong.get("text")).splitlines()[0][:300]
                     if "side-effect" in said:
-                        said = ("this could change something, so it was stopped before it did. Reading properties, elements, "
-                                "text and styles works; storage, requests, promises and new elements do not")
+                        said = ("Chrome could not rule out a change, so the read was stopped before it did anything "
+                                "that might change the page. Some browser versions refuse ordinary DOM reads. "
+                                "Try look or find.")
                     raise UsageError(said)
                 if found["result"].get("type") != "function":
                     return found["result"].get("value", found["result"].get("unserializableValue"))

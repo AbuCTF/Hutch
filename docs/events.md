@@ -433,6 +433,14 @@ survive that failure. A pending command can also outlive the renderer. Bound
 your waits, cancel and drain outstanding calls, and verify readiness on a fresh
 page before continuing. Silence alone cannot establish whether the renderer died.
 
+The `read` action and `evaluate(..., read_only=True)` ask Chrome to reject
+JavaScript if it cannot rule out side effects. A refusal gives no answer.
+Keep it separate from an actual `null` result. Even an ordinary lookup can
+be refused. For example, on Linux with one local form, a missing element
+lookup was refused by Chrome 158.0.8127.88 and returned `null` on Chrome for
+Testing 159.0.8154.112. Use `look` or `find` to inspect the page. Hutch
+never retries a refused expression with the guard disabled.
+
 ## Conditional page reads
 
 Use `page_state(dom_cursor="")` to request a full accessibility snapshot with
