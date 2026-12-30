@@ -341,6 +341,12 @@ reach everything the full list does for about a tenth of its tokens: `hutch conn
 added by name, as in `HUTCH_TOOLS=lean,network,request`. With less than the full list the agent need not name a session:
 the first call opens one called `agent` (`HUTCH_SESSION` changes that). `bench/web` measures it against browser-use.
 
+For MCP retries, supply a unique `call_id` and reuse it only with the same tool and arguments.
+One server retains up to 32 IDs. A retry joins pending work or replays a retained result.
+If all slots are pending, a new ID gets a busy error before dispatch. Wait for a slot.
+Completed results can be evicted and restarting the server clears all IDs. Verify the
+application's receipt before repeating a write whose outcome is unknown.
+
 Several agents can work at the same time. In one session each has a tab of its own and the sign-ins are shared; with a
 session name of its own an agent gets a browser and a profile of its own. Where there is no screen, as in a cloud
 container, the browser runs without a window and the first answer says so. What a page can have written stands between
