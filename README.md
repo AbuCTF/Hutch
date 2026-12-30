@@ -185,6 +185,14 @@ session gets its own browser and profile. Close each session when its job
 ends. Bound the batch size as the pool keeps closed sessions by name.
 Reopening a name reuses its profile. See [pool lifecycle](docs/events.md#pool-lifecycle).
 
+To measure this locally, run `python -m pytest -q -s bench/pool_burst.py`
+with the development dependencies, Chrome and both drivers installed.
+The loopback benchmark runs ten jobs in pairs with separate pools, then
+ten with a shared pool. Each job checks that the form starts empty and
+that only its own record appears after reload. Total seconds include pool
+startup and shutdown. Pair timings exclude the shared pool's outer setup
+and teardown. Compare totals on the same host and account for cache warming.
+
 `doctor.embedded_status(browser=...)` returns a JSON-compatible dictionary. Schema 1 has
 `schema`, `version` (Hutch), `python`, `driver` (`playwright`), `driverVersion` (nullable), `state` and
 `code`. A blocked check reports `DRIVER_MISSING`, `BROWSER_MISSING` (including unresolved selectors)
