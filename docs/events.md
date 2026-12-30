@@ -108,6 +108,25 @@ step report and omits the final page, title and URL. A later pause belongs to
 its own reviewer. Closing or replacing the connection ends an active review
 with `closed`. A disconnect during preparation raises before publishing a request.
 
+The wait starts after preparation. `timeout` and `poll` accept finite,
+nonnegative seconds. A zero timeout checks for explicit resume or connection
+loss without starting a condition. A slow `until` callback cannot override
+the deadline, a manual resume or browser loss. Only one check runs at once.
+Use an async condition that yields and honors cancellation. Screenshot capture,
+initial and final observations and cleanup can extend elapsed time.
+
+Cancellation propagates after the pending check finishes cleanup. With
+`stay_paused=True`, a timeout or cancellation during the wait leaves an
+unreleased pause in place. The default resumes it. A later cancellation
+during final reporting cannot undo a resume. On an open stream,
+`handoff_end` carries `resumed`, `cleared`, `timeout` or `cancelled` in
+the observation's `state` and the legacy row's `outcome`. Use the terminal
+stream signal on shutdown. No new row can follow it.
+
+The wait uses [Python 3.10 waiting primitives](https://docs.python.org/3.10/library/asyncio-task.html#waiting-primitives)
+and follows [Python 3.14 task cancellation](https://docs.python.org/3.14/library/asyncio-task.html#task-cancellation)
+(reviewed 2026-12-30). The session drains its own tasks before releasing ownership.
+
 This is per Python session object. Serialize direct calls and access from other
 processes in the host. Avoid putting private data in a reason or sharing raw
 handoff events, which can contain local paths and page addresses.

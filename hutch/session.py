@@ -1236,7 +1236,7 @@ class Session:
         """Window closed / browser exited outside our control: drop refs, keep the profile."""
         if self._closing or self._browser is None:
             return
-        self.events.finish("disconnected")
+        self._end_stream("disconnected")
         self._downloads.clear()
         self._file_chooser = None
         self._browser_cdp = None
@@ -5173,8 +5173,9 @@ class Session:
         - ``until`` holds;
         - ``timeout`` seconds pass.
 
-        Either way the session is active again on return, unless ``stay_paused`` is set and the time ran
-        out: then it stays paused, and a session a challenge paused keeps refusing actions. ``outcome``
+        With ``stay_paused`` a timeout or cancellation during the wait leaves an unreleased pause
+        in place. Otherwise it is resumed. The deadline covers the wait including asynchronous
+        conditions. Allow extra time for setup, cooperative cancellation and reporting. ``outcome``
         says which of resumed, cleared, timeout or closed it was. The result also says what the person did:
         ``input`` counts their presses, keys and scrolls (counts only, read in an isolated world; None under
         the playwright driver or when every counted page navigated away), ``url_changed``, ``challenge``
@@ -5203,6 +5204,9 @@ class Session:
     async def _await_human(self, reason, until, timeout, poll, screenshot, artifacts, stay_paused):
         from hutch import handoff as _handoff
         check, needed = _handoff.condition(until)
+        for name, value in (("timeout", timeout), ("poll", poll)):
+            if type(value) not in (int, float) or not 0 <= value < float("inf"):
+                raise ValueError(f"{name} must be a finite, nonnegative number of seconds")
         stream = self.events
         if not self.is_alive:
             raise RuntimeError(f"session '{self.name}' not launched")
@@ -5245,54 +5249,34 @@ class Session:
         else:
             signal = self._pause(reason)
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(0.0, timeout)
-        outcome, streak = "timeout", 0
+        began = time.monotonic()
+        outcome = "cancelled"
         try:
-            while True:
-                if stream is not self.events or stream.terminal or not self.is_alive:
-                    outcome = "closed"
-                    break
-                if signal.is_set():
-                    outcome = "resumed"
-                    break
-                if self.profile_dir and _handoff.resume_requested(self.profile_dir, started):
-                    outcome = "resumed"
-                    break
-                if check is not None:
-                    try:
-                        held = await check(self)
-                    except Exception:
-                        held = False
-                    streak = streak + 1 if held else 0
-                    if streak >= needed:
-                        outcome = "cleared"
-                        break
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    break
-                try:
-                    await asyncio.wait_for(signal.wait(), min(poll, remaining))
-                except asyncio.TimeoutError:
-                    pass
-        finally:
-            if self.profile_dir:
-                _handoff.clear_request(self.profile_dir)
-            self.handoff_request = None
-            if self.events is stream and signal is self._resume_event:
-                if self.is_alive and not stream.terminal:
-                    if not (stay_paused and outcome == "timeout"):
-                        self.resume()
-                elif self.state == SessionState.PAUSED:
-                    self.state = SessionState.HIBERNATED
-                    self.pause_reason = None
-                    signal.set()
-        waited = round(time.time() - started, 2)
-        current = self.events is stream and signal is self._resume_event and not stream.terminal
-        page = self._active_page() if current and self.is_alive else None
-        url = page.url if page else None
-        report = await self._handoff_report(page, before, outcome)
-        stream.emit("handoff_end", outcome=outcome, reason=reason, waited_s=waited, url=url,
+            try:
+                outcome = await _handoff.wait_for_review(
+                    self, stream, signal, check, needed, started, timeout, poll)
+            finally:
+                if self.profile_dir:
+                    _handoff.clear_request(self.profile_dir)
+                self.handoff_request = None
+                if self.events is stream and signal is self._resume_event:
+                    if self.is_alive and not stream.terminal:
+                        if not (stay_paused and outcome in ("timeout", "cancelled")):
+                            self.resume()
+                    elif self.state == SessionState.PAUSED:
+                        self.state = SessionState.HIBERNATED
+                        self.pause_reason = None
+                        signal.set()
+            waited = round(time.monotonic() - began, 2)
+            current = self.events is stream and signal is self._resume_event and not stream.terminal
+            page = self._active_page() if current and self.is_alive else None
+            url = page.url if page else None
+            report = await self._handoff_report(page, before, outcome)
+        except asyncio.CancelledError:
+            stream.emit("handoff_end", outcome="cancelled", state="cancelled", reason=reason,
+                        waited_s=round(time.monotonic() - began, 2), url=None, person_acted=None)
+            raise
+        stream.emit("handoff_end", outcome=outcome, state=outcome, reason=reason, waited_s=waited, url=url,
                     person_acted=report["person_acted"])
         return {"outcome": outcome, "reason": reason, "waited_s": waited, "screenshot": shot,
                 "url": url, **report}
@@ -5684,14 +5668,19 @@ class Session:
             self._close_task = asyncio.create_task(self._teardown(keep_browser=keep_browser))
         await asyncio.shield(self._close_task)
 
+    def _end_stream(self, reason):
+        self.events.finish(reason)
+        if self._handoff_active:
+            self._resume_event.set()
+
     async def close(self):
         """Close an owned browser or detach. Concurrent callers share the first shutdown."""
-        self.events.finish("closed")
+        self._end_stream("closed")
         await self._finish(keep_browser=not self._owned)
 
     async def detach(self):
         """Disconnect while leaving the browser running. The first shutdown request wins."""
-        self.events.finish("detached")
+        self._end_stream("detached")
         await self._finish(keep_browser=True)
 
     @property

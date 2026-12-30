@@ -10,12 +10,14 @@ window (or ``hutch show NAME``), and Hutch only waits, looking for one of three 
 - the timeout passes.
 """
 
+import asyncio
 import json
 import os
 import re
 import time
 
 from . import browser
+from ._tasks import cancel_and_drain
 
 REQUEST_FILE = "hutch_handoff.json"
 RESUME_FILE = "hutch_resume"
@@ -117,6 +119,39 @@ def condition(until):
     raise ValueError(
         "until is a callable, \"challenge\", or one of {\"gone\": selector}, "
         "{\"visible\": selector}, {\"url\": substring}")
+
+
+async def wait_for_review(session, stream, signal, check, needed, started, timeout, poll):
+    """Keep listening for shutdown and resume while a condition is in flight."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    wake = asyncio.create_task(signal.wait())
+    probe, streak = None, 0
+    try:
+        while True:
+            if stream is not session.events or stream.terminal or not session.is_alive:
+                return "closed"
+            if signal.is_set() or (session.profile_dir and resume_requested(session.profile_dir, started)):
+                return "resumed"
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return "timeout"
+            if probe is not None and probe.done():
+                # A failed read breaks a streak. A cancelled probe still
+                # propagates cancellation through Task.exception().
+                held = probe.exception() is None and probe.result()
+                probe = None
+                streak = streak + 1 if held else 0
+                if streak >= needed:
+                    return "cleared"
+            elif check is not None and probe is None:
+                probe = asyncio.create_task(check(session))
+            # A slow probe never overlaps the next one. Poll file-based
+            # resume requests even while it is running.
+            pending = (wake, probe) if probe else (wake,)
+            await asyncio.wait(pending, timeout=min(poll, remaining), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        await cancel_and_drain(*(task for task in (wake, probe) if task is not None))
 
 
 def write_request(profile_dir, info):

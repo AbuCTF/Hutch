@@ -21,6 +21,7 @@ import time
 from . import news as _news
 from . import reader
 from . import routes as _routes
+from ._tasks import cancel_and_drain
 from .errors import NotFound, UsageError
 
 HELP = '''One step a line. TARGET is a ref (e12), a ref with its name (e12 "Save") or a name ("Save", button "Save",
@@ -734,8 +735,7 @@ class Run:
                 await asyncio.wait({answer})
             except asyncio.CancelledError:
                 # A late yes or a cleanup error must never replace cancellation.
-                answer.cancel()
-                await asyncio.gather(answer, return_exceptions=True)
+                await cancel_and_drain(answer)
                 raise
         if answer.cancelled() or answer.exception():
             why = "it was cancelled" if answer.cancelled() else type(answer.exception()).__name__
@@ -1298,17 +1298,7 @@ async def within(now, work, deadline):
     except BaseException:
         # A second cancellation must not release the session while the
         # step is still unwinding an approval, input or clipboard callback.
-        task.cancel()
-        interrupted = None
-        while not task.done():
-            try:
-                await asyncio.wait({task})
-            except asyncio.CancelledError as exc:
-                interrupted = exc
-        if not task.cancelled():
-            task.exception()  # observe cleanup failure without replacing the original stop
-        if interrupted is not None:
-            raise interrupted
+        await cancel_and_drain(task)
         raise
     return task.result()
 
