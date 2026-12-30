@@ -33,6 +33,7 @@ from . import solver as _solver
 from . import steps as _steps
 from . import watch as _watch
 from . import writes as _writes
+from ._tasks import cancel_and_drain
 from .context import Context, Snapshot
 from .errors import NotReady, UsageError
 from .events import DownloadEvent, EventLog, ObservationBatch
@@ -1345,17 +1346,20 @@ class Session:
             if not page.is_closed():
                 self.events._record(kind, target_id=self._target_ids.get(page), tab=self._tab(page), state=state)
 
-        def navigated(frame):
+        def changed(kind, state=None):
             self._dom_cursors.pop(page, None)
             self._dom_generation[page] = object()
+            record(kind, state)
+
+        def navigated(frame):
             if frame == page.main_frame:
-                record("navigation", "navigated")
+                changed("navigation", "navigated")
             else:
-                record("frame_navigated")
+                changed("frame_navigated")
 
         page.on("framenavigated", self._current_listener(navigated))
-        page.on("frameattached", self._current_listener(lambda _: record("frame_attached")))
-        page.on("framedetached", self._current_listener(lambda _: record("frame_detached")))
+        page.on("frameattached", self._current_listener(lambda _: changed("frame_attached")))
+        page.on("framedetached", self._current_listener(lambda _: changed("frame_detached")))
         page.on("load", self._current_listener(lambda _: record("navigation", "loaded")))
 
 
@@ -3599,17 +3603,29 @@ class Session:
             raise self._detached_error()
         self._last_activity = time.time()
         stream = self.events
-        generation = self._dom_generation.get(page) if dom_cursor is not None else None
-        taken = time.monotonic()
-        dom, title = await asyncio.gather(_quietly(self._aria(page), None), page.title())
-        if dom_cursor is not None:
-            if self.events is not stream or self._active_page() is not page:
+        for attempt in range(2):
+            generation, url = self._dom_generation.get(page), page.url
+            initial = self._seen.get(page)
+            taken = time.monotonic()
+            reading = asyncio.create_task(self._aria(page))
+            try:
+                title = await page.title()
+                dom = await _quietly(asyncio.shield(reading), None)
+            except BaseException:
+                await cancel_and_drain(reading)
+                raise
+            if self.events is not stream or stream.terminal or self._active_page() is not page:
                 raise RuntimeError("page_state target changed while reading. Select a tab and request a fresh tree.")
-            if generation is not self._dom_generation.get(page):
-                raise RuntimeError("page_state navigation during read. Request a fresh tree with dom_cursor=''.")
-            previous = self._seen.get(page)
+            if generation is self._dom_generation.get(page) and page.url == url:
+                break
+            if dom_cursor is not None or attempt:
+                raise RuntimeError("page_state navigation or frame change during read. Request a fresh tree with dom_cursor=''.")
+        previous = self._seen.get(page)
+        # Two reads can start in the same monotonic clock tick.
+        if previous is not initial and previous and previous[2] >= taken:
+            raise RuntimeError("page_state superseded by a newer observation. Use the latest tree or read again.")
+        if dom_cursor is not None:
             validator = self._dom_cursors.get(page)
-        url = page.url
         if dom is None:
             self._dom_cursors.pop(page, None)
         result = {

@@ -328,10 +328,15 @@ if cursor and first.get("dom") is not None:
   every call. This option reduces repeated response bytes.
 * One cursor per tab can be current. Another observation, a batch, navigation
   or reconnect can invalidate it. An unknown or expired string requests a full
-  response. A target switch or observed frame navigation during a conditional
-  read raises an error, even on a same-URL reload. Select the intended tab
-  and request a fresh tree after navigation settles. A cursor grants no
-  authority to act.
+  response. Select the intended tab and request a fresh tree after navigation
+  settles. A cursor grants no authority to act.
+* `page_state` refuses a target switch during the read. Observed navigation
+  (including a same-URL reload) or frame attachment/removal invalidates a
+  conditional read. Without a cursor, Hutch retries the observation once
+  on the same tab. It raises `RuntimeError` if the page changes again.
+  A late read superseded by a newer snapshot raises instead of overwriting
+  the newer cache entry. Serialize updates in the host. These checks do not
+  freeze script-driven changes within a document.
 
 `hutch call work page_state dom_cursor=` prints JSON. Pass the returned token
 with `dom_cursor=d…` on the next call. Independent CLI processes without a
