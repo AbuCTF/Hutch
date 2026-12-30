@@ -7,6 +7,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
 
+from .events import _Subscribers
+
 
 @dataclass
 class NetworkEntry:
@@ -236,7 +238,7 @@ class Context:
         self.last_activity = 0.0
         self._pages = weakref.WeakSet()
         self._last_cookies = []
-        self._subscribers = []
+        self._subscribers = _Subscribers()
         self._max_body_size = max_body_size
         self._body_budget = body_budget
         self._body_bytes = 0
@@ -511,8 +513,7 @@ class Context:
             sub(event_type, entry)
 
     def subscribe(self, callback):
-        self._subscribers.append(callback)
-        return lambda: self._subscribers.remove(callback)
+        return self._subscribers.add(callback)
 
     def set_response_observer(self, observer):
         self._response_observer = observer

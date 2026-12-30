@@ -91,6 +91,15 @@ repopulate the log or reach a new observer after a late body read. Clearing
 does not cancel a browser request, recall an earlier notification or erase
 copies a caller already holds.
 
+`session.context.subscribe(callback)`, `session.on_pause(callback)` and
+`session.on_close(callback)` return a synchronous release function. Call it
+in `finally`. Calling it twice is safe. Registering the same callback twice
+creates two independent registrations. Hutch uses registration order and
+takes the list at dispatch start. A callback can register or release a
+listener for the next event without skipping a neighbor in this dispatch.
+`on_close` reports unexpected browser loss. Use the observation stream
+for deliberate shutdown as well.
+
 ## Design references
 
 Consulted 2026-12-29. [CDP Target, tip of tree](https://chromedevtools.github.io/devtools-protocol/tot/Target/)

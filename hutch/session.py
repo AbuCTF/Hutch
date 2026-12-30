@@ -36,7 +36,7 @@ from . import writes as _writes
 from ._tasks import cancel_and_drain
 from .context import Context, Snapshot
 from .errors import NotReady, UsageError
-from .events import DownloadEvent, EventLog, ObservationBatch
+from .events import DownloadEvent, EventLog, ObservationBatch, _Subscribers
 from .response_hook import ResponseHook
 
 # both drivers' error classes, so isinstance() and except clauses work under either
@@ -864,7 +864,7 @@ class Session:
         self._snapshot_cursor = 0
         self._resume_event = asyncio.Event()
         self._resume_event.set()
-        self._pause_callbacks = []
+        self._pause_callbacks = _Subscribers()
         self._intercept_rules = []
         self.events = EventLog()
         self._dialog_policy = None
@@ -928,7 +928,7 @@ class Session:
         self._focus = None
         self._follow_new_tab_until = 0.0
         self._followed_tab = None
-        self._close_callbacks = []
+        self._close_callbacks = _Subscribers()
         self.auth = None
         self.challenge = None  # the last clear_challenge() result: "grid-required" waits for a solver
 
@@ -1262,7 +1262,7 @@ class Session:
         self._launched_at = None
         if self.state != SessionState.PAUSED:
             self.state = SessionState.HIBERNATED
-        for cb in list(self._close_callbacks):
+        for cb in self._close_callbacks:
             try:
                 cb(self.name)
             except Exception:
@@ -1298,8 +1298,7 @@ class Session:
             pass
 
     def on_close(self, callback):
-        self._close_callbacks.append(callback)
-        return lambda: self._close_callbacks.remove(callback)
+        return self._close_callbacks.add(callback)
 
     def _current_listener(self, callback):
         """Ignore driver notifications queued on a previous connection."""
@@ -5076,8 +5075,7 @@ class Session:
                 page.on("filechooser", self._on_file_chooser)
 
     def on_pause(self, callback):
-        self._pause_callbacks.append(callback)
-        return lambda: self._pause_callbacks.remove(callback)
+        return self._pause_callbacks.add(callback)
 
     def handoff_state(self):
         """(state, pause_reason, waiting) as anyone looking at this profile should see them.

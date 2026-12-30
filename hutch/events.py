@@ -2,10 +2,32 @@
 
 import asyncio
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass
 from itertools import islice
 from uuid import uuid4
+
+
+class _Subscribers:
+    """Each registration owns one slot, even for the same callable."""
+
+    def __init__(self):
+        self._slots = {}
+
+    def add(self, callback):
+        token = object()
+        self._slots[token] = callback
+        owner = weakref.ref(self)
+
+        def release():
+            if (current := owner()) is not None:
+                current._slots.pop(token, None)
+
+        return release
+
+    def __iter__(self):
+        return iter(tuple(self._slots.values()))
 
 
 @dataclass(frozen=True)
