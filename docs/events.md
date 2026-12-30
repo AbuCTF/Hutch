@@ -712,6 +712,26 @@ omitted changes separately from the line numbers of the whole page.
 
 ## Lost action replies
 
+For the opt-in Unix daemon (`HUTCH_DAEMON=1`), a failure to connect
+before dispatch can still lead to a logged in-process call. Once the
+client attempts a write it never automatically submits that command
+again. This also applies to reads because a command can have side
+effects the transport cannot infer.
+
+The protocol sends one newline-terminated JSON object in each direction
+per connection. The client counts encoded bytes before the newline.
+
+| Client result | Meaning and next step |
+|---|---|
+| `daemon_request_invalid` or `daemon_request_too_large` | The client did not send the command. Use JSON arguments and keep the complete request within 64 KiB. |
+| `daemon_outcome_unknown` | The connection failed after a write attempt or no complete valid reply within 8 MiB arrived. Reconcile the page and any external receipt before deciding whether to retry. |
+| A complete result | Inspect the command's own status. A delivered batch can still have partially completed. |
+
+Cancelling the client stops its wait. The daemon may already be executing
+the command. Never assume that closing a socket undoes a click. Upgrade
+the CLI clients as well as the daemon. Older clients can repeat writes
+after losing even an otherwise successful response larger than 64 KiB.
+
 A disconnect can occur after a browser has already clicked a button, submitted
 a form or changed a field. Hutch's disconnect handler attempts to recover the
 page and propagates the failure for these calls without re-running their bodies.

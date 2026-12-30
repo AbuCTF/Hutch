@@ -3,7 +3,8 @@ socket, so a Session's in-process state (secret masks, mouse position, element r
 across calls instead of being rebuilt per process.
 
 Off by default. ``HUTCH_DAEMON=1`` routes ``hutch call`` through the daemon (auto-starting it); ``HUTCH_NO_DAEMON=1``
-is the hard off. Any daemon failure falls back to the per-process path and is logged. The daemon runs as the
+is the hard off. A connection failure before dispatch falls back to the per-process path and is logged.
+After a write attempt an unconfirmed reply stops the call. The daemon runs as the
 operator, the same uid as ``hutch call`` today, and changes no scope or egress: every forwarded call runs the
 same ``commands.call``, so redaction, the scope gate and every guard are identical. One live daemon owns a
 base_dir (a lock names the holder on refusal); a session idle past the reap window is dropped unless a hunt set
@@ -25,6 +26,12 @@ KEEPALIVE_CAP = 7200.0     # a hunt may hold a Session warm for at most 2 h
 _REAP_TICK = 30.0          # how often the reaper scans
 _CONNECT_TIMEOUT = 5.0
 _START_TIMEOUT = 8.0
+# JSON bytes before the newline. Keep the existing request limit. A returned
+# view or image can be substantially larger than the command that produced it.
+_REQUEST_LIMIT = 64 * 1024
+_REPLY_LIMIT = 8 * 1024 * 1024
+OUTCOME_UNKNOWN = ("daemon_outcome_unknown: the command may have run. "
+                   "Check the page and any receipt before retrying.")
 
 
 def runtime_dir():
@@ -58,37 +65,50 @@ def enabled():
 # --------------------------------------------------------------------- client
 
 async def call(base_dir, session, cmd, kw, positional, *, tab=None, autostart=True):
-    """Forward one call to the daemon. Returns ``("ok", result)``; ``("error", message)`` for a command that
-    ran and raised (surface it, do not re-run); or ``("fallback", None)`` when the daemon is unreachable, so
-    the caller runs the per-process path. A fallback is always logged."""
+    """Only an explicit ("fallback", None) before sending permits local dispatch.
+
+    ("ok", result) delivers a receipt. Surface ("error", message) without repeating
+    the command, including when a receipt is missing or cannot be confirmed.
+    """
+    try:
+        req = {"op": "call", "session": session, "cmd": cmd, "kw": kw or {},
+               "positional": list(positional or ()), "tab": tab}
+        payload = json.dumps(req).encode()
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return "error", "daemon_request_invalid: command not sent. Use JSON arguments."
+    if len(payload) > _REQUEST_LIMIT:
+        return "error", "daemon_request_too_large: command not sent. Reduce the request to 64 KiB."
     path = socket_path(base_dir)
     try:
         reader, writer = await _dial(path, base_dir, autostart=autostart)
     except Exception as exc:
-        log.warning("hutch daemon unreachable (%s); running this call in-process", exc)
+        log.warning("hutch daemon unreachable (%s); running this call in-process", type(exc).__name__)
         return "fallback", None
     try:
-        req = {"op": "call", "session": session, "cmd": cmd, "kw": kw or {},
-               "positional": list(positional or ()), "tab": tab}
-        writer.write((json.dumps(req) + "\n").encode())
+        # Even a failed write cannot prove how much reached the other side.
+        writer.write(payload + b"\n")
         await writer.drain()
-        line = await reader.readline()
-        if not line:
-            raise ConnectionError("daemon closed the connection")
-        resp = json.loads(line)
-    except Exception as exc:
-        log.warning("hutch daemon call failed (%s); running this call in-process", exc)
-        return "fallback", None
+        resp = json.loads(await reader.readuntil(b"\n"))
+        if isinstance(resp, dict):
+            if resp.get("ok") is True and "result" in resp:
+                return "ok", resp["result"]
+            if resp.get("ok") is False and isinstance(resp.get("error"), str):
+                return "error", resp["error"] or "daemon call failed"
+        return "error", OUTCOME_UNKNOWN
+    except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, RuntimeError):
+        return "error", OUTCOME_UNKNOWN
     finally:
-        writer.close()
         with contextlib.suppress(Exception):
+            writer.close()
             await writer.wait_closed()
-    return ("ok", resp.get("result")) if resp.get("ok") else ("error", resp.get("error") or "daemon call failed")
 
 
 async def _dial(path, base_dir, *, autostart):
+    async def connect():
+        return await asyncio.wait_for(asyncio.open_unix_connection(path, limit=_REPLY_LIMIT), _CONNECT_TIMEOUT)
+
     try:
-        return await asyncio.wait_for(asyncio.open_unix_connection(path), _CONNECT_TIMEOUT)
+        return await connect()
     except (FileNotFoundError, ConnectionRefusedError):
         if not autostart:
             raise
@@ -96,7 +116,7 @@ async def _dial(path, base_dir, *, autostart):
     deadline = time.monotonic() + _START_TIMEOUT
     while time.monotonic() < deadline:
         try:
-            return await asyncio.wait_for(asyncio.open_unix_connection(path), _CONNECT_TIMEOUT)
+            return await connect()
         except (FileNotFoundError, ConnectionRefusedError):
             await asyncio.sleep(0.1)
     raise ConnectionError("daemon did not come up")

@@ -552,6 +552,8 @@ async def _drive(pool, args, cmd, kw, positional):
             return value
         if verdict == "error":
             raise RuntimeError(str(value))  # a real command error -- surface it like the direct path
+        if verdict != "fallback":
+            raise RuntimeError(daemon.OUTCOME_UNKNOWN)
         # "fallback" -> the daemon was unreachable (already logged); run this call in-process
     s = _load(args, args.name)
     if not s.endpoint and not browser.status(s.profile_dir):
