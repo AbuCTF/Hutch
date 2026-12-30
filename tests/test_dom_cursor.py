@@ -142,3 +142,32 @@ async def test_unchanged_batch_reads_fresh_tree_but_parses_only_once(tmp_path, m
     assert s._read_at[page] == 123 and s._seen[page][2] > 0
     run.whole = True
     assert "Send" in await run.show()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("main_frame", [True, False])
+async def test_navigation_during_conditional_read_cannot_issue_a_cursor(tmp_path, main_frame):
+    from unittest.mock import AsyncMock, Mock
+
+    from hutch import Session
+
+    s = Session("local", str(tmp_path), capture=False)
+    page = Mock(url="about:blank", title=AsyncMock(return_value="Inbox"), is_closed=Mock(return_value=False))
+    s._active_page = lambda: page
+    s._pages = [page]
+    s._watch(page)
+    callbacks = {name: fn for (name, fn), _ in page.on.call_args_list}
+    s._aria = AsyncMock(return_value="earlier")
+    first = await s.page_state(dom_cursor="")
+
+    async def navigate(tab):
+        callbacks["framenavigated"](tab.main_frame if main_frame else Mock())
+        return "obsolete"
+
+    s._aria = navigate
+    with pytest.raises(RuntimeError, match="navigat"):
+        await s.page_state(dom_cursor=first["dom_cursor"], dom_patch=True)
+    s._aria = AsyncMock(return_value="current")
+    fresh = await s.page_state(dom_cursor=first["dom_cursor"], dom_patch=True)
+    assert fresh["dom"] == "current" and not fresh.get("dom_patch")
+    assert "obsolete" not in (fresh["changes"] or "")

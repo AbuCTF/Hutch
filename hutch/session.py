@@ -864,6 +864,7 @@ class Session:
         self._mine = weakref.WeakSet()  # tabs this session opened or was told to take, and those its own browser started with
         self._openers = weakref.WeakKeyDictionary()  # a tab that a page opened -> the tab of that page
         self._dom_cursors = weakref.WeakKeyDictionary()
+        self._dom_generation = weakref.WeakKeyDictionary()
         self._seen = weakref.WeakKeyDictionary()
         self._load_rule = None    # (callback, frames) of hold_loads
         self._write_rule = None   # (callback, what goes without a question) of hold_writes
@@ -1328,6 +1329,7 @@ class Session:
 
         def navigated(frame):
             self._dom_cursors.pop(page, None)
+            self._dom_generation[page] = object()
             if frame == page.main_frame:
                 record("navigation", "navigated")
             else:
@@ -3575,11 +3577,14 @@ class Session:
             raise self._detached_error()
         self._last_activity = time.time()
         stream = self.events
+        generation = self._dom_generation.get(page) if dom_cursor is not None else None
         taken = time.monotonic()
         dom, title = await asyncio.gather(_quietly(self._aria(page), None), page.title())
         if dom_cursor is not None:
             if self.events is not stream or self._active_page() is not page:
                 raise RuntimeError("page_state target changed while reading. Select a tab and request a fresh tree.")
+            if generation is not self._dom_generation.get(page):
+                raise RuntimeError("page_state navigation during read. Request a fresh tree with dom_cursor=''.")
             previous = self._seen.get(page)
             validator = self._dom_cursors.get(page)
         url = page.url
@@ -5598,6 +5603,7 @@ class Session:
             self._mine = weakref.WeakSet()
             self._openers = weakref.WeakKeyDictionary()
             self._dom_cursors.clear()
+            self._dom_generation.clear()
             self._seen = weakref.WeakKeyDictionary()
             self._read_at = weakref.WeakKeyDictionary()
             self._documents = weakref.WeakKeyDictionary()

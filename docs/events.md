@@ -217,8 +217,10 @@ if cursor and first.get("dom") is not None:
   every call. This option reduces repeated response bytes.
 * One cursor per tab can be current. Another observation, a batch, navigation
   or reconnect can invalidate it. An unknown or expired string requests a full
-  response. A target switch during a conditional read raises an error. Select
-  the intended tab and start again. A cursor grants no authority to act.
+  response. A target switch or observed frame navigation during a conditional
+  read raises an error, even on a same-URL reload. Select the intended tab
+  and request a fresh tree after navigation settles. A cursor grants no
+  authority to act.
 
 `hutch call work page_state dom_cursor=` prints JSON. Pass the returned token
 with `dom_cursor=d…` on the next call. Independent CLI processes without a
@@ -255,7 +257,7 @@ async def refresh(session, tree, cursor):
             return None, ""
         lines[start:start + count] = edit["insert"]
         tree = "\n".join(lines)
-    elif not (cursor and state.get("dom_reused") and state.get("dom_cursor") == cursor):
+    elif not (tree is not None and cursor and state.get("dom_reused") and state.get("dom_cursor") == cursor):
         return None, ""
     return tree, state["dom_cursor"]
 ```
