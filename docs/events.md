@@ -739,6 +739,14 @@ the command. Never assume that closing a socket undoes a click. Upgrade
 the CLI clients as well as the daemon. Older clients can repeat writes
 after losing even an otherwise successful response larger than 64 KiB.
 
+Use a private, caller-owned `XDG_RUNTIME_DIR` on Unix. The daemon holds
+one lock per profile base directory and sets its socket to mode `0600`
+before accepting commands. After an interrupted start, wait for cleanup
+to finish and retry startup. A stale socket can be rebound. A different
+file or symlink at the socket path blocks startup. Do not delete another
+process's runtime files to force a restart. A failed start releases its
+own lock after stopping the pool.
+
 A disconnect can occur after a browser has already clicked a button, submitted
 a form or changed a field. Hutch's disconnect handler attempts to recover the
 page and propagates the failure for these calls without re-running their bodies.

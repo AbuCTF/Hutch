@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import sys
 import time
 
@@ -138,6 +139,14 @@ def _spawn_daemon(base_dir):
 
 # --------------------------------------------------------------------- server
 
+def _remove_owned(path, original):
+    """A restarted daemon or another file may already occupy the name."""
+    with contextlib.suppress(FileNotFoundError):
+        current = os.lstat(path)
+        if stat.S_IFMT(current.st_mode) == stat.S_IFMT(original.st_mode) and os.path.samestat(original, current):
+            os.unlink(path)
+
+
 class _Lock:
     """One live daemon owns a base_dir. ``acquire`` returns the holder's pid if another live daemon has it."""
 
@@ -147,27 +156,46 @@ class _Lock:
 
     def acquire(self):
         import fcntl
-        self._fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        if self._fd is not None:
+            return str(os.getpid())
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            with contextlib.suppress(OSError):
-                held = os.read(self._fd, 32).decode().strip()
-            os.close(self._fd)
-            self._fd = None
-            return held or "another daemon"
-        os.ftruncate(self._fd, 0)
-        os.write(self._fd, str(os.getpid()).encode())
-        os.fsync(self._fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                with contextlib.suppress(OSError):
+                    held = os.read(fd, 32).strip()
+                    if held.isdigit():
+                        return held.decode("ascii")
+                return "another daemon"
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, os.lstat(self.path)):
+                raise OSError("daemon lock changed during startup")
+            self._fd = fd
+        finally:
+            if self._fd is None:
+                os.close(fd)
+        try:
+            record = str(os.getpid()).encode()
+            os.ftruncate(fd, 0)
+            if os.write(fd, record) != len(record):
+                raise OSError("incomplete daemon ownership record")
+            os.fsync(fd)
+        except BaseException:
+            self.release()
+            raise
         return None
 
     def release(self):
-        if self._fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(self._fd)
-            self._fd = None
-        with contextlib.suppress(OSError):
-            os.remove(self.path)
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            # Keep the lock while removing its name. An opener that already
+            # has the old descriptor rechecks its identity after flock.
+            _remove_owned(self.path, os.fstat(fd))
+        finally:
+            os.close(fd)
 
 
 async def _read_request(reader):
@@ -209,13 +237,28 @@ async def serve(base_dir=None):
     lock = _Lock(lock_path(base_dir))
     holder = lock.acquire()
     if holder:
-        log.error("a hutch daemon (pid %s) already owns base_dir %s", holder, base_dir or ".")
+        log.error("a hutch daemon (pid %s) already owns this profile directory", holder)
         return
-    path = socket_path(base_dir)
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(path)
-    pool = Pool(base_dir=base_dir)
-    await pool.start()
+    try:
+        path = socket_path(base_dir)
+        with contextlib.suppress(FileNotFoundError):
+            if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                raise FileExistsError("daemon socket path is occupied by a different file")
+        pool = Pool(base_dir=base_dir)
+        try:
+            await pool.start()
+            await _serve_pool(pool, path)
+        finally:
+            # start() shields driver discovery. Even a cancelled start can
+            # leave a driver to stop before the next daemon can safely run.
+            closing = asyncio.create_task(pool.stop(keep_windows=True))
+            await drain(closing)
+            closing.result()
+    finally:
+        lock.release()
+
+
+async def _serve_pool(pool, path):
     last_call = {}      # session -> monotonic time of its last call
     keepalive = {}      # session -> seconds this session may stay idle (<= KEEPALIVE_CAP)
     handlers = set()
@@ -252,27 +295,35 @@ async def serve(base_dir=None):
             else:
                 writer.close()
 
-    server = await asyncio.start_unix_server(handle, path=path, limit=_REQUEST_LIMIT)
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o600)
-    reaper = asyncio.ensure_future(_reap_loop(pool, last_call, keepalive))
-    log.info("hutch daemon up on %s (base_dir %s)", path, base_dir or ".")
+    server = await asyncio.start_unix_server(handle, path=path, limit=_REQUEST_LIMIT, start_serving=False)
+    original = None
+    reaper = None
 
     async def shutdown():
-        await cancel_and_drain(reaper, *handlers)
-        with contextlib.suppress(Exception):
+        if reaper is not None:
+            handlers.add(reaper)
+        try:
+            await cancel_and_drain(*handlers)
             await server.wait_closed()
-        with contextlib.suppress(Exception):
-            await pool.stop(keep_windows=True)   # leave the warm browsers running
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(path)
-        lock.release()
+        finally:
+            if original is not None:
+                _remove_owned(path, original)
 
     try:
-        # start_unix_server is already accepting calls. Closing a listener
+        bound = os.lstat(path)
+        if not stat.S_ISSOCK(bound.st_mode):
+            raise OSError("daemon socket changed during startup")
+        original = bound
+        os.chmod(path, 0o600)
+        await server.start_serving()
+        reaper = asyncio.create_task(_reap_loop(pool, last_call, keepalive))
+        log.info("hutch daemon ready")
+        # The server is already accepting calls. Closing a listener
         # alone can leave wait_closed waiting on an idle connected client.
         await asyncio.Future()
     except asyncio.CancelledError:
+        pass
+    finally:
         stopping = True
         server.close()
         cleanup = asyncio.create_task(shutdown())
