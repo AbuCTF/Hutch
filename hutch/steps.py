@@ -675,6 +675,8 @@ class Run:
 
     async def step(self, step, last):
         tab = self._batch_page(allow_popup=True)
+        # A tab number can change meaning even while the current tab stays put.
+        selection = self._tab_choice(step, tab) if step.verb == "tab" and step.args else None
         if step.verb != "type":
             # before the step and never after it: a page empties a field on purpose once its text is sent
             await self._keep_typed()
@@ -700,7 +702,10 @@ class Run:
         if self._before_edit and step.target and step.verb not in _READS:
             await self._after_edit(step, tab)
         generation = self.s._dom_generation.get(tab) if step.verb in _EDITS and tab else None
-        settle = await getattr(self, f"_{step.verb}")(step)
+        if step.verb == "tab":
+            settle = await self._tab(step, selection)
+        else:
+            settle = await getattr(self, f"_{step.verb}")(step)
         if step.verb not in _READS:
             if step.verb in _EDITS and self._page is not None:
                 # An expectation can replace _page before the next action.
@@ -737,11 +742,12 @@ class Run:
         node = await self.resolve(target or step.target)
         return node.ref, await self.ask(step, node, does=does)
 
-    async def ask(self, step, node=None, to=None, does="", focused=None):
+    async def ask(self, step, node=None, to=None, does="", focused=None, tab_target=None):
         """Has the caller's ``before(step, element)`` agree to a step, right before it acts. Does nothing without one.
 
         step: {index, line, verb, args, types, enter, expect, url, tab, to}. ``args`` and ``line`` leave out a typed text;
         ``url`` is the page's address; ``to`` is where a drag ends.
+        A tab switch or close also gives ``tab_target`` with index, stream_id and target_id.
         element, or None when the step uses none: {ref, role, name, tag, type, link, editable, frame_url, form_button}.
         ``name`` never holds what is typed into a field. ``form_button`` is the button this step sends a form with, ""
         for a form without one, None when it sends none. A list the page draws itself is asked about twice, for the
@@ -753,6 +759,8 @@ class Run:
             return
         tab = self.s._require_page() if node or focused else self.s._active_page()
         told = step.told()
+        if tab_target is not None:
+            told["tab_target"] = tab_target
         element = await self._facts(tab, node, does, focused[-1] if focused else None)
         goal = await self._facts(tab, to, "")
         told.update(url=tab.url if tab else "", tab=self.s._tab(tab) if tab else None, to=goal[0])
@@ -789,6 +797,8 @@ class Run:
                         break
                 same = same and tab is self.s._active_page() and tab.url == told["url"]
         if not same:
+            if tab_target is not None:
+                raise _BeforeDispatch("changed")
             raise StepError("the page changed while it was being approved")
         return element[1]
 
@@ -1255,18 +1265,38 @@ class Run:
         self.s.arm_dialog(*step.args)
         self.dismissals += not step.args[0]
 
-    async def _tab(self, step):
+    def _tab_choice(self, step, active):
+        try:
+            page = active if step.args[0] == "close" else self.s._indexed_tab(step.args[0])
+        except (NotReady, UsageError):
+            raise _BeforeDispatch("changed") from None
+        if page is None or page.is_closed():
+            raise _BeforeDispatch("closed")
+        index, tid = self.s._tab(page), self.s._target_ids.get(page)
+        if index is None or not tid or self.s.events.terminal:
+            raise _BeforeDispatch("changed")
+        return index, self.s.events, tid, page, page.url, self.s._dom_generation.get(page)
+
+    async def _tab(self, step, selection):
         if not step.args:
             self.said.append("\n".join(
                 f"tab {i}: {p.url}" + (" (this one)" if p is self.s._active_page() else "")
                 for i, p in enumerate(p for p in self.s._pages if not p.is_closed())))
             return None
-        await self.ask(step)
+        def check():
+            if self._tab_choice(step, self.s._shown_page()) != selection:
+                raise _BeforeDispatch("changed")
+
+        check()
+        index, stream, tid = selection[:3]
+        await self.ask(step, tab_target={"index": index, "stream_id": stream.stream_id, "target_id": tid})
+        check()
         if step.args[0] == "close":
-            await self.s.close_page()
+            self._step_page = await self.s._close_tab(index)
+            if self._step_page is not self.s._shown_page():
+                raise _TargetChanged("the selection changed during close. Check the open tabs")
         else:
-            await self.s.switch_page(int(step.args[0]))
-        self._step_page = self.s._active_page()
+            self._step_page = await self.s._activate_tab(index)
         self.whole = True
         return _CLICKED
 

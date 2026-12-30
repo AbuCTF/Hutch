@@ -355,8 +355,21 @@ answer the count within 1.5 seconds of active time, Hutch raises `NotReady`.
 Check the tab and read it again. Preflight does not cache approval for
 later actions. The next lookup checks the ref again.
 
+For a `tab N` or `tab close` line, the `before(step, element)` callback
+receives `step["tab_target"]` with `index`, `target_id` and `stream_id`.
+`step["tab"]` still identifies the starting tab by index. Check the
+destination against the connection and target you meant to select or
+close. Approval is local to that line. Hutch binds the tab when the line
+starts, checks it before asking and checks it again before dispatch.
+Losing the tab, changing its position, navigating or replacing its
+document during review stops the line as `not_started` with
+`target_changed` or `target_closed`. Review a fresh list before trying
+again. An interruption after dispatch can still leave the effect uncertain.
+
 An explicit `tab N`, `tab close` or `open` can establish a new tab for later
-steps. A popup Hutch follows can take focus between lines under the existing
+steps. A tab step leaves reading the view to the next action or the final
+result. Direct calls to `switch_page` and `close_page` still request the view.
+A popup Hutch follows can take focus between lines under the existing
 popup policy. This includes the time-based policy for links without an opener.
 If that popup arrives during preparation, a `wait` can follow it. A click
 prepared for the old target stops. For an intentional popup flow, wait for

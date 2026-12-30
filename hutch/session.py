@@ -5033,6 +5033,18 @@ class Session:
 
     async def close_page(self, index=None):
         """Close tab ``index``, or the tab this session drives (never a person's tab it only looked at)."""
+        context, stream = self._context, self.events
+        remaining = await self._close_tab(index)
+        if remaining is None:
+            return None
+        result = await self.page_state()
+        if (self._shown_page() is remaining and context is self._context and stream is self.events
+                and not stream.terminal and not self._closing):
+            return result
+        return None
+
+    async def _close_tab(self, index):
+        """Return the remaining agent tab without reading a view the action layer will discard."""
         self._require_active()
         self._require_connected()
         if index is None:
@@ -5061,11 +5073,7 @@ class Session:
         if (remaining is None or (not self._owned and not self._is_agent_page(remaining))
                 or not self._target_ids.get(remaining) or not self._lease(remaining)):
             return None
-        result = await self.page_state()
-        if (self._shown_page() is remaining and context is self._context and stream is self.events
-                and not stream.terminal and not self._closing):
-            return result
-        return None
+        return remaining
 
     # --- download handling ---
 
