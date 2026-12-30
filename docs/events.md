@@ -176,6 +176,21 @@ the server has recorded a write but before it returns a response. Both
 restart the browser and resume through the queue. The application owns
 this recovery logic. Hutch never guesses whether a write is safe to repeat.
 
+For an endurance run, use `python -m pytest -qs tests/bench_long_task.py`
+in a disposable environment with both drivers and Chrome available.
+Each driver processes 150 local jobs. Typing reveals a required checkbox,
+then the worker confirms the review, selects a team and saves. The server
+checks the full sequence of IDs and values without deduplicating writes.
+At job 75 (zero-based) the client cancels while the server holds the reply,
+restarts the browser and verifies the next record in the queue.
+
+The 149 completed seven-step batches and one recovery navigation give
+1,044 confirmed steps. No steps are credited for the interrupted batch.
+JSON progress and summaries include only counts, driver names and timing
+or resource measurements. The normal-job latency distribution excludes
+the interrupted job. File descriptor deltas are null without procfs.
+This tests a scripted local workflow, with no model or external site.
+
 Each boundary contains `stream_id`, `cursor` and the nullable `target_id` of
 the tab Hutch would show at that point. Observation does not claim a tab lease.
 A changed target can reflect an intentional tab switch, a popup or loss of the
