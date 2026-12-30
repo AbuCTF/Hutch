@@ -158,6 +158,15 @@ Hutch discards the lookup result, even if both pages have the same address and
 matching controls. Select the intended tab explicitly, get a fresh view, then
 decide which actions remain. These checks also apply with reporting disabled.
 
+Treat element refs as opaque and local to the observed page. Patchright
+keeps an existing document name when another caller joins the page. It
+proposes a free name locally and sends just that candidate to the browser.
+The public ref format is unchanged. A ref is not a durable selector after
+reload, a switch of targets or a restart. Take a fresh view. In particular,
+[Playwright locators](https://playwright.dev/python/docs/locators) can
+resolve a replacement element after a re-render (reviewed 2026-12-30,
+local Playwright 1.66.1). Use a name with a ref to check the intended control.
+
 A field lookup timeout means the driver did not resolve the field in time.
 It does not establish that the field was removed. Check the current view
 before continuing. Action lookups allow more time for a busy renderer than

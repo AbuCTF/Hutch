@@ -123,13 +123,10 @@ _REFS_JS = """() => {
   }
   return globalThis[key].name;
 }"""
-# The document's name, given here if it has none yet: ``mine`` if that is free, else the next free one.
-_NAME_JS = "([mine, taken]) => { (" + _REFS_JS + """)();
+# Another program may already have named this document.
+_NAME_JS = "candidate => { (" + _REFS_JS + """)();
   const s = globalThis[Symbol.for('hutch.refs')];
-  for (let n = 1; s.name === null; n++) {
-    if (!taken.includes(mine)) s.name = mine;
-    mine = 'f' + n;
-  }
+  if (s.name === null) s.name = candidate;
   return s.name;
 }"""
 _DOCUMENT_JS = f"(e, given) => ({_NAME_JS})(given)"
@@ -3689,12 +3686,20 @@ class Session:
             first.setdefault(m[2] or "", (m[2] or "") + m[3])
         own = next(iter(first), None) if whole else None
         for mine in [d for d in first if d not in names]:
-            taken = [*names.values(), *(n for n in named if n is not None)]
+            # Choose locally. Sending the history to every new document
+            # costs quadratic wire bytes over a long series of navigations.
+            candidate = mine
+            if mine in named or mine in names.values():
+                taken = set(names.values()).union(named)
+                n = 1
+                while f"f{n}" in taken:
+                    n += 1
+                candidate = f"f{n}"
             with contextlib.suppress(*_driver.ERRORS):  # that document has just gone: its refs with it
                 if mine == own:
-                    names[mine] = await page.main_frame.evaluate(_NAME_JS, [mine, taken])
+                    names[mine] = await page.main_frame.evaluate(_NAME_JS, candidate)
                 else:
-                    names[mine] = await self._on(page, f"aria-ref={first[mine]}", _DOCUMENT_JS, [mine, taken])
+                    names[mine] = await self._on(page, f"aria-ref={first[mine]}", _DOCUMENT_JS, candidate)
         if any(names.get(d, d) != d for d in first):
             snap = _SNAP_REF.sub(lambda m: m[1] + names.get(m[2] or "", m[2] or "") + m[3], snap)
         return snap
