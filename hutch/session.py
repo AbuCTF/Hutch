@@ -2831,9 +2831,8 @@ class Session:
                 except Exception as exc:
                     if attempt or page.is_closed():
                         return False, f"dom_quiet_error: {type(exc).__name__}"
-                    with contextlib.suppress(Exception):
-                        with self._until_disconnect() as lost:
-                            await _document_wait.wait(page, lost, "domcontentloaded", _DOM_QUIET_MAX)
+                    with contextlib.suppress(Exception), self._until_disconnect() as lost:
+                        await _document_wait.wait(page, lost, "domcontentloaded", _DOM_QUIET_MAX)
 
         checks = (asyncio.create_task(network_idle()), asyncio.create_task(dom_quiet()))
         try:
@@ -3754,26 +3753,47 @@ class Session:
                 await page.evaluate(_solver.hook_js(self._solver_key), **_driver.main_world(page))
         return {"armed": True, "key": self._solver_key}
 
-    async def _wait_for_document(self, page, state, timeout, *, url=None):
+    @staticmethod
+    async def _release_wait_result(handle):
+        # The caller gets a snapshot. A vanished document may have already
+        # discarded the handle. Never keep the driver waiting indefinitely.
+        if handle is not None:
+            await drain(asyncio.create_task(asyncio.wait_for(handle.dispose(), 1)))
+
+    async def _wait_for_condition(self, page, condition):
+        """Return the view of the tab that satisfied the condition, including through cleanup."""
         stream = self.events
         target = self._target_ids.get(page)
 
-        def check():
+        def check(document=None):
+            self._require_active()
             if (stream is not self.events or stream.terminal or page.is_closed() or self._shown_page() is not page
                     or (target is not None and self._target_ids.get(page) != target)):
                 raise NotReady("the tab changed during the wait. Check the open tabs.")
+            if document is not None and (self._dom_generation.get(page) is not document[0] or page.url != document[1]):
+                raise NotReady("the document changed while reading the result. Check the tab and wait again.")
+
+        async def read(lost):
+            check()
+            handle = await condition(lost)
+            document = self._dom_generation.get(page), page.url
+            await self._release_wait_result(handle)
+            check(document)
+            return document, await self.page_state()
 
         with self._until_disconnect() as lost:
-            await _document_wait.wait(page, lost, state, timeout, url=url)
-        check()
-        document = self._dom_generation.get(page)
-        result = await self.page_state()
-        check()
-        if self._dom_generation.get(page) is not document:
-            raise NotReady("the document changed while reading the result. Check the tab and wait again.")
-        return result
+            reading = asyncio.create_task(read(lost))
+            try:
+                await asyncio.wait({reading, lost}, return_when=asyncio.FIRST_COMPLETED)
+                if lost.done():
+                    raise NotReady("the tab or connection ended during the wait. Check the open tabs.")
+                document, result = reading.result()
+                check(document)
+                return result
+            finally:
+                await cancel_and_drain(reading)
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def wait_for(self, selector=None, *, state="visible",
                        url=None, timeout=30000):
         self._require_active()
@@ -3782,9 +3802,12 @@ class Session:
             raise RuntimeError(f"session '{self.name}' has no open page")
         self._last_activity = time.time()
         if url:
-            return await self._wait_for_document(page, "load", timeout, url=url)
+            return await self._wait_for_condition(page, lambda lost: _document_wait.wait(
+                page, lost, "load", timeout, url=url))
         elif selector:
-            await page.wait_for_selector(self._at(selector), state=state, timeout=timeout)
+            ref = self._at(selector, page)
+            return await self._wait_for_condition(page, lambda _: page.wait_for_selector(
+                ref, state=state, timeout=timeout))
         return await self.page_state()
 
     async def cookies(self, urls=None):
@@ -4265,9 +4288,10 @@ class Session:
         await self._navigate(functools.partial(getattr(page, move), wait_until="commit"))
         enough = {"commit": 0, "domcontentloaded": 1}.get(wait_until, 2)
         if enough:
-            await page.wait_for_function(
+            handle = await page.wait_for_function(
                 "enough => ['loading', 'interactive', 'complete'].indexOf(document.readyState) >= enough",
                 arg=enough, timeout=self.nav_timeout, polling=50)
+            await self._release_wait_result(handle)
 
     @_retry_on_disconnect(retry=False)
     @_takes_its_loads
@@ -4707,15 +4731,15 @@ class Session:
 
     # --- advanced waits ---
 
-    @_retry_on_disconnect
+    @_retry_on_disconnect(retry=False)
     async def wait_for_function(self, expression, *, timeout=30000):
         page = self._require_page()
-        await page.wait_for_function(expression, timeout=timeout)
-        return await self.page_state()
+        return await self._wait_for_condition(page, lambda _: page.wait_for_function(expression, timeout=timeout))
 
     async def wait_for_load_state(self, state="load", *, timeout=30000):
         """Wait on the selected tab for the given load state. Timeout in milliseconds."""
-        return await self._wait_for_document(self._require_page(), state, timeout)
+        page = self._require_page()
+        return await self._wait_for_condition(page, lambda lost: _document_wait.wait(page, lost, state, timeout))
 
     async def wait_for_response(self, url_glob, *, timeout=30000, body=0):
         """Wait on this tab for the first matching response. The timeout in milliseconds

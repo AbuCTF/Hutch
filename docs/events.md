@@ -163,6 +163,16 @@ interval for the driver's own listeners to retire. In particular,
 wait in intervals of at most 200 ms. An idle network cannot confirm a
 save or that an application finished rendering.
 
+`await session.wait_for("#receipt")` and
+`await session.wait_for_function("() => document.title === 'Saved'")`
+return page state. Use a read-only predicate since the driver can
+evaluate it repeatedly. The condition runs on one tab. These waits no
+longer retry on a replacement after a disconnect. Hutch releases any
+result handle before reading the view. A tab switch, a manual pause or
+a new document during delivery can raise `NotReady`. The condition's
+timeout does not include the final page read or handle cleanup. Cancel
+the enclosing call to abandon that read as well.
+
 ## Waiting for one network event
 
 `wait_for_request(url_glob, timeout=30000)` and
