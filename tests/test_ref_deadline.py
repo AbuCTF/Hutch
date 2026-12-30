@@ -38,3 +38,49 @@ async def test_stale_ref_probe_keeps_its_short_deadline(tmp_path):
     page.wait_for_selector = AsyncMock(side_effect=TimeoutError("missing ref"))
     assert not await session._there(page, "aria-ref=e12")
     page.wait_for_selector.assert_awaited_once_with("aria-ref=e12", state="attached", timeout=300)
+
+
+@pytest.mark.asyncio
+async def test_busy_field_lookup_and_fill_gate_use_action_deadline(tmp_path):
+    session = Session("local", str(tmp_path))
+    field = AsyncMock()
+    field.evaluate.return_value = True
+
+    async def lookup(ref, *, state, timeout):
+        assert ref == "aria-ref=e4" and state == "attached"
+        if timeout < 650:
+            raise TimeoutError("busy")
+        return field
+
+    page = Mock(wait_for_selector=AsyncMock(side_effect=lookup))
+    assert await session._on(page, "aria-ref=e4", "e => !!e")
+    await session._fillable_gate(page, "aria-ref=e4", "e4")
+    assert page.wait_for_selector.await_count == field.dispose.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_fill_timeout_is_not_a_missing_field(tmp_path):
+    session = Session("local", str(tmp_path))
+    page = Mock(wait_for_selector=AsyncMock(side_effect=TimeoutError("busy")))
+    with pytest.raises(RuntimeError, match="timed out"):
+        await session._fillable_gate(page, "aria-ref=e4", "e4")
+    page.wait_for_selector.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["visible", "hidden", "cancel"])
+async def test_fill_gate_releases_selector_handle(tmp_path, outcome):
+    import asyncio
+
+    session = Session("local", str(tmp_path))
+    field = AsyncMock()
+    page = Mock(query_selector=AsyncMock(return_value=field))
+    field.evaluate.return_value = outcome == "visible"
+    if outcome == "cancel":
+        field.evaluate.side_effect = asyncio.CancelledError
+    if outcome == "visible":
+        await session._fillable_gate(page, "#note", "#note")
+    else:
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+            await session._fillable_gate(page, "#note", "#note")
+    field.dispose.assert_awaited_once_with()

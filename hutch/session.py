@@ -2954,14 +2954,14 @@ class Session:
 
     async def _there(self, page, ref):
         try:
-            await (await self._handle(page, ref)).dispose()
+            await (await self._handle(page, ref, ref_timeout=300)).dispose()
             return True
         except Exception:
             return False
 
-    async def _handle(self, root, ref, *, ref_timeout=300):
+    async def _handle(self, root, ref, *, ref_timeout=1500):
         """The element of a ref or selector. Patchright's other lookups first read the whole document for closed
-        shadow roots, 70 ms on a page of 600 rows; this one takes 6. A ref is there or gone, so it hardly waits."""
+        shadow roots, 70 ms on a page of 600 rows. Presence probes can use a shorter deadline than actions."""
         return await self._past_loads(lambda: root.wait_for_selector(
             ref, state="attached", timeout=ref_timeout if ref.startswith("aria-ref=") else 5000))
 
@@ -2988,7 +2988,7 @@ class Session:
         ``frame`` is the frame the point is in, when that is not the page itself."""
         # A busy renderer can take longer than a presence probe to return
         # an attached element. Spend the time here, before any input.
-        handle = await self._handle(page, ref, ref_timeout=1500)
+        handle = await self._handle(page, ref)
         try:
             pt = await handle.evaluate(_PROXY_POINT_JS)
             frame = await handle.owner_frame()
@@ -3093,7 +3093,7 @@ class Session:
         try:
             el = await (self._handle(root, ref) if ref.startswith("aria-ref=") else root.query_selector(ref))
         except _driver.TIMEOUTS:
-            el = None
+            raise RuntimeError("field lookup timed out before filling. Check the page and field again.") from None
         except Exception as exc:
             if _is_disconnect(exc):
                 raise
@@ -3106,6 +3106,8 @@ class Session:
             if _is_disconnect(exc):
                 raise
             return  # cannot evaluate an odd target: do not block a legitimate fill
+        finally:
+            await _quietly(el.dispose(), None)
         if not ok:
             raise RuntimeError(f"'{selector}' is hidden; reveal it first")
 

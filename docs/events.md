@@ -117,6 +117,12 @@ Hutch discards the lookup result, even if both pages have the same address and
 matching controls. Select the intended tab explicitly, get a fresh view, then
 decide which actions remain. These checks also apply with reporting disabled.
 
+A field lookup timeout means the driver did not resolve the field in time.
+It does not establish that the field was removed. Check the current view
+before continuing. Action lookups allow more time for a busy renderer than
+quick presence probes. This does not extend a caller's batch deadline or
+retry a submission.
+
 An explicit `tab N`, `tab close` or `open` can establish a new tab for later
 steps. A popup Hutch follows can take focus between lines under the existing
 popup policy. This includes the time-based policy for links without an opener.
