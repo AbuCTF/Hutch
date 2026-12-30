@@ -17,6 +17,7 @@ import tempfile
 import time
 
 import pytest
+import pytest_asyncio
 
 _TEMP_ROOT = os.fsencode(tempfile.gettempdir())
 _PREFIXES = tuple(os.fsencode(f"--user-data-dir={root}") for root in (
@@ -120,6 +121,26 @@ def run_tmp(tmp_path_factory):
     root = tempfile.mkdtemp(prefix="hutch-test-run-")
     yield root
     shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest_asyncio.fixture
+async def local_document():
+    """A real document origin with no subresource requests."""
+    from aiohttp import web
+
+    async def document(request):
+        return web.Response(text='<title>Local document</title><link rel="icon" href="data:,"><h1>Ready</h1>',
+                            content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/document", document)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}/document"
+    finally:
+        await runner.cleanup()
 
 
 @pytest.fixture(autouse=True)

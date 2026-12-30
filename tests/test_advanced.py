@@ -13,7 +13,7 @@ _FORM_PAGE = """data:text/html,<html><body>
 <select id="sel"><option value="a">A</option><option value="b">B</option></select>
 <div id="hover-target" onmouseenter="this.style.background='red'">hover me</div>
 <div id="long" style="height:3000px">tall</div>
-<a href="https://example.com" target="_blank" id="popup-link">open</a>
+<a href="about:blank" target="_blank" id="popup-link">open</a>
 </body></html>"""
 
 _FRAME_PAGE = """data:text/html,<html><body>
@@ -321,13 +321,13 @@ class TestPageManipulation:
 class TestMocking:
 
     @pytest.mark.asyncio
-    async def test_mock_response(self, session):
+    async def test_mock_response(self, session, local_document):
         await session.mock_response(
             "**/api/test",
             status=200,
             body='{"ok": true}',
             content_type="application/json")
-        await session.goto("https://example.com")
+        await session.goto(local_document)
         result = await session.evaluate("""
             fetch('/api/test')
                 .then(r => r.json())

@@ -1,13 +1,12 @@
 import asyncio
-import os
-import shutil
 import uuid
+from contextlib import asynccontextmanager
+
 import pytest
 import pytest_asyncio
-from hutch.pool import Pool
-from hutch.context import Context, NetworkEntry, ConsoleEntry, RingBuffer
 
-_TEST_BASE = os.path.expanduser("~/.hutch/test-profiles")
+from hutch.context import ConsoleEntry, Context, NetworkEntry, RingBuffer
+from hutch.pool import Pool
 
 
 @pytest.fixture
@@ -16,14 +15,32 @@ def ctx():
 
 
 @pytest_asyncio.fixture
-async def pool():
-    os.makedirs(_TEST_BASE, exist_ok=True)
-    p = Pool(base_dir=_TEST_BASE, max_sessions=3)
-    await p.start()
-    yield p
-    await p.stop()
-    if os.path.isdir(_TEST_BASE):
-        shutil.rmtree(_TEST_BASE)
+async def pool(tmp_path):
+    async with Pool(base_dir=str(tmp_path / "profiles"), max_sessions=3) as p:
+        yield p
+
+
+@asynccontextmanager
+async def _captured(session, kind, matches):
+    ready = asyncio.Event()
+
+    def receive(event, entry):
+        if event == kind and matches(entry):
+            ready.set()
+
+    unsubscribe = session.context.subscribe(receive)
+    try:
+        yield
+        await asyncio.wait_for(ready.wait(), 10)
+    finally:
+        unsubscribe()
+
+
+async def _open(session, url):
+    page = await session.new_page()
+    async with _captured(session, "network", lambda e: e.resource_type == "document" and e.url == url):
+        await page.goto(url)
+    return page
 
 
 def _name():
@@ -134,29 +151,27 @@ class TestContext:
 @pytest.mark.asyncio
 class TestContextIntegration:
 
-    async def test_network_capture(self, pool):
+    async def test_network_capture(self, pool, local_document):
         name = _name()
         s = await pool.create(name, headless=True)
         assert s.context is not None
-        page = await s.new_page()
-        await page.goto("https://example.com")
-        await asyncio.sleep(0.5)
+        await _open(s, local_document)
 
         reqs = s.context.network.all()
         assert len(reqs) > 0
         doc = [r for r in reqs if r.resource_type == "document"]
         assert len(doc) >= 1
         assert doc[0].status == 200
-        assert "example.com" in doc[0].url
+        assert doc[0].url == local_document
 
     async def test_console_capture(self, pool):
         name = _name()
         s = await pool.create(name, headless=True, driver="playwright")
         page = await s.new_page()
         await page.goto("data:text/html,<h1>test</h1>")
-        await page.evaluate("console.log('hutch-marker')")
-        await page.evaluate("console.error('hutch-error')")
-        await asyncio.sleep(0.3)
+        async with _captured(s, "console", lambda e: e.text == "hutch-error"):
+            await page.evaluate("console.log('hutch-marker')")
+            await page.evaluate("console.error('hutch-error')")
 
         logs = s.context.console.all()
         texts = [e.text for e in logs]
@@ -166,92 +181,81 @@ class TestContextIntegration:
         errors_only = s.context.query_console(level="error")
         assert any("hutch-error" in e.text for e in errors_only)
 
-    async def test_snapshot(self, pool):
+    async def test_snapshot(self, pool, local_document):
         name = _name()
         s = await pool.create(name, headless=True)
-        page = await s.new_page()
-        await page.goto("https://example.com")
-        await asyncio.sleep(0.5)
+        await _open(s, local_document)
 
         snap = await s.snapshot()
-        assert "example.com" in snap.url
-        assert snap.title != ""
+        assert snap.url == local_document
+        assert snap.title == "Local document"
         assert len(snap.network) > 0
         assert snap.cursor > 0
 
         snap2 = await s.snapshot()
         assert len(snap2.network) == 0
 
-    async def test_snapshot_full(self, pool):
+    async def test_snapshot_full(self, pool, local_document):
         name = _name()
         s = await pool.create(name, headless=True)
-        page = await s.new_page()
-        await page.goto("https://example.com")
-        await asyncio.sleep(0.5)
+        await _open(s, local_document)
 
         await s.snapshot()
         snap = await s.snapshot(full=True)
         assert len(snap.network) > 0
 
-    async def test_snapshot_with_storage(self, pool):
+    async def test_snapshot_with_storage(self, pool, local_document):
         name = _name()
         s = await pool.create(name, headless=True)
-        page = await s.new_page()
-        await page.goto("https://example.com")
+        page = await _open(s, local_document)
         await page.evaluate("localStorage.setItem('hutch_key', 'hutch_val')")
 
         snap = await s.snapshot(storage=True)
         assert snap.storage is not None
         assert snap.storage["localStorage"]["hutch_key"] == "hutch_val"
 
-    async def test_diff(self, pool):
+    async def test_diff(self, pool, local_document):
         name = _name()
         s = await pool.create(name, headless=True, driver="playwright")
-        page = await s.new_page()
-        await page.goto("https://example.com")
-        await asyncio.sleep(0.5)
+        page = await _open(s, local_document)
 
         snap1 = await s.snapshot()
         c1 = snap1.cursor
         assert len(snap1.network) > 0
 
-        await page.evaluate("console.log('after-snap')")
-        await asyncio.sleep(0.3)
+        async with _captured(s, "console", lambda e: e.text == "after-snap"):
+            await page.evaluate("console.log('after-snap')")
 
         d = await s.diff(since=c1)
         assert any("after-snap" in e.text for e in d.console_added)
         assert len(d.network_added) == 0
 
-    async def test_navigation_capture(self, pool):
+    async def test_navigation_capture(self, pool, local_document):
         name = _name()
         s = await pool.create(name, headless=True)
-        page = await s.new_page()
-        await page.goto("https://example.com")
-        await asyncio.sleep(0.3)
+        await _open(s, local_document)
 
         navs = s.context.navigations.all()
         assert len(navs) >= 1
-        assert any("example.com" in n.url for n in navs)
+        assert any(n.url == local_document for n in navs)
 
-    async def test_network_query_pattern(self, pool):
+    async def test_network_query_pattern(self, pool, local_document):
         name = _name()
         s = await pool.create(name, headless=True)
-        page = await s.new_page()
-        await page.goto("https://example.com")
-        await asyncio.sleep(0.5)
+        await _open(s, local_document)
 
         all_reqs = s.context.query_network()
-        example_reqs = s.context.query_network(pattern="*example.com*")
-        assert len(example_reqs) > 0
-        assert len(example_reqs) <= len(all_reqs)
+        matching = s.context.query_network(pattern="*/document")
+        assert 0 < len(matching) <= len(all_reqs)
+        assert all(e.url == local_document for e in matching)
 
     async def test_error_capture(self, pool):
         name = _name()
         s = await pool.create(name, headless=True, driver="playwright")
         page = await s.new_page()
         await page.goto("data:text/html,<h1>test</h1>")
-        await page.evaluate("setTimeout(() => { throw new Error('hutch-uncaught') }, 0)")
-        await asyncio.sleep(0.5)
+        async with _captured(s, "error", lambda e: "hutch-uncaught" in e.message):
+            await page.evaluate("setTimeout(() => { throw new Error('hutch-uncaught') }, 0)")
 
         errs = s.context.errors.all()
         assert any("hutch-uncaught" in e.message for e in errs)
