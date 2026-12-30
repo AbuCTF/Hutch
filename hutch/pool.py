@@ -30,33 +30,65 @@ class Pool:
         self.base_dir = base_dir or default_base_dir()
         self.max_sessions = max_sessions
         self._sessions = {}
-        self._launching = 0
+        self._launching = set()
+        self._draining = set()
+        self._cleanup_failed = False
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._starts = {}
+        self._stopping = None
         self._playwright = None
-        self._pw_context = None
         self._drivers = {}  # other drivers (patchright), started when a session first needs one
         self.caido = None
 
         os.makedirs(self.base_dir, exist_ok=True)
 
+    def _accepting(self):
+        if self._stopping and not self._stopping.done():
+            raise NotReady("pool is stopping")
+
     async def start(self):
-        if self._pw_context:
-            return
-        self._pw_context = _driver.async_playwright("playwright")()
-        self._playwright = await self._pw_context.start()
-        self.discover()
+        """Concurrent callers share one startup and wait until discovery completes."""
+        self._accepting()
+        await self._ready("playwright")
+
+    async def _start_driver(self, name):
+        driver = await _driver.async_playwright(name)().start()
+        if name == "playwright":
+            try:
+                self.discover()
+            except BaseException:
+                await driver.stop()
+                raise
+            self._playwright = driver
+        else:
+            self._drivers[name] = driver
+        return driver
+
+    async def _ready(self, name):
+        task = self._starts.get(name)
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+            task = self._starts[name] = asyncio.create_task(self._start_driver(name))
+        return await asyncio.shield(task)
 
     async def _driver_for(self, session):
         """The started driver this session attaches with."""
         if not self._playwright:
             raise RuntimeError("pool not started")
-        if session.driver == "playwright":
-            return self._playwright
-        if session.driver not in self._drivers:
-            self._drivers[session.driver] = await _driver.async_playwright(session.driver)().start()
-        return self._drivers[session.driver]
+        return await self._ready(session.driver)
 
     async def stop(self, *, keep_windows=False):
-        """Close every browser this pool started. keep_windows leaves headed ones open for a human."""
+        """Drain accepted launches, then shut down once. The first caller chooses keep_windows."""
+        if self._stopping and self._stopping.done() and not self._starts and not self.caido:
+            return self._stopping.result()
+        if not self._stopping or self._stopping.done():
+            self._stopping = asyncio.create_task(self._stop(keep_windows))
+        await asyncio.shield(self._stopping)
+
+    async def _stop(self, keep_windows):
+        await self._idle.wait()
+        # A cancelled caller may have left a driver starting in the background.
+        await asyncio.gather(*self._starts.values(), return_exceptions=True)
         for s in list(self._sessions.values()):
             if keep_windows and s.is_alive and not s.headless and s.launcher == "native" and s._owned:
                 await s.detach()
@@ -70,11 +102,19 @@ class Pool:
         self._drivers = {}
         if self._playwright:
             await self._playwright.stop()
-        self._pw_context = None
         self._playwright = None
+        self._starts.clear()
+        if self._cleanup_failed:
+            self._cleanup_failed = False
+            raise NotReady("an interrupted launch did not close cleanly. Check browser status before removing profiles")
 
     async def __aenter__(self):
-        await self.start()
+        try:
+            await self.start()
+        except asyncio.CancelledError:
+            # __aexit__ will not run if entry itself was cancelled.
+            await self.stop()
+            raise
         return self
 
     async def __aexit__(self, *exc):
@@ -88,7 +128,7 @@ class Pool:
             profile_dir = os.path.join(self.base_dir, name)
             if not os.path.isdir(profile_dir):
                 continue
-            if name in self._sessions:
+            if name in self._sessions or name in self._launching:
                 continue
             try:
                 session = Session.from_profile_dir(profile_dir)
@@ -98,12 +138,55 @@ class Pool:
             if session:
                 self._sessions[session.name] = session
 
+    async def _launch(self, session):
+        self._accepting()
+        if session.name in self._launching:
+            raise NotReady("session is already starting")
+        alive = sum(s.is_alive for n, s in self._sessions.items() if n not in self._launching)
+        if alive + len(self._launching) >= self.max_sessions:
+            raise NotReady(f"{self.max_sessions} sessions are open already, which is the most; close one first")
+        self._idle.clear()
+        self._launching.add(session.name)
+        try:
+            driver = await self._driver_for(session)
+            task = asyncio.create_task(session.launch(driver))
+        except BaseException:
+            self._release(session.name)
+            raise
+        try:
+            await asyncio.shield(task)
+        except BaseException as exc:
+            # Browser creation can still be running in a worker thread. Hold
+            # the slot and driver until the unpublished session is closed.
+            cleanup = asyncio.create_task(self._discard(task, session))
+            self._draining.add(cleanup)
+            cleanup.add_done_callback(self._draining.discard)
+            if not isinstance(exc, asyncio.CancelledError):
+                await asyncio.shield(cleanup)
+            raise
+        self._release(session.name)
+
+    async def _discard(self, task, session):
+        try:
+            await asyncio.gather(task, return_exceptions=True)
+            result, = await asyncio.gather(session.close(), return_exceptions=True)
+            if isinstance(result, BaseException):
+                self._cleanup_failed = True
+        finally:
+            self._release(session.name)
+
+    def _release(self, name):
+        self._launching.remove(name)
+        if not self._launching:
+            self._idle.set()
+
     async def create(self, name, *, proxy=None, headless=False, ignore_https_errors=False,
                      launch=True, tags=None, caido=False, browser=None, endpoint=None,
                      strict_proxy=True, require_proxy=False, block_private=False, driver="patchright",
                      humanize=False, nav_timeout=None, restore=False, observe_responses=None,
                      effects="standard", auto_clear=False, chrome_args=None, private=False):
-        if name in self._sessions:
+        self._accepting()
+        if name in self._sessions or name in self._launching:
             raise UsageError(f"session '{name}' already exists")
 
         if caido:
@@ -137,14 +220,7 @@ class Pool:
         )
 
         if launch:
-            self._launching += 1
-            try:
-                alive_count = sum(1 for s in self._sessions.values() if s.is_alive)
-                if alive_count + self._launching > self.max_sessions:
-                    raise NotReady(f"{self.max_sessions} sessions are open already, which is the most; close one first")
-                await session.launch(await self._driver_for(session))
-            finally:
-                self._launching -= 1
+            await self._launch(session)
 
         self._sessions[name] = session
         return session
@@ -155,6 +231,10 @@ class Pool:
         session = self._sessions.get(name)
         if not session:
             raise NotFound(f"no session named '{name}'")
+        if launch:
+            self._accepting()
+            if name in self._launching:
+                raise NotReady("session is already starting")
         if launch and not session.is_alive:
             running = _browser.status(session.profile_dir) if session.launcher == "native" else None
             if session.launcher == "native" and not running:
@@ -163,14 +243,7 @@ class Pool:
             elif private and not (running and running["owner"]):
                 raise NotReady(f"the browser of session '{name}' already runs with an open control port; end it first "
                                f"with: hutch stop {name}")
-            self._launching += 1
-            try:
-                alive_count = sum(1 for s in self._sessions.values() if s.is_alive)
-                if alive_count + self._launching > self.max_sessions:
-                    raise NotReady(f"{self.max_sessions} sessions are open already, which is the most; close one first")
-                await session.launch(await self._driver_for(session))
-            finally:
-                self._launching -= 1
+            await self._launch(session)
         return session
 
     async def launch(self, name):
@@ -186,6 +259,9 @@ class Pool:
         return await self.create(name, endpoint=str(target))
 
     def clone(self, src, dst):
+        self._accepting()
+        if src in self._launching or dst in self._launching:
+            raise NotReady("session is already starting")
         source = self._sessions.get(src)
         if not source:
             raise NotFound(f"no session named '{src}'")
@@ -207,6 +283,8 @@ class Pool:
             await session.close()
 
     async def destroy(self, name):
+        if name in self._launching:
+            raise NotReady("session is already starting")
         session = self._sessions.pop(name, None)
         if not session:
             raise NotFound(f"no session named '{name}'")

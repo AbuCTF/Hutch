@@ -401,3 +401,28 @@ for actions with uncertain effects.
 The connection watchdog checks the browser-level CDP channel when available
 and listens for disconnects. It does not need a list of cookies. A successful
 browser check alone says nothing about the health of an individual renderer.
+
+## Pool lifecycle
+
+Use one owner for the lifetime of a pool and run concurrent jobs within that
+lifetime. On one event loop, simultaneous `await pool.start()` calls share
+startup and return after profile discovery. The first jobs using the same
+additional driver also share its startup. A failed driver start can be
+retried. Cancelling a waiter leaves other waiters running. A caller managing
+startup manually must call `await pool.stop()` in a `finally` block even if
+startup was cancelled. An `async with Pool(...)` owner handles this for you.
+
+Each launching session occupies one of `max_sessions` slots. Use distinct
+names. Creating an already reserved name raises `UsageError`. A second
+launch of a starting session raises `NotReady`. If a caller cancels while
+Chrome is starting, the pool allows the launch to finish and closes the
+unclaimed connection. Its name and slot stay reserved through cleanup.
+Cancelling creation may leave a profile on disk.
+
+Finish job actions before stopping the pool. Stop rejects new launches with
+`NotReady`, drains accepted launches and closes the drivers. Concurrent stop
+callers share shutdown and the first caller's `keep_windows` choice. If one
+caller is cancelled, await stop again before cleaning up the root. Shutdown
+can take as long as the outstanding launches and browser closes. If cleanup
+fails, retain the root and check browser ownership before removing anything.
+A stopped pool can be started again. Its profiles survive a restart.

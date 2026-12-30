@@ -179,6 +179,12 @@ Use a trusted absolute executable path and a fresh, application-owned profile ro
 Pool discovers existing profiles in that root. Closing the pool stops owned browsers and leaves
 profile data on disk. Remove disposable roots only after shutdown.
 
+For a burst of jobs, start one pool in a fresh root and give each job a
+unique session name. Jobs share driver startup, while each new private
+session gets its own browser and profile. Close each session when its job
+ends. Bound the batch size as the pool keeps closed sessions by name.
+Reopening a name reuses its profile. See [pool lifecycle](docs/events.md#pool-lifecycle).
+
 `doctor.embedded_status(browser=...)` returns a JSON-compatible dictionary. Schema 1 has
 `schema`, `version` (Hutch), `python`, `driver` (`playwright`), `driverVersion` (nullable), `state` and
 `code`. A blocked check reports `DRIVER_MISSING`, `BROWSER_MISSING` (including unresolved selectors)
