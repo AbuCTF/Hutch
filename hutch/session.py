@@ -2881,7 +2881,8 @@ class Session:
         challenge = await self._intercept_challenge() if self.auto_clear else None
         if challenge and challenge["status"] != "blocked":
             settle = await self._effect_settle(self._active_page() or settle_page, wait_after, timeout)
-        state = await self.page_state()
+        opener = before["page"] if before["kind"] in _CLICK_KINDS else None
+        state = await self._read_page_state(popup_from=opener)
         effects = await self._effect_report(before, state, settle, challenge)
         result = {**state, "effects": effects}
         if timeout_note and not settle["network_idle"]:
@@ -4021,9 +4022,12 @@ class Session:
         # Retrying after recovery could write another tab's pixels to path.
         return await self._shoot(page, kwargs, mask_secrets)
 
-    @_retry_on_disconnect(fallback=lambda: {"url": "", "title": "", "dom": None})
     async def page_state(self, *, dom_cursor=None, dom_patch=False):
         """Pass a dom_cursor to omit identical trees. Opt into lossless line edits with dom_patch=True."""
+        return await self._read_page_state(dom_cursor=dom_cursor, dom_patch=dom_patch)
+
+    @_retry_on_disconnect(fallback=lambda: {"url": "", "title": "", "dom": None})
+    async def _read_page_state(self, *, dom_cursor=None, dom_patch=False, popup_from=None):
         if dom_cursor is not None and not isinstance(dom_cursor, str):
             raise ValueError("dom_cursor must be a string")
         if type(dom_patch) is not bool or (dom_patch and dom_cursor is None):
@@ -4033,6 +4037,7 @@ class Session:
             raise self._detached_error()
         self._last_activity = time.time()
         stream = self.events
+        followed = self._followed_tab
         for attempt in range(2):
             generation, url = self._dom_generation.get(page), page.url
             initial = self._seen.get(page)
@@ -4044,7 +4049,14 @@ class Session:
             except BaseException:
                 await cancel_and_drain(reading)
                 raise
-            if self.events is not stream or stream.terminal or self._active_page() is not page:
+            current = self._active_page() if self.events is stream and not stream.terminal else None
+            if current is not page:
+                # A popup's first response can arrive during the post-click read.
+                # Discard the opener's view and read its newly followed child once.
+                child = self._followed_tab
+                if (popup_from is page and current is not None and child is not None and child is not followed
+                        and child() is current and self._openers.get(current) is page and not page.is_closed()):
+                    return await self.page_state()
                 raise RuntimeError("page_state target changed while reading. Select a tab and request a fresh tree.")
             if generation is self._dom_generation.get(page) and page.url == url:
                 break

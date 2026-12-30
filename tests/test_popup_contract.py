@@ -28,6 +28,75 @@ def _tabs(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["popup", "other_tab", "other_opener", "reconnect", "closed",
+                                    "existing_child", "second_popup", "cancel", "standalone"])
+async def test_popup_during_click_observation_never_replays_input(tmp_path, change):
+    s, opener, popup = _tabs(tmp_path)
+    opener.evaluate = AsyncMock(return_value=-1)
+    opener.title = AsyncMock(return_value="Original")
+    s._focus = opener
+    s._active_page = lambda: s._focus
+    s._click = AsyncMock()
+    s._quick_settle = AsyncMock(return_value={})
+    observed = []
+    if change == "existing_child":
+        opener.click.side_effect()
+        await asyncio.gather(*s._popup_reports)
+        s._focus = opener
+
+    async def read(page):
+        if change != "standalone" and not s._click.await_count:
+            return "Before"
+        observed.append(page)
+        if page is opener:
+            if change != "existing_child":
+                s._pages.append(popup)
+            if change in ("other_tab", "existing_child"):
+                s._focus = popup
+            else:
+                s._follow_popup(opener, popup)
+                await asyncio.gather(*s._popup_reports)
+                if change == "other_opener":
+                    s._openers[popup] = Mock()
+                if change == "reconnect":
+                    s.events = EventLog()
+                if change == "closed":
+                    opener.is_closed.return_value = True
+            return "Obsolete"
+        if change == "second_popup":
+            next_tab = Mock(url="about:blank", is_closed=Mock(return_value=False),
+                            wait_for_load_state=AsyncMock(), title=AsyncMock(return_value="Later"))
+            s._pages.append(next_tab)
+            s._follow_popup(popup, next_tab)
+            await asyncio.gather(*s._popup_reports)
+        if change == "cancel":
+            raise asyncio.CancelledError
+        return "Receipt tree"
+
+    s._aria = read
+    if change == "popup":
+        result = await s.click("#open")
+        assert (result["title"], result["dom"]) == ("Receipt", "Receipt tree")
+        assert [row["type"] for row in result["effects"]["events"]] == ["popup"]
+        assert result["effects"]["tabs"]["opened"][0]["url"] == popup.url
+    elif change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await s.click("#open")
+    elif change == "standalone":
+        with pytest.raises(RuntimeError, match="page_state target changed"):
+            await s.page_state()
+    else:
+        with pytest.raises(RuntimeError, match="page_state target changed"):
+            await s.click("#open")
+    assert observed == ([opener, popup] if change in ("popup", "second_popup", "cancel") else [opener])
+    assert opener not in s._seen and not s._popup_reports
+    if change == "standalone":
+        s._click.assert_not_awaited()
+    else:
+        s._click.assert_awaited_once_with(opener, "#open")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("click", [True, False])
 async def test_popup_is_not_assumed_to_be_the_last_tab(tmp_path, click):
     s, opener, popup = _tabs(tmp_path)

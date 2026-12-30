@@ -385,6 +385,15 @@ expected content on the new page and verify its identity before submitting.
 These checks cannot establish the origin of a popup or detect every document
 replacement within the same tab. A page can still close after input dispatch.
 
+For a direct click, the [popup signal](https://playwright.dev/python/docs/api/class-page#page-event-popup)
+can arrive while Hutch is reading the result. If Hutch follows a new popup
+from the clicked tab during that read, it discards the opener's incomplete
+view and reads the child once. It never repeats the click. An unrelated tab
+switch or another switch during the fresh read still stops the observation.
+An independent `page_state()` read stays on its original tab. If the popup
+itself is required, subscribe before clicking. A later popup can arrive
+after the action report.
+
 `await session.expect_popup("#receipt")` subscribes before clicking once.
 Use `click_action=False` to observe without clicking. The next popup from
 that opener supplies `url`, `title` and its zero-based `page_index` at
