@@ -2970,11 +2970,35 @@ class Session:
             await self._coord_click(page, ref, loc, spot)
 
     async def missing_refs(self, selectors):
-        """Refs among ``selectors`` that match no element on the active tab."""
+        """Probe each ref once on this tab. Keep missing selectors in input order, including duplicates."""
         page = self._require_page()
         refs = [s for s in selectors if isinstance(s, str) and _REF_RE.match(s)]
-        found = await asyncio.gather(*(self._there(page, self._at(r)) for r in refs))
-        return [r for r, there in zip(refs, found) if not there]
+        if not refs:
+            return []
+        unique = dict.fromkeys(refs)
+        probes = [asyncio.create_task(self._probe_ref(page, self._at(r, page))) for r in unique]
+        try:
+            found = await asyncio.gather(*probes)
+        except BaseException:
+            # A cancelled child does not cancel its siblings in gather().
+            await cancel_and_drain(*probes)
+            raise
+        if None in found:
+            raise NotReady("the reference check timed out. Check the active tab and read it again.")
+        missing = {r for r, there in zip(unique, found) if not there}
+        return [r for r in refs if r in missing]
+
+    async def _probe_ref(self, page, ref):
+        # Counting an attached ref avoids creating and disposing a handle.
+        # A busy renderer can take longer to answer than the stale-ref grace period.
+        try:
+            read = self._past_loads(page.locator(ref).count)
+            count = await _steps.within(self._clock, read, self._clock() + 1.5)
+        except _driver.TIMEOUTS + (asyncio.TimeoutError,):
+            return None
+        except _driver.ERRORS:  # e.g. a ref in a frame that no longer exists
+            return False
+        return count == 1 if count else await self._there(page, ref)
 
     async def _there(self, page, ref):
         try:

@@ -173,6 +173,15 @@ before continuing. Action lookups allow more time for a busy renderer than
 quick presence probes. This does not extend a caller's batch deadline or
 retry a submission.
 
+`Session.missing_refs(selectors)` checks each distinct ref once per call,
+on the selected tab. It ignores other selectors and returns unresolved refs
+in input order, including repeats. A [locator count](https://playwright.dev/python/docs/api/class-locator#locator-count)
+checks for a unique match without creating an element handle. An empty
+count still gets the short 300 ms attachment check. If the renderer cannot
+answer the count within 1.5 seconds of active time, Hutch raises `NotReady`.
+Check the tab and read it again. Preflight does not cache approval for
+later actions. The next lookup checks the ref again.
+
 An explicit `tab N`, `tab close` or `open` can establish a new tab for later
 steps. A popup Hutch follows can take focus between lines under the existing
 popup policy. This includes the time-based policy for links without an opener.
