@@ -4004,10 +4004,9 @@ class Session:
         return await self._effect_result(before)
 
     async def _control_checked(self, page, ref):
-        with _allow_input_fallback():
-            return bool(await self._on(
-                page, ref, "e => !!e.checked || e.getAttribute('aria-checked') === 'true'"))
-        return False
+        # An unreadable state is not evidence that a toggle needs a click.
+        return bool(await self._on(
+            page, ref, "e => !!e.checked || e.getAttribute('aria-checked') === 'true'"))
 
     @_retry_on_disconnect(retry=False)
     @_takes_its_loads

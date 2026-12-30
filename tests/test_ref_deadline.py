@@ -84,3 +84,71 @@ async def test_fill_gate_releases_selector_handle(tmp_path, outcome):
         with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
             await session._fillable_gate(page, "#note", "#note")
     field.dispose.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["busy", "unknown", "moved", "denied"])
+async def test_checkbox_uses_verified_state_and_one_approved_target(tmp_path, failure):
+    session = Session("local", str(tmp_path))
+    tab = Mock(url="about:blank", is_closed=Mock(return_value=False))
+    session._active_page = session._require_page = lambda: tab
+    session._click = AsyncMock()
+    session._guard_action_host = Mock()
+    field = AsyncMock()
+    reads = []
+
+    async def read(*args):
+        reads.append(1)
+        if failure == "unknown":
+            raise TimeoutError("cannot read state")
+        if failure == "moved":
+            session._dom_generation[tab] = object()
+        return len(reads) > 1
+
+    async def lookup(ref, *, state, timeout):
+        assert ref == "aria-ref=e12" and state == "attached"
+        if failure == "busy" and timeout < 650:
+            raise TimeoutError("busy renderer")
+        return field
+
+    field.evaluate.side_effect = read
+    tab.wait_for_selector = AsyncMock(side_effect=lookup)
+    run = steps.Run(session)
+    run._step_page = tab
+    session._aria = AsyncMock(return_value='- checkbox "Reviewed" [ref=e12]')
+    step, = steps.parse('check "Reviewed"')
+    run.ask = AsyncMock(side_effect=steps.StepError("denied") if failure == "denied" else None)
+    if failure == "busy":
+        await run._check(step)
+        session._click.assert_awaited_once_with(tab, "e12")
+        assert tab.wait_for_selector.await_count == field.dispose.await_count == 2
+        run.ask.assert_awaited_once()
+        assert run.ask.await_args.args[1].name == "Reviewed"
+    else:
+        expected = {"unknown": TimeoutError, "moved": steps._ElementChanged, "denied": steps.StepError}
+        with pytest.raises(expected[failure]):
+            await run._check(step)
+        session._click.assert_not_awaited()
+        if failure == "denied":
+            run.ask.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_checkbox_set_while_awaiting_approval_is_not_toggled_back(tmp_path):
+    from hutch import Pool
+
+    async with Pool(tmp_path) as pool:
+        s = await pool.create("review", driver="playwright", private=True, headless=True)
+        page = s._require_page()
+        await page.set_content("""<title>quiet</title>
+            <label><input type=checkbox onclick="document.title='clicked'">Reviewed</label>""")
+
+        async def approve(step, element):
+            assert element["name"] == "Reviewed"
+            await page.evaluate("document.querySelector('input').checked = true")
+            return True
+
+        result = await s.do('check "Reviewed"', before=approve, report=True)
+        assert await page.title() == "quiet"
+        assert await page.is_checked("input")
+        assert result["ok"] and result["done"] == 1

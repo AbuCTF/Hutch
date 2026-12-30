@@ -1042,9 +1042,24 @@ class Run:
     async def _check(self, step, want=True):
         tab = self.s._require_page()
         self.s._guard_action_host(tab)
-        ref = (await self.resolve(step.target)).ref
-        if await self.s._control_checked(tab, self.s._at(ref)) != want:
-            await self._ref(step, "click", Target(ref=ref))
+        node = await self.resolve(step.target)
+        ref = node.ref
+        url, generation = tab.url, self.s._dom_generation.get(tab)
+
+        async def needs_click():
+            checked = await self.s._control_checked(tab, self.s._at(ref))
+            self._batch_page(allow_popup=False)
+            if tab.url != url or generation is not self.s._dom_generation.get(tab):
+                raise _ElementChanged
+            return checked != want
+
+        if await needs_click():
+            # The state read already resolved this exact ref with an action
+            # deadline. A shorter presence probe can misreport it as missing.
+            self.s._guard_action_host(tab)
+            await self.ask(step, node, does="click")
+            if self.before is not None and not await needs_click():
+                return _CLICKED
             await self.s._click(tab, ref)
             if await self.s._control_checked(tab, self.s._at(ref)) != want:
                 await asyncio.sleep(0.2)
