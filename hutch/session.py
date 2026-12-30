@@ -2551,10 +2551,13 @@ class Session:
             self._release(tid)
 
 
-    @contextlib.contextmanager
-    def _until_disconnect(self):
+    def _require_connected(self):
         if not self._context or self.events.terminal or self._closing:
             raise NotReady("the session is disconnected. Reconnect and check the open tabs.")
+
+    @contextlib.contextmanager
+    def _until_disconnect(self):
+        self._require_connected()
         lost = asyncio.get_running_loop().create_future()
         self._disconnect_waiters.add(lost)
         try:
@@ -2619,36 +2622,64 @@ class Session:
         self._focus = page
         return page
 
+    def _indexed_tab(self, index):
+        """Resolve a current zero-based index. A positional argument from the CLI may be text."""
+        if isinstance(index, str) and index.isascii() and index.isdecimal():
+            with contextlib.suppress(ValueError):
+                index = int(index)
+        if type(index) is not int:
+            raise UsageError("page index must be an integer from pages()")
+        pages = [p for p in self._pages if not p.is_closed()]
+        if not 0 <= index < len(pages):
+            raise NotReady("page index out of range. Refresh pages().")
+        return pages[index]
+
     def release_tab(self, index=None):
         """Let other agents drive this tab (the active one by default)."""
-        pages = [p for p in self._pages if not p.is_closed()]
-        page = pages[int(index)] if index is not None else self._active_page()
+        page = self._indexed_tab(index) if index is not None else self._shown_page()
         tid = self._target_ids.get(page) if page else None
-        if tid:
-            self._release(tid)
-            if self._focus is page:
-                self._focus = None
-        return {"released": tid is not None}
+        if not tid or self._leased.get(tid) is not page:
+            return {"released": False}
+        self._release(tid)
+        if self._focus is page:
+            self._focus = None
+        return {"released": True}
+
+    def _reserve_close(self, page):
+        if not self._owned and not self._is_agent_page(page):
+            raise NotReady("cannot close a personal tab. Choose an agent tab from pages().")
+        tid = self._target_ids.get(page)
+        if not tid:
+            raise NotReady("the tab has no confirmed target id. Refresh pages().")
+        if not self._lease(page) or self._holder(tid) != "me":
+            raise NotReady("the tab is held by another agent or its ownership is unavailable. Refresh pages().")
+        return tid
 
     async def close_other_tabs(self):
         """Close every tab but the active one, to clear tabs a restart restored or earlier steps left open,
         so the next read or screenshot is unambiguous. Tabs another agent works in stay, and on a browser
         someone else is using the person's own tabs do too."""
+        self._require_active()
+        self._require_connected()
         keep = self._active_page()
+        context, stream = self._context, self.events
         closed = 0
         for page in list(self._pages):
-            if page is keep or page.is_closed():
+            if keep is None or page is keep or page.is_closed():
                 continue
-            if not self._owned and not self._is_agent_page(page):
-                continue
-            tid = self._target_ids.get(page)
-            if tid and self._holder(tid) not in (None, "me"):
+            self._require_active()
+            self._require_connected()
+            if self._context is not context or self.events is not stream or self._shown_page() is not keep:
+                raise NotReady("the active tab changed. Some tabs may have closed. Refresh pages().")
+            try:
+                tid = self._reserve_close(page)
+            except NotReady:
                 continue
             with contextlib.suppress(*_driver.ERRORS):
                 await page.close()
                 closed += 1
-            if tid:
-                self._release(tid)
+                if self._leased.get(tid) is page:
+                    self._release(tid)
         self._sync_pages()
         return {"closed": closed, "pages": len([p for p in self._pages if not p.is_closed()])}
 
@@ -4902,13 +4933,9 @@ class Session:
                 self._popup_waiters.pop(page)
 
     async def switch_page(self, index):
-        if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
-        index = int(index)  # the CLI passes a positional index as a string
-        pages = [p for p in self._pages if not p.is_closed()]
-        if index < 0 or index >= len(pages):
-            raise RuntimeError(f"page index {index} out of range (0-{len(pages)-1})")
-        target = pages[index]
+        self._require_active()
+        self._require_connected()
+        target = self._indexed_tab(index)
         tid = self._target_ids.get(target)
         holder = self._holder(tid) if tid else None
         if holder and holder != "me":
@@ -4947,25 +4974,39 @@ class Session:
 
     async def close_page(self, index=None):
         """Close tab ``index``, or the tab this session drives (never a person's tab it only looked at)."""
-        if not self._context:
-            raise RuntimeError(f"session '{self.name}' not launched")
-        pages = [p for p in self._pages if not p.is_closed()]
+        self._require_active()
+        self._require_connected()
         if index is None:
-            target = self._focus if not self._owned and not self.headless else self._active_page()
+            target = self._focus
+            if target is None and (self._owned or self.headless):
+                target = self._active_page()
             if target is None or target.is_closed():
                 return None
-        elif 0 <= int(index) < len(pages):  # the CLI passes a positional index as a string
-            target = pages[int(index)]
         else:
-            raise RuntimeError(f"page index {index} out of range")
+            target = self._indexed_tab(index)
+        tid = self._reserve_close(target)
+        context, stream = self._context, self.events
+        expected_focus = None if self._focus is target else self._focus
+        await target.close()
+        if self._leased.get(tid) is target:
+            self._release(tid)
+        if context is not self._context or stream is not self.events or stream.terminal or self._closing:
+            return None
         if self._focus is target:
             self._focus = None
-        await target.close()
-        try:
+        with contextlib.suppress(ValueError):
             self._pages.remove(target)
-        except ValueError:
-            pass
-        return await self.page_state()
+        if self._focus is not expected_focus:
+            return None
+        remaining = self._shown_page()
+        if (remaining is None or (not self._owned and not self._is_agent_page(remaining))
+                or not self._target_ids.get(remaining) or not self._lease(remaining)):
+            return None
+        result = await self.page_state()
+        if (self._shown_page() is remaining and context is self._context and stream is self.events
+                and not stream.terminal and not self._closing):
+            return result
+        return None
 
     # --- download handling ---
 

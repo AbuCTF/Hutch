@@ -83,6 +83,28 @@ before acting. A returned index can still change after the call. Hutch drops
 closed tabs and their snapshots even when the page closes itself or the
 caller closes it directly through the driver.
 
+`switch_page(index)`, `close_page(index)` and `release_tab(index)` take
+a current zero-based integer or an ASCII decimal string from the CLI.
+Booleans, fractions and negative indices cannot select a tab. An invalid
+type or format raises `UsageError`, an out-of-range index raises `NotReady`.
+`release_tab()` returns `{"released": false}` when this session has no
+local claim on the selected tab. Releasing a deliberate shared selection
+leaves the other agent's lease intact.
+
+Switching and closing stop during a manual pause or disconnect.
+`await session.close_page()` closes the selected agent tab. An explicit
+index still requires a confirmed target and an exclusive local claim.
+Even a named shared selection cannot close another agent's tab.
+An unconfirmed claim raises `NotReady`. A successful close can return
+`None` if there is no remaining agent view or the connection or focus
+changed. After any interruption check `pages()` before acting again.
+A close may already have reached Chrome.
+
+`await session.close_other_tabs()` skips personal, busy and unidentified
+tabs. If the selected tab changes between closes it stops with
+`NotReady` and earlier closes still count. Inspect the remaining tabs
+before resuming. A failed close alone never releases a live tab.
+
 `await session.new_page()` waits for Chrome to create the tab and for
 Hutch to identify its target within the session's `nav_timeout` budget
 (milliseconds). A timeout, a lost connection during selection, a closed
