@@ -365,6 +365,7 @@ async def _dispatch(pool, req, activity):
         return {"ok": True, "result": state.keepalive}
 
     from hutch import commands
+    commands.check_tab_selector(req["cmd"], req.get("kw") or {}, req.get("tab"))
     if state is None:
         state = activity[session] = _Activity()
     # Claim before the first await, including launch and tab selection.

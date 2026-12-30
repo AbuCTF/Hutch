@@ -152,3 +152,58 @@ async def test_cli_preserves_the_complete_selector_without_rebinding(tmp_path, c
     survivor.close.assert_not_called()
     assert s._focus is active
     s._release_all()
+
+
+@pytest.mark.parametrize("path", ["direct", "daemon", "client"])
+@pytest.mark.parametrize("action", ["switch_page", "release_tab", "close_page"])
+async def test_conflicting_tab_selectors_never_change_focus(tmp_path, monkeypatch, path, action):
+    s, chosen, other, active = _session(tmp_path)
+    s._settle_tab = AsyncMock()
+    load = Mock(return_value=SimpleNamespace(endpoint="fixture"))
+    select = AsyncMock(return_value="survivor")
+    send = AsyncMock(return_value=("ok", {}))
+    monkeypatch.setattr(cli, "_load", load)
+    monkeypatch.setattr(cli, "_tab_target", select)
+    monkeypatch.setattr(daemon, "enabled", lambda: path == "client")
+    monkeypatch.setattr(daemon, "call", send)
+    pool = Mock(get=AsyncMock(return_value=s))
+    try:
+        for kw in ({"index": 0, "target_id": "chosen", "stream_id": "stale"},
+                   {"index": 0, "target_id": None}, {"index": 0, "stream_id": s.events.stream_id}):
+            try:
+                with pytest.raises(UsageError, match="--tab"):
+                    if path == "daemon":
+                        request = {"session": "local", "cmd": action, "kw": kw, "tab": "1"}
+                        await daemon._dispatch(pool, request, {})
+                    else:
+                        tokens = [f"{key}:={json.dumps(value)}" for key, value in kw.items()]
+                        args = SimpleNamespace(name="local", cmd=action, args=tokens, tab="1", base_dir=".")
+                        await cli.cmd_call(pool, args)
+            finally:
+                assert s._focus is active
+        load.assert_not_called()
+        select.assert_not_called()
+        send.assert_not_called()
+        pool.get.assert_not_called()
+        chosen.close.assert_not_called()
+        other.close.assert_not_called()
+    finally:
+        s._release_all()
+
+
+@pytest.mark.parametrize("tab", ["1", "agent"])
+async def test_standalone_tab_option_still_selects_a_tab(tmp_path, monkeypatch, tab):
+    s, chosen, _, active = _session(tmp_path)
+    s._settle_tab = AsyncMock()
+    select = AsyncMock(return_value="survivor")
+    monkeypatch.setattr(cli, "_tab_target", select)
+    pool = Mock(get=AsyncMock(return_value=s))
+    try:
+        request = {"session": "local", "cmd": "release_tab", "tab": tab}
+        reply = await daemon._dispatch(pool, request, {})
+        assert reply == {"ok": True, "result": {"released": True}}
+        select.assert_awaited_once_with(s, tab)
+        assert s._leased == {"chosen": chosen, "active": active}
+        assert s._focus is None
+    finally:
+        s._release_all()

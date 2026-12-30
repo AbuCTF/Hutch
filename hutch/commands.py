@@ -141,6 +141,13 @@ def help_text(words=""):
     return "\n".join(f"{rows[n]['signature']}  {rows[n]['doc']}".rstrip() for n in found)
 
 
+def check_tab_selector(name, args, tab):
+    """Check before --tab takes a lease or changes the session's focus."""
+    if (tab is not None and name in ("switch_page", "close_page", "release_tab")
+            and ("target_id" in args or "stream_id" in args)):
+        raise UsageError("omit --tab when using a selector from pages(identify=True)")
+
+
 def parameters(name):
     target = _method(name)
     if not target:

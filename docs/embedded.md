@@ -129,7 +129,9 @@ With a persistent Unix daemon, run `hutch call work pages identify=true`
 and pass the chosen values as `hutch call work switch_page index=0 target_id=ID stream_id=STREAM`.
 Use the same live connection. Independent CLI invocations without a
 daemon cannot reuse a stream ID. The separate `hutch tabs` and `--tab`
-interface uses different numbering. Keep it separate from these calls.
+interface uses different numbering. Combining `--tab` with either ID on
+`switch_page`, `close_page` or `release_tab` fails before selecting a tab.
+Omit `--tab` and pass the complete selector from `pages`.
 
 With MCP use `hutch_pages` with `action="list"` and `identify=true`.
 Pass all three fields at the top level of the `switch`, `release` or

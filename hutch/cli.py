@@ -546,6 +546,7 @@ def _pos_arg(value):
 async def _drive(pool, args, cmd, kw, positional):
     """One session command, through the daemon when it is on."""
     from . import commands, daemon
+    commands.check_tab_selector(cmd, kw, args.tab)
     if daemon.enabled() and os.name != "nt":
         verdict, value = await daemon.call(args.base_dir, args.name, cmd, kw, positional, tab=args.tab)
         if verdict == "ok":
