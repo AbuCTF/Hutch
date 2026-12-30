@@ -76,6 +76,14 @@ returned rows. After a tab closes, discard its references. If a tab index is
 reused, verify the new target ID explicitly. Stream termination can precede page
 and socket teardown, so consumers must also drop references on stream end.
 
+The capture log in `session.context` has a separate cursor. Its `clear()`
+method drops retained records, pending request and timing pairs, body
+accounting and the network activity timestamp. It preserves the cursor and
+subscriptions. A response already being processed at that boundary cannot
+repopulate the log or reach a new observer after a late body read. Clearing
+does not cancel a browser request, recall an earlier notification or erase
+copies a caller already holds.
+
 ## Design references
 
 Consulted 2026-12-29. [CDP Target, tip of tree](https://chromedevtools.github.io/devtools-protocol/tot/Target/)

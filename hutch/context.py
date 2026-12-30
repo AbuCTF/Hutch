@@ -229,6 +229,7 @@ class Context:
         self.websockets = RingBuffer(200)
         self.frames = RingBuffer(2000)
         self._seq = 0
+        self._cleared_through = 0
         self._pending = {}
         self._open = {}
         self.last_activity = 0.0
@@ -318,6 +319,8 @@ class Context:
         entry.timing = (time.time() - entry.timestamp) * 1000
         entry.size = int(response.headers.get("content-length", 0))
         await self._enrich(entry, response)
+        if entry.seq <= self._cleared_through:
+            return
 
         content_type = response.headers.get("content-type", "")
         cap = _SCRIPT_MAX if entry.resource_type == "script" else self._max_body_size
@@ -328,6 +331,8 @@ class Context:
             if declared <= 0 or declared <= cap or observe:
                 try:
                     raw = await response.body()
+                    if entry.seq <= self._cleared_through:
+                        return
                     if raw is not None:
                         text = raw.decode("utf-8", errors="replace")
                         if len(raw) <= cap:
@@ -338,6 +343,8 @@ class Context:
                 except Exception:
                     pass
 
+        if entry.seq <= self._cleared_through:
+            return
         self._add_network(entry)
         if self._finished_early.pop(response.request, None):
             await self._finish(entry, response.request)
@@ -345,7 +352,8 @@ class Context:
             self._answered[response.request] = entry
             if len(self._answered) > _PENDING_MAX:
                 self._answered.pop(next(iter(self._answered)))
-        self._emit("network", entry)
+        if entry.seq > self._cleared_through:
+            self._emit("network", entry)
 
     async def _enrich(self, entry, response):
         """Where the answer came from: server address, TLS, redirect, frame, service worker, cookies set."""
@@ -540,6 +548,8 @@ class Context:
         )
 
     def clear(self):
+        # A response can still be awaiting headers, a body or transfer timing.
+        self._cleared_through = self._seq
         self.network.clear()
         self.console.clear()
         self.errors.clear()
@@ -549,5 +559,8 @@ class Context:
         self._body_bytes = 0
         self._pending.clear()
         self._open.clear()
+        self._answered.clear()
+        self._finished_early.clear()
+        self.last_activity = 0.0
         self._pages.clear()
         self._last_cookies = []

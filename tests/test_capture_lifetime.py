@@ -1,0 +1,79 @@
+"""Late capture work must not restore data the caller has already cleared."""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from hutch.context import Context
+
+
+def _exchange():
+    request = Mock(url="http://127.0.0.1/document", method="GET", headers={}, resource_type="document",
+                   post_data=None, redirected_from=None, frame=None, timing={}, sizes=AsyncMock(return_value={}))
+    response = SimpleNamespace(request=request, url=request.url, status=200, from_service_worker=False,
+                               headers={"content-type": "text/html"}, body=AsyncMock(return_value=b"document"),
+                               server_addr=AsyncMock(return_value=None), headers_array=AsyncMock(return_value=[]))
+    return request, response
+
+
+@pytest.mark.asyncio
+async def test_clear_releases_both_orders_of_unpaired_network_events():
+    ctx = Context()
+    first, response = _exchange()
+    other, _ = _exchange()
+    ctx._on_request(first)
+    await ctx._on_response(response)
+    ctx._on_request(other)
+    await ctx._on_finished(other)
+    assert ctx._answered[first].response_body == "document" and other in ctx._finished_early
+    assert ctx.body_bytes and ctx.last_activity
+    cursor = ctx.cursor
+    ctx.clear()
+    assert not ctx._answered and not ctx._finished_early and not ctx._pending and not ctx._open
+    assert not ctx.network and not ctx.body_bytes and not ctx.last_activity
+    assert ctx.cursor == cursor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["headers", "body", "timing"])
+async def test_clear_during_response_does_not_publish_old_capture(stage):
+    ctx = Context()
+    request, response = _exchange()
+    started, release = asyncio.Event(), asyncio.Event()
+    delivered = []
+    observer = Mock()
+    ctx.subscribe(lambda event, entry: delivered.append(entry))
+    ctx._on_request(request)
+
+    async def block():
+        started.set()
+        await release.wait()
+        return {"headers": [], "body": b"old", "timing": {}}[stage]
+
+    if stage == "timing":
+        request.sizes = block
+        await ctx._on_finished(request)
+    elif stage == "headers":
+        response.headers_array = block
+    else:
+        response.body = block
+    task = asyncio.create_task(ctx._on_response(response))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        ctx.clear()
+        ctx.set_response_observer(observer)
+    finally:
+        release.set()
+        await task
+    assert not delivered and not ctx.network and not ctx.body_bytes
+    assert not ctx._answered and not ctx._finished_early
+    observer.observe.assert_not_called()
+
+    current, reply = _exchange()
+    ctx._on_request(current)
+    await ctx._on_response(reply)
+    await ctx._on_finished(current)
+    assert delivered == ctx.network.all() and len(delivered) == 1
+    observer.observe.assert_called_once_with(delivered[0], "document")
