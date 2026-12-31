@@ -120,6 +120,17 @@ async def test_mcp_call_tool(tmp_path):
         assert text.startswith("<untrusted_web_content>\n") and text.endswith("\n</untrusted_web_content>")
         patch = json.loads(text.splitlines()[1])["dom_patch"]
         assert patch["base_cursor"] == base["dom_cursor"] and "Updated" in patch["insert"][0]
+        cursor = json.loads(text.splitlines()[1])["dom_cursor"]
+        request["args"] = {"dom_cursor": cursor, "dom_patch": "sparse"}
+        await client.call_tool("hutch_call", {
+            "session": "m", "command": "evaluate",
+            "args": {"expression": "document.querySelectorAll('button').forEach((b,i)=>{if(i===0||i===39)b.textContent='Read me'})"},
+        })
+        reply = await client.call_tool("hutch_call", request)
+        text = reply.content[0].text
+        assert text.startswith("<untrusted_web_content>\n") and text.endswith("\n</untrusted_web_content>")
+        patch = json.loads(text.splitlines()[1])["dom_patch"]
+        assert patch["base_cursor"] == cursor and len(patch["rows"]) == 2
         res = await client.call_tool("hutch_call", {"session": "m", "command": "screenshot"})
         assert res.content[0].type == "image"
         res = await client.call_tool("hutch_call", {"session": "m", "command": "click", "args": {"x": 1}})

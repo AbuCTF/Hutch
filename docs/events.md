@@ -365,6 +365,11 @@ reload, a switch of targets or a restart. Take a fresh view. In particular,
 resolve a replacement element after a re-render (reviewed 2026-12-30,
 local Playwright 1.66.1). Use a name with a ref to check the intended control.
 
+The same button can keep its ref and name while its form destination or
+the record behind it changes. Before a sensitive write, check the record
+and revision independently. Where possible, have the application reject
+stale revisions at submission and reconcile the receipt before retrying.
+
 A field lookup timeout means the driver did not resolve the field in time.
 It does not establish that the field was removed. Check the current view
 before continuing. Action lookups allow more time for a busy renderer than
@@ -713,7 +718,9 @@ The summary still ignores focus and box changes. It is a reading aid.
 Use the full tree or a validated patch to reconstruct state.
 
 Run `python -m bench.dom_diff` to measure summary bytes and process CPU
-time on synthetic repeated lists and links. It omits driver time. The
+time on synthetic repeated lists and links. The range and sparse results
+measure patch selection CPU time and compact JSON bytes for the tree
+and edit fields alone. They omit driver time. The
 fast path handles independent replacements. Reordered lines can still
 require [Python's sequence alignment](https://docs.python.org/3.14/library/difflib.html#difflib.SequenceMatcher),
 which has a quadratic worst case (reviewed 2026-12-30).
@@ -731,18 +738,34 @@ carriage returns and Unicode. A patch response has `dom: null`,
 `dom_reused: false` and a new cursor. Apply it once to the complete tree
 identified by `base_cursor`. Never apply edits to the `changes` summary.
 
+Since v0.69.23, use `dom_patch="sparse"` to also allow scattered
+replacements when the line count stays the same. The alternative edit
+contains `base_cursor` and `rows`, with 2 to 128 pairs of zero-based line
+index and replacement string in strictly increasing order. Hutch uses
+this format only when cheaper than both a range edit and a full tree.
+These indices identify lines in one cached tree. They are never action
+references. Boolean `True` continues to request range edits only.
+
 ```python
 async def refresh(session, tree, cursor):
-    state = await session.page_state(dom_cursor=cursor, dom_patch=True)
+    state = await session.page_state(dom_cursor=cursor, dom_patch="sparse")
     edit = state.get("dom_patch")
     if state.get("dom") is not None:
         tree = state["dom"]
     elif tree is not None and cursor and edit and edit["base_cursor"] == cursor:
         lines = tree.split("\n")
-        start, count = edit["start"], edit["delete"]
-        if start < 0 or count < 0 or start + count > len(lines):
-            return None, ""
-        lines[start:start + count] = edit["insert"]
+        if "rows" in edit:
+            last = -1
+            for i, text in edit["rows"]:
+                if not last < i < len(lines) or "\n" in text:
+                    return None, ""
+                lines[i] = text
+                last = i
+        else:
+            start, count = edit["start"], edit["delete"]
+            if start < 0 or count < 0 or start + count > len(lines):
+                return None, ""
+            lines[start:start + count] = edit["insert"]
         tree = "\n".join(lines)
     elif not (tree is not None and cursor and state.get("dom_reused") and state.get("dom_cursor") == cursor):
         return None, ""
@@ -755,7 +778,8 @@ updates to each cache. A reconstructed tree carries the same trust and
 reference limits as the original. A patch does not authorize a click.
 
 For CLI use `hutch call work page_state dom_cursor=d… dom_patch=true` with
-a persistent session. MCP accepts the same fields in `hutch_call` arguments.
+a persistent session. Substitute `dom_patch=sparse` for both edit formats.
+MCP accepts the same fields in `hutch_call` arguments.
 Existing MCP size limits still apply to the first tree and later replies.
 Responses exceeding the 30,000-character state budget return
 `error="state_too_large"` with no usable cursor. Use a scoped observation or

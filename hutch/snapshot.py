@@ -1,6 +1,7 @@
 """Shape aria snapshots for agents: changes only, interactive elements only, element boxes."""
 
 import difflib
+import itertools
 import json
 import re
 
@@ -78,16 +79,27 @@ def _bounds(before, after):
     return start, len(before) - tail, len(after) - tail
 
 
-def line_patch(old, new, cursor):
-    """Replace one contiguous range of LF-separated lines, only if smaller than the full tree."""
+def line_patch(old, new, cursor, *, sparse=False):
+    """Choose a smaller LF line edit, optionally considering scattered replacements."""
     before, after = old.split("\n"), new.split("\n")
     start, stop, end = _bounds(before, after)
-    if not start and end == len(after):
-        return None
-    patch = {"base_cursor": cursor, "start": start, "delete": stop - start, "insert": after[start:end]}
 
     def size(fields):
         return len(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    patch = None
+    if start or end < len(after):
+        patch = {"base_cursor": cursor, "start": start, "delete": stop - start, "insert": after[start:end]}
+    if sparse and stop == end and stop - start >= 3:
+        # Stop at the first excess row. Contiguous changes already fit one range.
+        changes = ([i, after[i]] for i in range(start, stop) if before[i] != after[i])
+        rows = list(itertools.islice(changes, 129))
+        if len(rows) <= 128 and len(rows) < stop - start:
+            candidate = {"base_cursor": cursor, "rows": rows}
+            if patch is None or size(candidate) < size(patch):
+                patch = candidate
+    if patch is None:
+        return None
 
     # Each character occupies at least one byte. Usually this avoids encoding
     # the entire tree just to decide whether to omit it.

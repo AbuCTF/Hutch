@@ -14,6 +14,13 @@ def restore(previous, cursor, result):
     assert patch["base_cursor"] == cursor != result["dom_cursor"]
     assert result["dom"] is None and not result["dom_reused"]
     lines = previous.split("\n")
+    if "rows" in patch:
+        last = -1
+        for index, text in patch["rows"]:
+            assert last < index < len(lines) and "\n" not in text
+            lines[index] = text
+            last = index
+        return "\n".join(lines)
     start = patch["start"]
     assert 0 <= start <= start + patch["delete"] <= len(lines)
     lines[start:start + patch["delete"]] = patch["insert"]
@@ -29,6 +36,45 @@ def synthetic(tmp_path, text):
 
 
 _TREE = "\n".join(f'- button "Item {i}" [ref=e{i}]' for i in range(100))
+
+
+@pytest.mark.asyncio
+async def test_sparse_requires_matching_base_and_explicit_mode(tmp_path):
+    s = synthetic(tmp_path, _TREE)
+    for args in ({"dom_patch": "sparse"}, {"dom_patch": "yes", "dom_cursor": ""}):
+        with pytest.raises(ValueError, match="dom_patch"):
+            await s.page_state(**args)
+    s._aria.assert_not_awaited()
+    first = await s.page_state(dom_cursor="")
+    cursor = first["dom_cursor"]
+    lines = _TREE.split("\n")
+    lines[0], lines[-1] = "東京 👩‍💻\r\u2028", ""
+    changed = s._aria.return_value = "\n".join(lines)
+    result = await commands.call(s, "page_state", {"dom_cursor": cursor, "dom_patch": "sparse"})
+    assert result["dom_patch"]["rows"] == [[0, lines[0]], [99, ""]]
+    assert restore(_TREE, cursor, json.loads(json.dumps(result))) == changed
+    same = await s.page_state(dom_cursor=result["dom_cursor"], dom_patch="sparse")
+    assert same["dom_reused"] and "dom_patch" not in same
+    stale = await s.page_state(dom_cursor=cursor, dom_patch="sparse")
+    assert stale["dom"] == changed and "dom_patch" not in stale
+    s._aria.return_value = _TREE
+    legacy = await s.page_state(dom_cursor=stale["dom_cursor"], dom_patch=True)
+    assert legacy["dom"] == _TREE and "dom_patch" not in legacy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [128, 129])
+async def test_sparse_bound_and_dense_fallback(tmp_path, count):
+    old = ("old\n" + "x" * 100 + "\n") * count + "x" * 1000
+    s = synthetic(tmp_path, old)
+    cursor = (await s.page_state(dom_cursor=""))["dom_cursor"]
+    changed = s._aria.return_value = old.replace("old", "new")
+    result = await s.page_state(dom_cursor=cursor, dom_patch="sparse")
+    assert restore(old, cursor, result) == changed
+    assert ("rows" in result["dom_patch"]) == (count == 128)
+    s._aria.return_value = changed.replace("new", "x").replace("x", "y")
+    dense = await s.page_state(dom_cursor=result["dom_cursor"], dom_patch="sparse")
+    assert dense["dom"] == s._aria.return_value and "dom_patch" not in dense
 
 
 @pytest.mark.asyncio
@@ -84,6 +130,12 @@ async def test_real_patch_against_fresh_tree_and_reload(tmp_path, driver):
         await page.evaluate("document.querySelectorAll('button')[40].textContent='東京 📦'")
         result = await s.page_state(dom_cursor=first["dom_cursor"], dom_patch=True)
         assert restore(first["dom"], first["dom_cursor"], result) == await s._aria(page)
+        await page.evaluate("document.querySelectorAll('button').forEach((b,i)=>{if(i===0||i===99)b.textContent='📦'})")
+        cursor = result["dom_cursor"]
+        base = restore(first["dom"], first["dom_cursor"], result)
+        result = await s.page_state(dom_cursor=cursor, dom_patch="sparse")
+        assert len(result["dom_patch"]["rows"]) == 2
+        assert restore(base, cursor, result) == await s._aria(page)
         await page.reload()
         await page.set_content("".join(f"<button>Item {i}</button>" for i in range(100)))
         fresh = await s.page_state(dom_cursor=result["dom_cursor"], dom_patch=True)
@@ -97,3 +149,5 @@ async def test_cli_can_request_patch(monkeypatch, capsys):
     await cli.cmd_call(None, Namespace(name="local", cmd="page_state", args=["dom_cursor=d1", "dom_patch=true"]))
     assert drive.await_args.args[3] == {"dom_cursor": "d1", "dom_patch": True}
     assert json.loads(capsys.readouterr().out) == drive.return_value
+    await cli.cmd_call(None, Namespace(name="local", cmd="page_state", args=["dom_cursor=d1", "dom_patch=sparse"]))
+    assert drive.await_args.args[3] == {"dom_cursor": "d1", "dom_patch": "sparse"}

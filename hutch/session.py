@@ -4023,15 +4023,16 @@ class Session:
         return await self._shoot(page, kwargs, mask_secrets)
 
     async def page_state(self, *, dom_cursor=None, dom_patch=False):
-        """Pass a dom_cursor to omit identical trees. Opt into lossless line edits with dom_patch=True."""
+        """Pass a dom_cursor to omit identical trees. True enables range edits, 'sparse' also allows row edits."""
         return await self._read_page_state(dom_cursor=dom_cursor, dom_patch=dom_patch)
 
     @_retry_on_disconnect(fallback=lambda: {"url": "", "title": "", "dom": None})
     async def _read_page_state(self, *, dom_cursor=None, dom_patch=False, popup_from=None):
         if dom_cursor is not None and not isinstance(dom_cursor, str):
             raise ValueError("dom_cursor must be a string")
-        if type(dom_patch) is not bool or (dom_patch and dom_cursor is None):
-            raise ValueError("dom_patch must be a boolean and requires dom_cursor when enabled")
+        sparse = type(dom_patch) is str and dom_patch == "sparse"
+        if (type(dom_patch) is not bool and not sparse) or (dom_patch and dom_cursor is None):
+            raise ValueError("dom_patch must be a boolean or 'sparse' and requires dom_cursor when enabled")
         page = self._active_page()
         if not page:
             raise self._detached_error()
@@ -4087,7 +4088,7 @@ class Session:
             if reuse:
                 result["dom"] = None
             elif dom_patch and valid:
-                patch = _snapshot.line_patch(previous[1], dom, dom_cursor)
+                patch = _snapshot.line_patch(previous[1], dom, dom_cursor, sparse=sparse)
                 if patch is not None:
                     result.update(dom=None, dom_patch=patch)
         return result

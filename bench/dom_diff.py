@@ -28,6 +28,21 @@ def pages(kind, rows):
     return before, "\n".join(lines)
 
 
+def patch_cost(before, after, sparse, repeats):
+    cursor = "d" + "0" * 32
+    samples = []
+    for _ in range(repeats):
+        start = time.process_time_ns()
+        patch = snapshot.line_patch(before, after, cursor, sparse=sparse)
+        samples.append((time.process_time_ns() - start) / 1_000_000)
+    fields = {"dom": None, "dom_patch": patch} if patch else {"dom": after}
+    return {
+        "field_bytes": len(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()),
+        "median_cpu_ms": round(statistics.median(samples), 3),
+        "p95_cpu_ms": round(statistics.quantiles(samples, n=100, method="inclusive")[94], 3),
+    }
+
+
 def measure(kind, rows, repeats=15):
     before, after = pages(kind, rows)
     expected = snapshot.diff(before, after)
@@ -42,6 +57,8 @@ def measure(kind, rows, repeats=15):
         "median_cpu_ms": round(statistics.median(samples), 3),
         "p95_cpu_ms": round(statistics.quantiles(samples, n=100, method="inclusive")[94], 3),
         "tree_bytes": len(after.encode()), "summary_bytes": len(expected.encode()),
+        "range": patch_cost(before, after, False, repeats),
+        "sparse": patch_cost(before, after, True, repeats),
     }
 
 
