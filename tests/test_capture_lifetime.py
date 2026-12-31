@@ -19,6 +19,39 @@ def _exchange():
 
 
 @pytest.mark.asyncio
+async def test_eviction_releases_bodies_even_before_timing_arrives():
+    ctx = Context(network_cap=1)
+    old, first = _exchange()
+    new, second = _exchange()
+    for request, response in ((old, first), (new, second)):
+        ctx._on_request(request)
+        await ctx._on_response(response)
+    assert ctx._answered[old].response_body is None
+    assert ctx._answered[new].response_body == "document"
+    await ctx._on_finished(old)
+    assert ctx.body_bytes == 8 and old not in ctx._answered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [{"body_budget": 0}, {"network_cap": 0}])
+async def test_zero_budget_reads_a_body_only_for_an_explicit_observer(limit):
+    ctx = Context(**limit)
+    request, response = _exchange()
+    request.post_data = "transient"
+    ctx._on_request(request)
+    assert ctx._pending[request].request_body is None
+    await ctx._on_response(response)
+    response.body.assert_not_awaited()
+    observer = Mock()
+    ctx.set_response_observer(observer)
+    request, response = _exchange()
+    ctx._on_request(request)
+    await ctx._on_response(response)
+    observer.observe.assert_called_once_with(ctx._answered[request], "document")
+    assert ctx.body_bytes == 0 and ctx._answered[request].response_body is None
+
+
+@pytest.mark.asyncio
 async def test_clear_releases_both_orders_of_unpaired_network_events():
     ctx = Context()
     first, response = _exchange()

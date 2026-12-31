@@ -18,6 +18,30 @@ def _entry(seq, body):
     return NetworkEntry(seq=seq, method="GET", url=f"http://x/{seq}", response_body=body)
 
 
+def test_capture_counts_utf8_and_preserves_metadata_when_a_pair_cannot_fit():
+    ctx = Context(body_budget=7)
+    first = _entry(1, "🌱")
+    first.request_body = "茶"
+    ctx._add_network(first)
+    assert ctx.body_bytes == 7
+    large = _entry(2, "🌱🌱")
+    ctx._add_network(large)
+    assert ctx.body_bytes == 7 and first.request_body == "茶"
+    assert large.response_body is None
+    ctx._add_network(_entry(3, "é"))
+    assert ctx.body_bytes == 2
+    assert first.request_body is first.response_body is None
+    assert [e.seq for e in ctx.network.all()] == [1, 2, 3]
+
+
+def test_disabled_capture_cannot_accumulate_phantom_body_bytes():
+    for ctx in (Context(network_cap=0), Context(body_budget=0)):
+        for i in range(20):
+            ctx._add_network(_entry(i, "large"))
+        assert ctx.body_bytes == 0
+        assert all(e.response_body is None for e in ctx.network.all())
+
+
 def test_bodies_stay_within_the_byte_budget():
     ctx = Context(network_cap=5, body_budget=1000)
     for i in range(10):

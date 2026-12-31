@@ -158,7 +158,12 @@ def _cookie_shape(raw):
 
 
 def _body_size(entry):
-    return len(entry.request_body or "") + len(entry.response_body or "")
+    def size(text):
+        if not text:
+            return 0
+        return len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
+
+    return size(entry.request_body) + size(entry.response_body)
 
 
 class RingBuffer:
@@ -308,6 +313,9 @@ class Context:
         now = time.time()
         return sum(now - started < window for started in self._open.values())
 
+    def _capture_bodies(self):
+        return self._body_budget > 0 and self.network._buf.maxlen != 0
+
     def _on_request(self, request):
         if request.url.startswith(_INTERNAL_SCHEMES):
             return
@@ -318,7 +326,7 @@ class Context:
                 self._open.pop(next(iter(self._open)))
         body = None
         try:
-            body = request.post_data
+            body = request.post_data if self._capture_bodies() else None
             if body and len(body) > _BODY_MAX:
                 body = body[:_BODY_MAX]
         except Exception:
@@ -367,12 +375,12 @@ class Context:
             declared = int(response.headers.get("content-length", 0))
             observer = self._response_observer
             observe = observer is not None and observer.accepts(entry)
-            if declared <= 0 or declared <= cap or observe:
+            if observe or (self._capture_bodies() and declared <= cap):
                 try:
                     raw = await response.body()
                     if entry.seq <= self._cleared_through:
                         return
-                    if raw is not None:
+                    if raw is not None and (observe or len(raw) <= cap):
                         text = raw.decode("utf-8", errors="replace")
                         if len(raw) <= cap:
                             entry.response_body = text
@@ -482,15 +490,27 @@ class Context:
 
     @property
     def body_bytes(self):
+        """UTF-8 bytes in retained request and response text, excluding metadata."""
         return self._body_bytes
 
     def _add_network(self, entry):
         """Append within the byte budget: the oldest bodies go first, their metadata stays."""
         buf = self.network._buf
-        if buf.maxlen and len(buf) == buf.maxlen:
-            self._body_bytes -= _body_size(buf[0])
+        if buf.maxlen == 0:
+            entry.request_body = entry.response_body = None
+            return
+        if len(buf) == buf.maxlen:
+            oldest = buf[0]
+            self._body_bytes -= _body_size(oldest)
+            # A late requestfinished can keep the evicted entry in _answered.
+            oldest.request_body = oldest.response_body = None
         self.network.append(entry)
-        self._body_bytes += _body_size(entry)
+        incoming = _body_size(entry)
+        if incoming > self._body_budget:
+            # Evicting earlier captures cannot make this pair fit.
+            entry.request_body = entry.response_body = None
+            return
+        self._body_bytes += incoming
         if self._body_bytes <= self._body_budget:
             return
         target = self._body_budget * 0.8

@@ -216,6 +216,23 @@ a new document during delivery can raise `NotReady`. The condition's
 timeout does not include the final page read or handle cleanup. Cancel
 the enclosing call to abandon that read as well.
 
+## Network capture memory
+
+`HUTCH_CAPTURE_MB` sets the default budget for retained request and
+response text in MiB (64 by default). Set it before importing Hutch.
+In Python, `Context(body_budget=...)` takes bytes. `context.body_bytes`
+counts the UTF-8 size of the retained text, including both sides of
+each exchange. It excludes headers, metadata, pending requests, driver
+objects and Python allocation overhead.
+
+The oldest body pairs are discarded first. If a pair cannot fit by
+itself, Hutch keeps its metadata and drops that pair. A zero budget
+keeps metadata only. A zero network capacity retains no entries.
+Body fields on an entry can become `None` on eviction, even before
+its final timing arrives. An explicit response observer can still
+request the body. Treat captured data as private and keep application
+receipts separately.
+
 ## Waiting for one network event
 
 `wait_for_request(url_glob, timeout=30000)` and
