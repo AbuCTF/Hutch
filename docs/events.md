@@ -498,6 +498,44 @@ saved values against that checkpoint. Advance past a confirmed write. If
 the result is ambiguous, stop for reconciliation. Neither a changed URL
 nor the number of completed steps proves that the server saved a record.
 
+### Recovering after a worker exits
+
+The [SQLite example](../examples/receipt.py) belongs to the host. It uses
+the standard library with SQLite 3.24 or newer. Provision a journal once
+with `initialize(path)` in a protected local directory for one application
+and account. On every attempt, including after a process restart, pass the
+same stable operation ID and immutable revision of the intended values.
+Only use this pattern with an application that can verify a specific write.
+
+```python
+from examples.receipt import submit_once
+
+async def submit():
+    await session.do('click "Save"', before=approve, report=True)
+
+outcome = await submit_once(path, operation_id, revision, submit, lookup_receipt)
+```
+
+The example commits a reservation before calling `submit` and holds no
+database lock across the browser call. A later attempt with the same ID
+and revision only calls `lookup_receipt(operation_id)`. That host callback
+must check the authoritative saved values and return the exact
+`(operation_id, revision)` pair on a match. Return `None` for missing or
+ambiguous evidence. A visible page message alone is insufficient.
+
+* `confirmed` permits advancing to the next operation.
+* `review` means pause. A worker could have exited before the click or
+  after the server accepted it. A declined approval also leaves a reservation.
+* `conflict` means an existing ID has a different intent. Neither callback runs.
+
+Errors and cancellation propagate. Preserve the ID and journal. Never
+replace a missing journal or invent a new operation ID to retry. Backups
+can roll back reservations, and independent journals cannot coordinate.
+Prefer server-enforced idempotency when available. This example limits
+dispatch by cooperating workers and cannot guarantee exactly-once effects.
+
+### Local recovery workloads
+
 The loopback fixture in `tests/test_long_task.py` exercises both drivers,
 including a POST followed by a redirect. Its server counts every submission,
 even duplicates. One run misses a confirmation and another cancels after
