@@ -884,6 +884,12 @@ to the current focus. Focus checks cannot prevent page changes during dispatch.
 
 ## Screenshot target
 
+In `Session.annotated_screenshot()`, a nested iframe contributes its
+offset once to each descendant's label. The boxes use integer CSS pixels
+from the accessibility snapshot. Frame borders, transforms and layout
+changes between observation and capture can still shift the labels.
+Use a fresh element ref for an action.
+
 `Session.screenshot()` captures only the selected drivable tab. If no tab is
 available it raises the detached-page error. If capture loses its target,
 the driver error propagates and Hutch does not retry on a replacement or

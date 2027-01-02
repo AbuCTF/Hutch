@@ -182,8 +182,8 @@ def boxes(snapshot):
         if not box:
             continue
         x, y, w, h = (int(v) for v in box.groups())
-        ox = sum(f[1] for f in frames)
-        oy = sum(f[2] for f in frames)
+        # Each stored origin already includes all its ancestors.
+        ox, oy = frames[-1][1:] if frames else (0, 0)
         if p["role"] == "iframe":
             frames.append((p["indent"], ox + x, oy + y))
         elif _actionable(p) and w > 0 and h > 0:

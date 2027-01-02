@@ -1,3 +1,4 @@
+import html
 import http.server
 import os
 import sys
@@ -86,6 +87,35 @@ def test_diff_shows_changes_with_parent_and_ignores_focus():
 def test_boxes_offset_iframe_children():
     got = {b["ref"]: (b["x"], b["y"], b["w"], b["h"]) for b in snapshot.boxes(_SNAP)}
     assert got == {"f1e2": (16, 182, 46, 21), "e11": (359, 85, 46, 21)}
+
+
+def test_nested_boxes_count_each_frame_once_and_pop_siblings():
+    tree = """- iframe [ref=e1] [box=-20,30,400,300]:
+  - iframe [ref=f1e1] [box=40,10,200,100]:
+    - button "Nested" [ref=f2e1] [box=8,9,50,20]
+  - button "Outer" [ref=f1e2] [box=80,90,40,20]
+- button "Main" [ref=e2] [box=4,5,60,20]"""
+    assert [(b["name"], b["x"], b["y"]) for b in snapshot.boxes(tree)] == [
+        ("Nested", 28, 49), ("Outer", 60, 120), ("Main", 4, 5),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver", ["playwright", "patchright"])
+async def test_nested_boxes_match_browser_viewport(tmp_path, driver):
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        s = await pool.create("frames", headless=True, private=True, driver=driver)
+        page = s._require_page()
+        content = '<button style="position:absolute;left:11px;top:13px">Apply</button>'
+        for i in range(3):
+            content = (f'<iframe style="position:absolute;left:40px;top:30px;border:0;'
+                       f'width:{220 + i * 50}px;height:{100 + i * 40}px" srcdoc="{html.escape(content)}"></iframe>')
+        await page.set_content(content)
+        button = page.frame_locator("iframe").frame_locator("iframe").frame_locator("iframe").get_by_role("button")
+        real = await button.bounding_box(timeout=5000)
+        box, = snapshot.boxes(await s._aria(page, boxes=True))
+        assert box["name"] == "Apply"
+        assert (box["x"], box["y"]) == pytest.approx((real["x"], real["y"]), abs=1)
 
 
 @pytest.mark.asyncio
