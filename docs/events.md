@@ -447,7 +447,14 @@ changes confined to application code, such as a new click handler behind
 an identical button.
 
 For a virtualized list, prefer `click "Save" in "R-12"` when the identifier
-is visible. With `before=callback`, Hutch checks a name-based selector
+is visible. Text inside a row or list item stays within that record. If
+its button is absent, Hutch waits for a match within the step's budget.
+An empty or whitespace-only `in` label fails during parsing, before any
+input. Labels containing decimal digits require word boundaries, so
+`R-12` cannot select `R-120`. Update routes that used numeric prefixes to
+use the full visible identifier. Ordinary names still allow partial matches.
+
+With `before=callback`, Hutch checks a name-based selector
 against the fresh tree after approval. The match must still be unique
 and have the original ref. For an `in` qualifier, Hutch also compares
 the actual matching label, including the rest of a partially matched

@@ -3,7 +3,7 @@
 import pytest
 import pytest_asyncio
 
-from hutch import Pool
+from hutch import Pool, steps
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
@@ -120,3 +120,25 @@ async def test_approval_cannot_move_a_drag_destination(worker, monkeypatch):
     result = await worker.do('drag "Source" to "Save" in "R-12"', before=review, report=True)
     assert not dragged and not result["ok"] and result["done"] == 0
     assert "changed while it was being approved" in result["error"]
+
+
+@pytest.mark.parametrize("initial", ["hidden", "prefix"])
+async def test_wait_for_requested_record_instead_of_clicking_a_neighbour(worker, monkeypatch, initial):
+    tab = await _grid(worker)
+    if initial == "hidden":
+        await tab.evaluate("document.querySelector('button').hidden = true")
+    else:
+        await tab.evaluate("first.textContent = 'R-120'")
+    observed = []
+
+    async def reveal(run, most):
+        observed.append(await tab.title())
+        await tab.evaluate("""() => {
+            first.textContent = 'R-12'
+            document.querySelector('button').hidden = false
+        }""")
+
+    monkeypatch.setattr(steps.Run, "_stir", reveal)
+    result = await worker.do('click "Save" in "R-12"', report=True)
+    assert observed == ["Quiet"]
+    assert result["ok"] and result["done"] == 1 and await tab.title() == "R-12"

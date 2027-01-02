@@ -313,6 +313,8 @@ def _target(tokens, texts_after=0):
         beside = None
         if len(tokens) > 1 and tokens[0][0] == "word" and tokens[0][1].lower() == "in" and tokens[1][0] == "text":
             beside = tokens[1][1]
+            if not beside.strip():
+                raise StepError("in requires a non-empty label in quotes")
             del tokens[:2]
         return Target(name=value, role=role, beside=beside)
     raise StepError(f'{value!r} is neither a ref like e12 nor a name in quotes')

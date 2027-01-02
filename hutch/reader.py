@@ -427,8 +427,15 @@ def beside(snapshot, page, nodes, text):
 def beside_labels(snapshot, page, nodes, text):
     """Return the matches and the actual nearby text that identified each ref."""
     refs, wanted = {n.ref for n in nodes}, " ".join(text.split()).casefold()
+    if not wanted:
+        return [], {}
     root = tree(snapshot)
-    for same in (lambda t: t == wanted, lambda t: re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", t), lambda t: wanted in t):
+    word = re.compile(rf"(?<!\w){re.escape(wanted)}(?!\w)")
+    checks = [lambda t: t == wanted, word.search]
+    # A missing R-12 must not silently resolve to R-120.
+    if not any(c.isdecimal() for c in wanted):
+        checks.append(lambda t: wanted in t)
+    for same in checks:
         found = {}
 
         def walk(node):
@@ -443,6 +450,9 @@ def beside_labels(snapshot, page, nodes, text):
             if told and len(inside) == 1:
                 # The innermost match is more specific than a section summary.
                 found.setdefault(next(iter(inside)), told)
+            if node.role in ("row", "listitem"):
+                # Do not let this record's text qualify another record's button.
+                return None, inside
             return told, inside
 
         walk(root)
