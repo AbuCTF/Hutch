@@ -136,6 +136,16 @@ jobs:
           PYTHONUNBUFFERED: "1"
           SCREEN: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }}
           HUTCH_TEST_WINDOWS: ${{ runner.os == 'Linux' && '1' || '' }}
+      # Ubuntu already runs these in the full suite.
+      - name: Capture consistency on native Chrome
+        if: runner.os != 'Linux'
+        env:
+          HUTCH_HOME: ${{ runner.temp }}/hutch-capture
+        run: >-
+          python -m pytest -v -rs --tb=short
+          tests/test_capture_queue.py tests/test_screenshot_target.py
+          tests/test_snapshot_consistency.py
+          tests/test_snapshot.py::test_nested_boxes_match_browser_viewport
 
   installer:
     if: inputs.only != 'smoke' && inputs.only != 'published'
