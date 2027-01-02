@@ -896,6 +896,19 @@ cleanup of the overlay and any partially applied field masks. A closed
 or unresponsive renderer can prevent cleanup. Check the page before
 continuing if capture failed.
 
+Within one session, plain screenshots, annotated screenshots and the
+image phase of `snapshot(screenshot=True)` take turns on the same tab.
+This keeps one capture from removing another's field masks or drawing
+labels in its image. A caller cancelled in the queue takes no picture.
+If the selected tab, URL or observed document generation changed while
+waiting, capture raises `NotReady` before writing. Select the intended
+tab and read it again before deciding whether to request another image.
+
+The queue covers Hutch captures through this session. Coordinate other
+processes and direct driver calls separately. The page can still change
+during capture. Keep one outstanding request per tab in a streaming client
+and discard obsolete requests.
+
 `Session.screenshot()` captures only the selected drivable tab. If no tab is
 available it raises the detached-page error. If capture loses its target,
 the driver error propagates and Hutch does not retry on a replacement or

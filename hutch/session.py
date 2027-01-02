@@ -892,6 +892,7 @@ class Session:
         self._openers = weakref.WeakKeyDictionary()  # a tab that a page opened -> the tab of that page
         self._dom_cursors = weakref.WeakKeyDictionary()
         self._dom_generation = weakref.WeakKeyDictionary()
+        self._capture_locks = weakref.WeakKeyDictionary()
         self._seen = weakref.WeakKeyDictionary()
         self._load_rule = None    # (callback, frames) of hold_loads
         self._write_rule = None   # (callback, what goes without a question) of hold_writes
@@ -4001,7 +4002,22 @@ class Session:
             with contextlib.suppress(*_driver.ERRORS, asyncio.TimeoutError):
                 await asyncio.wait_for(frame.evaluate(_UNMASK_JS), _FRAME_EVAL_TIMEOUT)
 
-    async def _shoot(self, page, kwargs, mask_secrets):
+    async def _shoot(self, page, kwargs, mask_secrets, *, annotate=False):
+        # An overlay and the field masks are shared DOM state. Own both
+        # until the last cleanup finishes, even for a plain capture.
+        lock = self._capture_locks.get(page)
+        if lock is None:
+            lock = self._capture_locks[page] = asyncio.Lock()
+        generation, url = self._dom_generation.get(page), page.url
+        async with lock:
+            if (self._active_page() is not page or page.url != url
+                    or self._dom_generation.get(page) is not generation):
+                raise NotReady("Screenshot target changed while waiting. Select the intended tab and check the page.")
+            if annotate:
+                return await self._annotated_capture(page, kwargs, mask_secrets)
+            return await self._capture_image(page, kwargs, mask_secrets)
+
+    async def _capture_image(self, page, kwargs, mask_secrets):
         if not mask_secrets:
             return await page.screenshot(**kwargs)
         try:
@@ -4239,6 +4255,9 @@ class Session:
     async def annotated_screenshot(self, *, path=None, mask_secrets=True):
         """Viewport screenshot with every actionable element boxed and labelled by its ref."""
         page = self._require_page()
+        return await self._shoot(page, {"path": path, "scale": "css"}, mask_secrets, annotate=True)
+
+    async def _annotated_capture(self, page, kwargs, mask_secrets):
         snap = await self._aria(page, boxes=True)
         size = await page.evaluate("[innerWidth, innerHeight]")
         items = [b for b in _snapshot.boxes(snap)
@@ -4248,7 +4267,7 @@ class Session:
         overlay = await page.evaluate_handle(_ANNOTATE_JS, items)
         try:
             await overlay.evaluate("root => document.documentElement.append(root)")
-            image = await self._shoot(page, {"path": path, "scale": "css"}, mask_secrets)
+            image = await self._capture_image(page, kwargs, mask_secrets)
         finally:
             try:
                 remove = asyncio.create_task(asyncio.wait_for(overlay.evaluate("root => root.remove()"),

@@ -12,7 +12,7 @@ from hutch import Pool, Session, driver
 async def test_repeated_cancel_drains_annotation_cleanup(tmp_path):
     s = Session("local", str(tmp_path))
     page = Mock(evaluate=AsyncMock(return_value=[800, 600]), screenshot=AsyncMock())
-    s._require_page = lambda: page
+    s._active_page = s._require_page = lambda: page
     s._aria = AsyncMock(return_value="")
     appended, removing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
