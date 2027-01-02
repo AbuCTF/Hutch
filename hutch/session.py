@@ -2765,12 +2765,26 @@ class Session:
         self._last_activity = time.time()
         return page
 
+    def _capture_guard(self, page, operation):
+        """Keep all parts of one capture on the originally selected document."""
+        stream = self.events
+        generation = self._dom_generation.get(page) if page else None
+        url = page.url if page else None
+
+        def check():
+            if (self.events is not stream or stream.terminal or self._active_page() is not page
+                    or (page and (page.url != url or self._dom_generation.get(page) is not generation))):
+                raise NotReady(f"{operation} target changed. Select the intended tab and check the page.")
+
+        return check
+
     @_retry_on_disconnect
     async def snapshot(self, *, screenshot=False, storage=False, full=False):
         if not self.context:
             raise RuntimeError("context capture not enabled")
         self._last_activity = time.time()
         page = self._active_page()
+        check = self._capture_guard(page, "Snapshot")
         url = ""
         title = ""
         cookies = []
@@ -2781,12 +2795,15 @@ class Session:
         if page:
             url = page.url
             title = await page.title()
+            check()
             try:
                 dom = await self._aria(page)
             except Exception:
                 pass
+            check()
             if screenshot:
                 shot = await self._shoot(page, {}, True)
+                check()
             if storage:
                 store = await page.evaluate("""() => {
                     const ls = {}; const ss = {};
@@ -2798,10 +2815,13 @@ class Session:
                     }} catch(e) {}
                     return {localStorage: ls, sessionStorage: ss};
                 }""")
+                check()
 
         if self._context:
             cookies = await self._context.cookies()
 
+        # A rejected read must not consume the caller's pending changes.
+        check()
         since = 0 if full else self._snapshot_cursor
         snap = Snapshot(
             url=url,
@@ -4008,13 +4028,7 @@ class Session:
         lock = self._capture_locks.get(page)
         if lock is None:
             lock = self._capture_locks[page] = asyncio.Lock()
-        generation, url = self._dom_generation.get(page), page.url
-
-        def check():
-            if (self._active_page() is not page or page.url != url
-                    or self._dom_generation.get(page) is not generation):
-                raise NotReady("Screenshot target changed before capture. Select the intended tab and check the page.")
-
+        check = self._capture_guard(page, "Screenshot")
         async with lock:
             check()
             if annotate:

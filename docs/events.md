@@ -882,6 +882,20 @@ If a handler redirects focus, the field can already contain the new text.
 Inspect the page before continuing. An unqualified `press Enter` still sends
 to the current focus. Focus checks cannot prevent page changes during dispatch.
 
+## Consistent context snapshots
+
+`Session.snapshot()` checks the selected tab, URL, frame generation and
+connection between reads of the title, accessibility tree and optional
+image or storage, and again before committing the result. A detected
+change raises `NotReady`. The rejected read leaves the context cursor
+and comparison baseline untouched. Select the intended tab, let navigation
+settle and request a fresh snapshot. A read starting without a selected
+tab also rejects a tab appearing mid-read.
+
+These checks cannot freeze scripts, scrolling or other changes inside
+one document. Context events can span tabs. Serialize calls to
+`snapshot()` and `diff()` if a single consumer needs their shared cursor.
+
 ## Screenshot target
 
 In `Session.annotated_screenshot()`, a nested iframe contributes its
