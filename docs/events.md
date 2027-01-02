@@ -515,6 +515,17 @@ Keep callback cleanup bounded. Cancelling cannot recall input already
 delivered to a browser.
 Never automatically replay a batch on disconnect.
 
+Each boundary contains `stream_id`, `cursor` and the nullable `target_id` of
+the tab Hutch would show at that point. Observation does not claim a tab lease.
+A changed target can reflect an intentional tab switch, a popup or loss of the
+previous tab. Recheck identity before acting on old references.
+
+To inspect a step's interval, require matching stream IDs, read observations
+after the start cursor and keep rows through the end cursor. Reconcile gaps
+before making decisions. Events in that interval can come from other actors.
+Late delivery can fall outside it. Use the download ID for transfer identity.
+The report provides timing boundaries without attributing causality.
+
 ### Resuming a queue
 
 For a long workflow, keep a checkpoint per record in the consuming
@@ -613,16 +624,36 @@ On Linux, RSS and file descriptors refer to the Python runner only.
 Allow hours on a busy host. A local scripted workload cannot establish
 reliability on other sites or with a model in the loop.
 
-Each boundary contains `stream_id`, `cursor` and the nullable `target_id` of
-the tab Hutch would show at that point. Observation does not claim a tab lease.
-A changed target can reflect an intentional tab switch, a popup or loss of the
-previous tab. Recheck identity before acting on old references.
+### Losing a browser during a write
 
-To inspect a step's interval, require matching stream IDs, read observations
-after the start cursor and keep rows through the end cursor. Reconcile gaps
-before making decisions. Events in that interval can come from other actors.
-Late delivery can fall outside it. Use the download ID for transfer identity.
-The report provides timing boundaries without attributing causality.
+On Linux with procfs and Python's pidfd APIs, the opt-in disruption
+workload adds an abrupt browser exit during a second submission. Use a
+disposable test environment. The command launches its own private headless
+Chrome under pytest's temporary root. It checks the profile location and
+direct parent and signals only that live child through its process handle.
+
+```sh
+python -m pytest -qs tests/bench_workday.py -k probe
+python -m pytest -qs tests/bench_workday.py -k 'endurance and playwright'
+python -m pytest -qs tests/bench_workday.py -k 'endurance and patchright'
+```
+
+The 14-record probe cancels at index 5 and loses the browser at index 10.
+The 1,252-record endurance run does so at indices 625 and 938. Both faults
+occur after the server appends a write and before it returns the receipt.
+On browser loss the pending read must terminate as `disconnected`. The
+submit step must report `uncertain` with reason `browser_closed`.
+The client checks the full ledger before opening the queue in a fresh stream.
+It never replays a submit. If your application cannot reconcile an uncertain
+write, pause for review.
+
+Each endurance run requires exactly 1,252 ordered, correct writes, 10,000
+confirmed inputs, 2,500 waits, two recovery navigations and three verified
+browser exits. Neither interrupted batch contributes any input credits.
+`interrupted_job_s` and `crashed_job_s` include the entire affected job
+through recovery. Reply sizes cover completed batches and recovery opens.
+The ledger counts every write, including duplicates. A skipped disruption
+test leaves abrupt browser recovery unverified.
 
 ## Copy and cut shortcuts
 

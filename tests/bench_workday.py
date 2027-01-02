@@ -1,13 +1,16 @@
 """Opt-in loopback workload. Use pytest -qs tests/bench_workday.py -k 'pilot and playwright'.
 
 Select 'long' in place of 'pilot' for 10,000 input steps plus waits and recovery.
+On Linux, 'probe' and 'endurance' also lose a private Chrome during a second save.
 The host review is simulated. No external sites, model or user profile are needed.
 """
 
 import asyncio
 import json
 import os
+import signal
 import statistics
+import sys
 import time
 from pathlib import Path
 
@@ -37,7 +40,7 @@ def _form(n):
     </form>"""
 
 
-def _desk(ledger, total, interrupt, recorded, release):
+def _desk(ledger, total, holds):
     async def queue(request):
         n = len(ledger)
         if n == total:
@@ -72,7 +75,8 @@ def _desk(ledger, total, interrupt, recorded, release):
         n = int(request.match_info["n"])
         data = await request.post()
         ledger.append((n, data.get("note"), data.get("team"), data.get("reviewed")))
-        if n == interrupt:
+        if n in holds:
+            recorded, release = holds[n]
             recorded.set()
             await release.wait()
         raise web.HTTPSeeOther(location=f"/receipt/{n}")
@@ -106,19 +110,57 @@ def _batch(n, note, team, last):
     ])
 
 
-async def _interrupt(batch, recorded, release):
-    active = asyncio.create_task(batch)
+def _parent_pid(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    return int(next(line.split()[1] for line in status.splitlines() if line.startswith("PPid:")))
+
+
+def _interrupt_child(session, root):
+    """Pin the child identity before the final parent and exit checks."""
+    pid, exited = session._pid, session._child_exit
+    if (not session._owned or not session.private or not session.headless or session.endpoint
+            or root.resolve() not in Path(session.profile_dir).resolve().parents
+            or not isinstance(pid, int) or pid <= 1 or pid == os.getpid()
+            or exited is None or exited.done()):
+        raise RuntimeError("expected an owned private headless child in the test root")
+    descriptor = os.pidfd_open(pid)
+    try:
+        if _parent_pid(pid) != os.getpid() or exited.done():
+            raise RuntimeError("lost the owned child")
+        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+    finally:
+        os.close(descriptor)
+
+
+async def _interrupt(session, text, recorded, release, *, crash_root=None):
+    active = asyncio.create_task(session.do(text, report=True))
     saved = asyncio.create_task(recorded.wait())
+    tasks = [active, saved]
     try:
         done, _ = await asyncio.wait({active, saved}, return_when=asyncio.FIRST_COMPLETED, timeout=180)
         if active in done:
             pytest.fail(f"batch returned before the held receipt: {active.result()['error']}")
         assert saved in done
+        if crash_root is not None:
+            stream, exited = session.events, session._child_exit
+            terminal = asyncio.create_task(stream.read(after=stream.last, types=["filechooser"], timeout=15))
+            tasks.append(terminal)
+            await asyncio.sleep(0)
+            assert stream._waiters
+            _interrupt_child(session, crash_root)
+            assert await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(exited)), 15)
+            assert (await terminal).terminal == "disconnected" and not stream._waiters
+            release.set()
+            result = await asyncio.wait_for(active, 20)
+            assert not result["ok"] and result["done"] == 8
+            last = result["report"][-1]
+            assert (last["index"], last["status"], last["reason"]) == (8, "uncertain", "browser_closed")
+            return
     finally:
-        active.cancel()
-        saved.cancel()
+        for task in tasks:
+            task.cancel()
         release.set()
-        await asyncio.gather(active, saved, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
     assert active.cancelled()
 
 
@@ -137,11 +179,27 @@ def _sample(driver, total, steps, elapsed, **extra):
 @pytest.mark.parametrize("driver", ["playwright", "patchright"])
 @pytest.mark.parametrize("total", [9, 1251], ids=["pilot", "long"])
 async def test_workday(tmp_path, driver, total):
+    await _workday(tmp_path, driver, total, crash=False)
+
+
+@pytest.mark.skipif(not (sys.platform == "linux" and hasattr(os, "pidfd_open")
+                         and hasattr(signal, "pidfd_send_signal") and Path("/proc/self/status").is_file()),
+                    reason="abrupt child exit requires Linux pidfds and procfs")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver", ["playwright", "patchright"])
+@pytest.mark.parametrize("total", [14, 1252], ids=["probe", "endurance"])
+async def test_disruption(tmp_path, driver, total):
+    await _workday(tmp_path, driver, total, crash=True)
+
+
+async def _workday(tmp_path, driver, total, *, crash):
     initial, fds = asyncio.all_tasks(), _fds()
     ledger, expected, timings = [], [], []
-    recorded, release = asyncio.Event(), asyncio.Event()
     interrupt = total // 8 * 4 + 1  # nested editor in both runs
-    runner = _desk(ledger, total, interrupt, recorded, release)
+    lost = total * 3 // 16 * 4 + 2 if crash else None  # shadow editor
+    holds = {n: (asyncio.Event(), asyncio.Event()) for n in (interrupt, lost) if n is not None}
+    recovery = {}
+    runner = _desk(ledger, total, holds)
     await runner.setup()
     started = time.monotonic()
     inputs = steps = reviews = reply_bytes = model_bytes = 0
@@ -159,8 +217,8 @@ async def test_workday(tmp_path, driver, total):
                 team = "West" if n % 2 else "East"
                 expected.append((n, note, team, "on"))
                 text = _batch(n, note, team, n == total - 1)
-                if n == interrupt:
-                    await _interrupt(session.do(text, report=True), recorded, release)
+                if n in holds:
+                    await _interrupt(session, text, *holds[n], crash_root=tmp_path if n == lost else None)
                     assert ledger == expected
                     old = session.events
                     await session.close()
@@ -170,14 +228,14 @@ async def test_workday(tmp_path, driver, total):
                     assert session.events.stream_id != old.stream_id
                     result = await session.do(f"open {queue}", report=True)
                     assert f"Next record {n + 1}" in result["page"]
-                    recovery = time.monotonic() - then
+                    recovery["crashed_job_s" if n == lost else "interrupted_job_s"] = round(time.monotonic() - then, 3)
                 elif layout == "review":
                     result = await _review(session, text, n)
                     reviews += 1
                 else:
                     result = await session.do(text, report=True)
                 assert result["ok"], (n, layout, result["error"])
-                assert result["done"] == len(result["report"]) == (1 if n == interrupt else 10)
+                assert result["done"] == len(result["report"]) == (1 if n in holds else 10)
                 assert all(row["status"] == "completed" for row in result["report"])
                 assert ledger == expected, (n, layout, "missing, duplicated or incorrect write")
                 assert not session.events._waiters
@@ -185,24 +243,27 @@ async def test_workday(tmp_path, driver, total):
                 inputs += sum(row["verb"] in ("type", "click", "check", "select") for row in result["report"])
                 reply_bytes += len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode())
                 model_bytes += len(batch_text(result, max_chars=1024).encode())
-                if n != interrupt:
+                if n not in holds:
                     timings.append(time.monotonic() - then)
-                if (n + 1) % 25 == 0 or n in (0, interrupt) or total < 20:
+                if (n + 1) % 25 == 0 or n == 0 or n in holds or total < 20:
                     _sample(driver, len(ledger), steps, time.monotonic() - started,
                             layout=layout, inputs=inputs, tasks=len(asyncio.all_tasks()), fds=_fds())
             assert result["title"] == "Complete"
         assert not session.running and session.events.terminal and not session.events._waiters
         assert all(exit_signal is not None and exit_signal.done() and exit_signal.result() for exit_signal in children)
     finally:
-        release.set()
+        for _, release in holds.values():
+            release.set()
         await runner.cleanup()
     await asyncio.sleep(0)
     assert ledger == expected and len(ledger) == total
-    assert inputs == (total - 1) * 8 and steps == (total - 1) * 10 + 1
-    assert reviews == sum(n % 4 == 3 and n != interrupt for n in range(total))
+    assert inputs == (total - len(holds)) * 8 and steps == (total - len(holds)) * 10 + len(holds)
+    assert reviews == sum(n % 4 == 3 and n not in holds for n in range(total))
     extra = asyncio.all_tasks() - initial
+    written = {row[0] for row in ledger}
     _sample(driver, len(ledger), steps, time.monotonic() - started,
-            inputs=inputs, reviews=reviews, reaped=len(children), interrupted_job_s=round(recovery, 3),
+            inputs=inputs, reviews=reviews, reaped=len(children), **recovery,
+            duplicate_writes=len(ledger) - len(written), missing_writes=len(set(range(total)) - written),
             median_job_s=round(statistics.median(timings), 3),
             p95_job_s=round(statistics.quantiles(timings, n=100, method="inclusive")[94], 3),
             reply_bytes=reply_bytes, model_bytes=model_bytes, extra_tasks=len(extra),
