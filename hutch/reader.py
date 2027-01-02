@@ -12,7 +12,7 @@ import difflib
 import re
 from dataclasses import dataclass, field
 
-from .snapshot import INTERACTIVE, _parse
+from .snapshot import INTERACTIVE, _bounds, _edits, _parse
 
 FULL = 6_000        # chars of a page shown whole; a longer one loses the middle of its longest lists first
 PART = 24_000       # chars when a part was asked for by name
@@ -369,21 +369,13 @@ def _around(text, wanted):
 def changes(before, after):
     """What differs between two pages, as lines: ``+`` new, ``~`` the same element with another state, ``-`` gone."""
     a, b = [line.text for line in before], [line.text for line in after]
-    head = 0
-    while head < min(len(a), len(b)) and a[head] == b[head]:
-        head += 1
-    tail = 0
-    while tail < min(len(a), len(b)) - head and a[-1 - tail] == b[-1 - tail]:
-        tail += 1
-    old, new = before[head:len(a) - tail], after[head:len(b) - tail]
-    ops = difflib.SequenceMatcher(None, [l.text for l in old], [l.text for l in new],
-                                  autojunk=len(old) + len(new) > 2_000).get_opcodes()
+    head, stop, end = _bounds(a, b)
+    old, new = before[head:stop], after[head:end]
+    ops = _edits(a[head:stop], b[head:end], autojunk=len(old) + len(new) > 2_000)
     known = {n.ref for l in old for n in l.refs}
     kept = {n.ref for l in new for n in l.refs}
     out = []
-    for tag, i1, i2, j1, j2 in ops:
-        if tag == "equal":
-            continue
+    for i1, i2, j1, j2 in ops:
         gone = [l.text.strip() for l in old[i1:i2] if not l.refs or not any(n.ref in kept for n in l.refs)]
         if len(gone) > 3:
             gone = [gone[0][:80], f"… and {len(gone) - 1} more lines gone"]

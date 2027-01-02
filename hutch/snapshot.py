@@ -109,25 +109,41 @@ def line_patch(old, new, cursor, *, sparse=False):
     return None
 
 
-def _edits(a, b):
+def _replacements(a, b, first, stop):
+    start = first
+    for i in range(first, stop):
+        if a[i] == b[i]:
+            if start < i:
+                yield start, i, start, i
+            start = i + 1
+    if start < stop:
+        yield start, stop, start, stop
+
+
+def _edits(a, b, *, autojunk=False):
     first, stop, end = _bounds(a, b)
+    changed = None
     if stop == end:
         # With no lines moving between changed positions, compare in place.
         # Repeated unchanged labels are poor anchors for SequenceMatcher.
         span = range(first, stop)
         gone = {a[i] for i in span if a[i] != b[i]}
         if gone.isdisjoint(b[i] for i in span if a[i] != b[i]):
-            start = first
-            for i in span:
-                if a[i] == b[i]:
-                    if start < i:
-                        yield start, i, start, i
-                    start = i + 1
-            if start < stop:
-                yield start, stop, start, stop
+            yield from _replacements(a, b, first, stop)
             return
-    matcher = difflib.SequenceMatcher(None, a[first:stop], b[first:end], autojunk=False)
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        changed = sum(a[i] != b[i] for i in span)
+        # With most rows already aligned, skip very common anchors.
+        autojunk = autojunk or changed * 2 < stop - first
+    matcher = difflib.SequenceMatcher(None, a[first:stop], b[first:end], autojunk=autojunk)
+    ops = matcher.get_opcodes()
+    if changed is not None:
+        # A moved label can align hundreds of unchanged rows with the wrong
+        # occurrence. Keep the move only when it costs no more than replacing.
+        removed = sum(i2 - i1 for tag, i1, i2, _, _ in ops if tag != "equal")
+        if removed > changed:
+            yield from _replacements(a, b, first, stop)
+            return
+    for tag, i1, i2, j1, j2 in ops:
         if tag != "equal":
             yield first + i1, first + i2, first + j1, first + j2
 

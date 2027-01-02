@@ -803,6 +803,19 @@ show the old and new status, without reporting unchanged rows as moves.
 The summary still ignores focus and box changes. It is a reading aid.
 Use the full tree or a validated patch to reconstruct state.
 
+The readable page returned by `do` uses the same alignment for scattered
+updates. Equal-length views can fall back to comparing rows in place if
+tracking a moved label would describe more edits. The `+`, `-` and `~`
+prefixes describe the observed lines. They cannot prove which business
+record changed or whether a write committed.
+
+Run `python -m bench.page_reader` to measure these readable summaries on
+synthetic lists with repeated statuses, distinct labels and a moved status.
+It reports how many of three updates survive shortening, UTF-8 summary
+bytes, process CPU time and peak traced allocations for one extra
+iteration. The measurements exclude parsing, the browser and the
+batch's final choice between a change summary and a full view.
+
 Run `python -m bench.dom_diff` to measure summary bytes and process CPU
 time on synthetic repeated lists and links. The range and sparse results
 measure patch selection CPU time and compact JSON bytes for the tree
