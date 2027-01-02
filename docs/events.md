@@ -688,6 +688,34 @@ through recovery. Reply sizes cover completed batches and recovery opens.
 The ledger counts every write, including duplicates. A skipped disruption
 test leaves abrupt browser recovery unverified.
 
+### Independent sections on an interruptible runner
+
+Use `test_section` on the same Linux setup when a runner may disappear.
+For example, start each section in a fresh pytest process and capture
+its exit status and output together.
+
+```sh
+python -m pytest -qs 'tests/bench_workday.py::test_section[playwright-0]'
+python -m pytest -qs 'tests/bench_workday.py::test_section[patchright-0]'
+```
+
+Replace `0` with each index through `9`. A section owns 127 consecutive
+synthetic record IDs starting at 127 times its index. Each section
+requires a cancellation, a browser loss, three verified child exits,
+1,000 confirmed inputs, 250 waits and two recovery navigations.
+The final JSON sample identifies the range by `first_id` and `last_id`.
+
+Keep the same revision, browser, driver version and environment. Count each
+range once, only after pytest reports a pass and exits successfully. Keep
+the evidence for failed, skipped or interrupted attempts separately.
+A missing final result requires a new, isolated run of that section.
+Never resume by repeating a write against a live application.
+
+Ten disjoint passes per driver cover 10,000 inputs and 1,270 ordered
+writes across independent ledgers. Report them separately from the
+single endurance run, which exercises much longer browser and process
+lifetimes. Do not pool partial runs or average section percentiles.
+
 ## Copy and cut shortcuts
 
 A trusted Python caller can wait for its own clipboard adapter between keys.

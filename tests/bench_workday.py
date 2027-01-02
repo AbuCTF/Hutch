@@ -40,13 +40,13 @@ def _form(n):
     </form>"""
 
 
-def _desk(ledger, total, holds):
+def _desk(ledger, cases, holds):
     async def queue(request):
-        n = len(ledger)
-        if n == total:
+        n = cases.start + len(ledger)
+        if n == cases.stop:
             return _page("<title>Complete</title><h1>All done</h1>")
         links = "".join(f'<a hidden href="/edit/{i}" data-id="{i}">Edit case {i}</a>'
-                        for i in range(max(0, n - 10), min(total, n + 10)))
+                        for i in range(max(cases.start, n - 10), min(cases.stop, n + 10)))
         return _page(f"""<title>Queue</title><h1>Case queue</h1><p>Next record {n}</p>
             <label>Find case<input id=filter></label><nav>{links}</nav>
             <script>document.querySelector('#filter').oninput = event => {{
@@ -182,9 +182,14 @@ async def test_workday(tmp_path, driver, total):
     await _workday(tmp_path, driver, total, crash=False)
 
 
-@pytest.mark.skipif(not (sys.platform == "linux" and hasattr(os, "pidfd_open")
-                         and hasattr(signal, "pidfd_send_signal") and Path("/proc/self/status").is_file()),
-                    reason="abrupt child exit requires Linux pidfds and procfs")
+_NEEDS_PIDFD = pytest.mark.skipif(
+    not (sys.platform == "linux" and hasattr(os, "pidfd_open")
+         and hasattr(signal, "pidfd_send_signal") and Path("/proc/self/status").is_file()),
+    reason="abrupt child exit requires Linux pidfds and procfs",
+)
+
+
+@_NEEDS_PIDFD
 @pytest.mark.asyncio
 @pytest.mark.parametrize("driver", ["playwright", "patchright"])
 @pytest.mark.parametrize("total", [14, 1252], ids=["probe", "endurance"])
@@ -192,14 +197,34 @@ async def test_disruption(tmp_path, driver, total):
     await _workday(tmp_path, driver, total, crash=True)
 
 
-async def _workday(tmp_path, driver, total, *, crash):
+@_NEEDS_PIDFD
+@pytest.mark.asyncio
+@pytest.mark.parametrize("section", range(10))
+@pytest.mark.parametrize("driver", ["playwright", "patchright"])
+async def test_section(tmp_path, driver, section):
+    """One independently repeatable section with 1,000 confirmed inputs."""
+    await _workday(tmp_path, driver, 127, crash=True, section=section)
+
+
+def _plan(total, *, section=0):
+    first = section * total
+    cases = range(first, first + total)
+    # Keep the nested interruption and the shadow crash at the same
+    # point in each section, adjusted for the four rotating layouts.
+    cancel = cases[total // 8 * 4 + (1 - first) % 4]
+    crash = cases[total * 3 // 16 * 4 + (2 - first) % 4]
+    return cases, cancel, crash
+
+
+async def _workday(tmp_path, driver, total, *, crash, section=0):
     initial, fds = asyncio.all_tasks(), _fds()
     ledger, expected, timings = [], [], []
-    interrupt = total // 8 * 4 + 1  # nested editor in both runs
-    lost = total * 3 // 16 * 4 + 2 if crash else None  # shadow editor
+    cases, interrupt, lost = _plan(total, section=section)
+    if not crash:
+        lost = None
     holds = {n: (asyncio.Event(), asyncio.Event()) for n in (interrupt, lost) if n is not None}
     recovery = {}
-    runner = _desk(ledger, total, holds)
+    runner = _desk(ledger, cases, holds)
     await runner.setup()
     started = time.monotonic()
     inputs = steps = reviews = reply_bytes = model_bytes = 0
@@ -210,13 +235,13 @@ async def _workday(tmp_path, driver, total, *, crash):
             session = await pool.create("desk", driver=driver, private=True, headless=True)
             children = [session._child_exit]
             await session.goto(queue)
-            for n in range(total):
+            for count, n in enumerate(cases, 1):
                 then = time.monotonic()
                 layout = _LAYOUTS[n % 4]
                 note = f'Case {n} — 東京 👩‍💻 "verified"'
                 team = "West" if n % 2 else "East"
                 expected.append((n, note, team, "on"))
-                text = _batch(n, note, team, n == total - 1)
+                text = _batch(n, note, team, count == total)
                 if n in holds:
                     await _interrupt(session, text, *holds[n], crash_root=tmp_path if n == lost else None)
                     assert ledger == expected
@@ -245,9 +270,9 @@ async def _workday(tmp_path, driver, total, *, crash):
                 model_bytes += len(batch_text(result, max_chars=1024).encode())
                 if n not in holds:
                     timings.append(time.monotonic() - then)
-                if (n + 1) % 25 == 0 or n == 0 or n in holds or total < 20:
+                if count % 25 == 0 or count == 1 or n in holds or total < 20:
                     _sample(driver, len(ledger), steps, time.monotonic() - started,
-                            layout=layout, inputs=inputs, tasks=len(asyncio.all_tasks()), fds=_fds())
+                            first_id=cases.start, layout=layout, inputs=inputs, tasks=len(asyncio.all_tasks()), fds=_fds())
             assert result["title"] == "Complete"
         assert not session.running and session.events.terminal and not session.events._waiters
         assert all(exit_signal is not None and exit_signal.done() and exit_signal.result() for exit_signal in children)
@@ -258,12 +283,12 @@ async def _workday(tmp_path, driver, total, *, crash):
     await asyncio.sleep(0)
     assert ledger == expected and len(ledger) == total
     assert inputs == (total - len(holds)) * 8 and steps == (total - len(holds)) * 10 + len(holds)
-    assert reviews == sum(n % 4 == 3 and n not in holds for n in range(total))
+    assert reviews == sum(n % 4 == 3 and n not in holds for n in cases)
     extra = asyncio.all_tasks() - initial
     written = {row[0] for row in ledger}
     _sample(driver, len(ledger), steps, time.monotonic() - started,
-            inputs=inputs, reviews=reviews, reaped=len(children), **recovery,
-            duplicate_writes=len(ledger) - len(written), missing_writes=len(set(range(total)) - written),
+            first_id=cases.start, last_id=cases[-1], inputs=inputs, reviews=reviews, reaped=len(children), **recovery,
+            duplicate_writes=len(ledger) - len(written), missing_writes=len(set(cases) - written),
             median_job_s=round(statistics.median(timings), 3),
             p95_job_s=round(statistics.quantiles(timings, n=100, method="inclusive")[94], 3),
             reply_bytes=reply_bytes, model_bytes=model_bytes, extra_tasks=len(extra),
