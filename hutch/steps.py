@@ -17,12 +17,13 @@ import json
 import os
 import re
 import time
+from uuid import uuid4
 
 from . import driver as _driver
 from . import news as _news
 from . import reader
 from . import routes as _routes
-from ._tasks import cancel_and_drain
+from ._tasks import cancel_and_drain, drain
 from .errors import NotFound, NotReady, UsageError
 
 HELP = '''One step a line. TARGET is a ref (e12), a ref with its name (e12 "Save") or a name ("Save", button "Save",
@@ -1272,8 +1273,18 @@ class Run:
         without a word, and for a moment at least, since some pages never stop changing."""
         tab, started = self.s._active_page(), time.monotonic()
         if tab is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(tab.evaluate(_next_change_js()), most)
+            key = "__hutchWait_" + uuid4().hex
+            try:
+                # Leave part of the budget for the response on a quiet page.
+                await asyncio.wait_for(tab.evaluate(_next_change_js(), [key, most * 900]), most)
+            except (Exception, asyncio.CancelledError) as exc:
+                # Page timers may be suspended in background tabs. Address only
+                # this wait, even if another has started on the same document.
+                if not tab.is_closed():
+                    release = tab.evaluate("key => { globalThis[key]?.(); }", key)
+                    await drain(asyncio.create_task(asyncio.wait_for(release, 0.25)))
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
         await asyncio.sleep(max(0.03, most - (time.monotonic() - started) if tab is None or tab.is_closed() else 0))
 
     async def _dialog(self, step):

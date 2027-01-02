@@ -275,9 +275,20 @@ _READ_JS = """() => {
     for (const e of all) if (e.shadowRoot) return null;
     return [performance.timeOrigin, performance.now()];
 }"""
-# Answers at the next change of the page. A page in a background tab may be late with timers, but not with this.
-_NEXT_CHANGE_JS = """() => new Promise(done => { const o = new MutationObserver(() => { o.disconnect(); done(); });
-    o.observe(document, {subtree: true, childList: true, attributes: true, characterData: true}); })"""
+# Both the page and the caller can end this wait. Cancelling evaluate alone
+# leaves the observer alive on a quiet document.
+_NEXT_CHANGE_JS = """([key, ms]) => new Promise(done => {
+    const observer = new MutationObserver(finish);
+    const timer = setTimeout(finish, ms);
+    function finish() {
+        observer.disconnect();
+        clearTimeout(timer);
+        delete globalThis[key];
+        done();
+    }
+    Object.defineProperty(globalThis, key, {value: finish, configurable: true});
+    observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+})"""
 _UNREAD_JS = """([origin, read]) => { const s = globalThis[Symbol.for("hutch.domQuiet")];
     return !s || origin !== performance.timeOrigin || s.last >= read || frames.length > 0; }"""
 

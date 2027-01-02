@@ -517,6 +517,13 @@ Keep callback cleanup bounded. Cancelling cannot recall input already
 delivered to a browser.
 Never automatically replay a batch on disconnect.
 
+While looking for a control or waiting for text, Hutch observes changes
+in the current document. Each temporary observer ends on a mutation or
+its own page timer. On timeout or cancellation the driver also requests
+cleanup of that specific wait, allowing up to 250 ms for the request.
+A frozen or disconnected renderer may only release it when the page
+resumes or the document goes away.
+
 Each boundary contains `stream_id`, `cursor` and the nullable `target_id` of
 the tab Hutch would show at that point. Observation does not claim a tab lease.
 A changed target can reflect an intentional tab switch, a popup or loss of the
