@@ -142,3 +142,21 @@ async def test_wait_for_requested_record_instead_of_clicking_a_neighbour(worker,
     result = await worker.do('click "Save" in "R-12"', report=True)
     assert observed == ["Quiet"]
     assert result["ok"] and result["done"] == 1 and await tab.title() == "R-12"
+
+
+async def test_heading_in_a_sibling_cannot_qualify_a_button(worker, monkeypatch):
+    tab = worker._require_page()
+    await tab.set_content("""<title>Quiet</title><ul>
+        <li><h2>R-12</h2><button hidden onclick="document.title='R-12'">Save</button></li>
+        <li>R-27<button onclick="document.title='R-27'">Save</button></li>
+        </ul>""")
+    observed = []
+
+    async def reveal(run, most):
+        observed.append(await tab.title())
+        await tab.evaluate("document.querySelector('button').hidden = false")
+
+    monkeypatch.setattr(steps.Run, "_stir", reveal)
+    result = await worker.do('click "Save" in "R-12"', report=True)
+    assert observed == ["Quiet"]
+    assert result["ok"] and result["done"] == 1 and await tab.title() == "R-12"

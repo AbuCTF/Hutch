@@ -447,8 +447,10 @@ changes confined to application code, such as a new click handler behind
 an identical button.
 
 For a virtualized list, prefer `click "Save" in "R-12"` when the identifier
-is visible. Text inside a row or list item stays within that record. If
-its button is absent, Hutch waits for a match within the step's budget.
+is visible. Nearby text and headings inside a row, list item or article
+stay within that record. A heading can select controls below it until
+the next heading. If the button is absent, Hutch waits for a match
+within the step's budget.
 An empty or whitespace-only `in` label fails during parsing, before any
 input. Labels containing decimal digits require word boundaries, so
 `R-12` cannot select `R-120`. Update routes that used numeric prefixes to

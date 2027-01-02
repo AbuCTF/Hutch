@@ -435,12 +435,22 @@ def beside_labels(snapshot, page, nodes, text):
     # A missing R-12 must not silently resolve to R-120.
     if not any(c.isdecimal() for c in wanted):
         checks.append(lambda t: wanted in t)
-    for same in checks:
+
+    def collect(same):
+        # Printed lines flatten away the end of a row, so use the tree for headings too.
         found = {}
+        under = None
 
         def walk(node):
+            nonlocal under
+            if node.role == "heading":
+                title = words(node)
+                under = title if same(title.casefold()) else None
             if node.ref in refs:
+                if under:
+                    found[node.ref] = under
                 return None, {node.ref}
+            previous = under
             labels = (" ".join(t.split()) for t in (node.name, node.text) if t)
             told = next((t for t in labels if same(t.casefold())), None)
             inside = set()
@@ -450,19 +460,20 @@ def beside_labels(snapshot, page, nodes, text):
             if told and len(inside) == 1:
                 # The innermost match is more specific than a section summary.
                 found.setdefault(next(iter(inside)), told)
-            if node.role in ("row", "listitem"):
-                # Do not let this record's text qualify another record's button.
+            if node.role in ("row", "listitem", "article"):
+                # Neither nearby text nor an inner heading labels the next record.
+                under = previous
+                return None, inside
+            if node.role == "heading":
+                # Only controls under this heading can use its label.
                 return None, inside
             return told, inside
 
         walk(root)
-        if not found:
-            under = None
-            for line in page:
-                if line.role == "heading":
-                    under = " ".join(line.text.strip("# ").split())
-                if under and same(under.casefold()):
-                    found.update((n.ref, under) for n in line.refs if n.ref in refs)
+        return found
+
+    for same in checks:
+        found = collect(same)
         if found:
             return [n for n in nodes if n.ref in found], found
     return [], {}

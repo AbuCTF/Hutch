@@ -23,6 +23,39 @@ def test_a_missing_control_cannot_borrow_one_from_the_next_record(role, contents
     assert _controls(tree, "R-27") == ["e4"]
 
 
+@pytest.mark.parametrize("role", ["row", "listitem", "article"])
+def test_nested_heading_stops_at_the_end_of_its_record(role):
+    tree = f"""- heading "Orders" [level=1]
+- {role} [ref=e1]:
+  - heading "R-12" [level=2]
+  - text: No actions
+- {role} [ref=e2]:
+  - text: R-27
+  - button "Save" [ref=e3]"""
+    assert _controls(tree, "R-12") == []
+    assert _controls(tree, "R-27") == ["e3"]
+    assert _controls(tree, "Orders") == ["e3"]
+
+
+def test_heading_cannot_select_the_only_button_under_a_different_heading():
+    tree = """- heading "Billing" [level=2]
+- textbox "Address" [ref=e1]
+- heading "Shipping" [level=2]
+- button "Save" [ref=e2]"""
+    assert _controls(tree, "Billing") == []
+    assert _controls(tree, "Shipping") == ["e2"]
+
+
+def test_match_in_a_heading_cannot_hide_an_ambiguous_record():
+    tree = """- listitem [ref=e1]:
+  - heading "R-12" [level=2]
+  - button "Save" [ref=e2]
+- listitem [ref=e3]:
+  - text: R-12
+  - button "Save" [ref=e4]"""
+    assert _controls(tree, "R-12") == ["e2", "e4"]
+
+
 @pytest.mark.parametrize("text, match", [
     ("Case R-120", "R-12"), ("Case 112", "12"), ("Case 120", "12"), ("Case １２３", "１２"),
     ("Case ١٢٣", "١٢"), ("Case 0012", "012"),

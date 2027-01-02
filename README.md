@@ -286,7 +286,7 @@ to capture an application-owned value before another step runs.
 `click "Delete" in "INV-12"` picks the one of many that shares a row, a card or a section with those words.
 Use a visible record identifier on lists that reuse buttons as you scroll.
 Use the complete identifier if it contains digits. `INV-12` won't match
-`INV-120`, and text inside a row or list item cannot select a neighbour's button.
+`INV-120`. Text and headings inside a row, list item or article stay within it.
 With `before=callback`, Hutch checks that the selector still identifies the
 same control and nearby text after review. If the row changed, read the
 current list and request a new decision.
