@@ -598,28 +598,33 @@ def _find_frame(page, name, url):
     return None
 
 
-# The point a click should land on for a selector. A visually hidden control -- a Radix-style role=checkbox
-# keeps an sr-only <input> beside a visible <button role=checkbox> -- resolves to the control a person would
-# click: its <label>, the label that points at it, aria-labelledby, or a visible checkbox/switch/radio/button
-# in its wrapper. Scroll only when necessary and return the centre of the target, for a CDP mouse
-# click that lands without Playwright actionability (which some pages stall for 30s even on visible elements).
+# The target's centre for a CDP mouse click. A hidden input may have a
+# real label or an adjacent visible toggle. Its accessible name alone
+# does not say what clicking the naming element would activate.
 _PROXY_POINT_JS = r"""(e) => {
   const vis = (n) => { if (!n || n.nodeType !== 1) return false;
     const r = n.getBoundingClientRect(); const s = getComputedStyle(n);
     return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
-  const pick = (e) => {
+  const pick = e => {
     if (vis(e)) return e;
-    const role = e.getAttribute('role');
-    if (e.tagName !== 'INPUT' && role !== 'checkbox' && role !== 'switch' && role !== 'radio') return e;
-    if (e.id) { const l = document.querySelector('label[for="' + (window.CSS ? CSS.escape(e.id) : e.id) + '"]');
-      if (vis(l)) return l; }
-    const wrap = e.closest('label'); if (vis(wrap)) return wrap;
-    const lb = e.getAttribute('aria-labelledby');
-    if (lb) for (const id of lb.split(/\s+/)) { const n = document.getElementById(id); if (vis(n)) return n; }
-    const scope = e.parentElement || e;
-    const proxy = scope.querySelector('[role="checkbox"],[role="switch"],[role="radio"],button');
-    if (vis(proxy)) return proxy;
-    return e;
+    const label = [...(e.labels || [])].find(n => n.control === e && vis(n));
+    if (label) return label;
+    // A Radix-style control pairs its hidden form input with a visible
+    // button in the same wrapper. Never guess between multiple controls.
+    if (e.tagName !== 'INPUT' || e.getAttribute('aria-hidden') !== 'true' ||
+        !['checkbox', 'radio'].includes(e.type) || !e.parentElement) return e;
+    const siblings = [...e.parentElement.children].filter(n => n !== e &&
+      n.matches('button,input,[role=checkbox],[role=switch],[role=radio]') && vis(n));
+    const [toggle] = siblings;
+    if (siblings.length !== 1 || (toggle !== e.previousElementSibling && toggle !== e.nextElementSibling) ||
+        (toggle.form ?? null) !== e.form || (toggle.form && toggle.type === 'submit') ||
+        !['true','false','mixed'].includes(toggle.getAttribute('aria-checked'))) return e;
+    for (const name of ['aria-label', 'aria-labelledby']) {
+      if (e.hasAttribute(name) && e.getAttribute(name) !== toggle.getAttribute(name)) return e;
+    }
+    const role = toggle.getAttribute('role');
+    const same = role === e.type || (role === 'switch' && e.type === 'checkbox');
+    return same ? toggle : e;
   };
   const t = pick(e);
   const centre = () => {
@@ -638,10 +643,23 @@ _PROXY_POINT_JS = r"""(e) => {
     x = cx; y = cy;
     top = document.elementFromPoint(x, y);
   }
-  const hit = !!top && (t === top || t.contains(top));
+  let hit = !!top && (t === top || t.contains(top));
   const s = getComputedStyle(e), b = e.getBoundingClientRect();
   const clickable = b.width >= 4 && b.height >= 4 && s.visibility !== 'hidden' && s.display !== 'none'
     && parseFloat(s.opacity || '1') > 0.05 && s.pointerEvents !== 'none';
+  if (!clickable) {
+    const at = root === document ? top : root.elementFromPoint?.(x, y);
+    hit = !!at && t.contains(at) && vis(t) && !e.matches(':disabled,[aria-disabled=true]') &&
+      !t.matches(':disabled,[aria-disabled=true]');
+    // A label may itself contain a different action. Check the actual
+    // recipient and every shadow boundary before sending raw coordinates.
+    const action = at?.closest('a[href],button,input,select,textarea,summary,[role=button],[role=link],' +
+      '[role=menuitem],[role=checkbox],[role=switch],[role=radio]');
+    if (action && action !== t && action !== e && t.contains(action)) hit = false;
+    for (let r = root; hit && r.host; r = r.host.getRootNode()) {
+      hit = r.host.getRootNode().elementFromPoint(x, y) === r.host;
+    }
+  }
   return {x, y, hit, clickable, scrolled};
 }"""
 
@@ -3370,10 +3388,7 @@ class Session:
         except _driver.ERRORS:
             spot = {"clickable": True, "hit": False}  # a missing or odd target: the normal click path reports it
         if not spot["clickable"]:
-            # a visually hidden form control (a Radix role=checkbox's sr-only input) does nothing when
-            # clicked; click the visible control it stands for instead (a single dispatch)
-            await self._reaches(page, spot)
-            await page.mouse.click(spot["x"], spot["y"])
+            await self._click_proxy(page, ref, spot)
         else:
             await self._coord_click(page, ref, loc, spot)
 
@@ -3429,12 +3444,11 @@ class Session:
         finally:
             await _quietly(handle.dispose(), None)
 
-    async def _click_proxy(self, page, ref):
-        """Click ``ref`` over CDP: the target point comes from evaluate (which also resolves a hidden control
-        to its visible proxy, see _PROXY_POINT_JS) and the click is a page.mouse click, so it lands without
-        Playwright actionability -- which some pages stall for 30s even on visible elements."""
-        pt = await self._click_point(page, ref)
-        await self._reaches(page, pt)
+    async def _click_proxy(self, page, ref, spot=None):
+        """Click a hidden control through a verified visible recipient."""
+        pt = spot or await self._click_point(page, ref)
+        if not pt["hit"] or not await self._reaches(page, pt):
+            raise NotReady("cannot confirm where this click would land. Look again and choose the visible control.")
         await page.mouse.click(pt["x"], pt["y"])
 
     async def _click_point(self, page, ref):
@@ -3476,8 +3490,8 @@ class Session:
                 await page.mouse.move(pt["x"] + near, pt["y"] + near)
                 if await frame.evaluate(_MOVE_SEEN_JS, 120):
                     return True
-        except _driver.ERRORS:  # the frame is gone or busy: the click says what is wrong
-            return True
+        except _driver.ERRORS:  # a missing frame cannot confirm raw coordinates
+            return False
         return False
 
     async def _coord_click(self, page, ref, loc, pt):

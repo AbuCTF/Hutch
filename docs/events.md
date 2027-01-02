@@ -497,6 +497,17 @@ even without a review callback. If the control changed, inspect the new
 list. The report is `uncertain` because scrolling itself can run page code.
 This check cannot prevent changes triggered by the pointer event itself.
 
+For a hidden form input, prefer to address the visible control directly.
+Hutch can use a visible HTML label bound to that input. It also recognizes
+the single adjacent checkbox, switch or radio that some widgets pair with
+an `aria-hidden` form input. The toggle needs a compatible role, checked
+state, form owner and any explicit ARIA naming on the input. An unrelated
+button or a node named by `aria-labelledby` alone cannot receive the click.
+If a hidden target's click point is covered, hits a different control or
+cannot be confirmed in its frame, `Session.click` raises `NotReady` and
+a batch stops. Use `look` and name the visible control. Reconcile the
+outcome before retrying a write.
+
 On a failed approval recheck, inspect the current record and request a
 fresh decision. The report remains conservative (`uncertain`, `step_error`).
 A bare ref cannot express record identity. For consequential writes,
