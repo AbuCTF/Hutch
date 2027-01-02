@@ -601,7 +601,7 @@ def _find_frame(page, name, url):
 # The point a click should land on for a selector. A visually hidden control -- a Radix-style role=checkbox
 # keeps an sr-only <input> beside a visible <button role=checkbox> -- resolves to the control a person would
 # click: its <label>, the label that points at it, aria-labelledby, or a visible checkbox/switch/radio/button
-# in its wrapper. The target is scrolled into view and its viewport-centre point returned, for a CDP mouse
+# in its wrapper. Scroll only when necessary and return the centre of the target, for a CDP mouse
 # click that lands without Playwright actionability (which some pages stall for 30s even on visible elements).
 _PROXY_POINT_JS = r"""(e) => {
   const vis = (n) => { if (!n || n.nodeType !== 1) return false;
@@ -622,15 +622,27 @@ _PROXY_POINT_JS = r"""(e) => {
     return e;
   };
   const t = pick(e);
-  t.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
-  const r = t.getBoundingClientRect();
-  const x = r.left + r.width / 2, y = r.top + r.height / 2;
-  const top = document.elementFromPoint(x, y);
+  const centre = () => {
+    const r = t.getBoundingClientRect();
+    return [r.left + r.width / 2, r.top + r.height / 2];
+  };
+  let [x, y] = centre(), scrolled = false;
+  let top = document.elementFromPoint(x, y);
+  const root = t.getRootNode();
+  const local = root === document ? top : root.elementFromPoint?.(x, y);
+  // Centring a reachable button can recycle its entire row.
+  if (!local || !(local === t || t.contains(local))) {
+    t.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+    const [cx, cy] = centre();
+    scrolled = cx !== x || cy !== y;
+    x = cx; y = cy;
+    top = document.elementFromPoint(x, y);
+  }
   const hit = !!top && (t === top || t.contains(top));
   const s = getComputedStyle(e), b = e.getBoundingClientRect();
   const clickable = b.width >= 4 && b.height >= 4 && s.visibility !== 'hidden' && s.display !== 'none'
     && parseFloat(s.opacity || '1') > 0.05 && s.pointerEvents !== 'none';
-  return {x: x, y: y, hit: hit, clickable: clickable};
+  return {x, y, hit, clickable, scrolled};
 }"""
 
 # A point inside a frame, as the document around the frame sees it: past the border and padding, and scaled as the
@@ -640,12 +652,14 @@ _FRAME_POINT_JS = r"""(f, [x, y]) => {
     const kx = f.offsetWidth ? r.width / f.offsetWidth : 1, ky = f.offsetHeight ? r.height / f.offsetHeight : 1;
     return [r.left + (f.clientLeft + parseFloat(s.paddingLeft) + x) * kx,
             r.top + (f.clientTop + parseFloat(s.paddingTop) + y) * ky]; };
-  let [px, py] = at();
+  let [px, py] = at(), scrolled = false;
   if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) {
     scrollBy({left: px - innerWidth / 2, top: py - innerHeight / 2, behavior: 'instant'});
+    const oldX = px, oldY = py;
     [px, py] = at();
+    scrolled = px !== oldX || py !== oldY;
   }
-  return {x: px, y: py, hit: f.getRootNode().elementFromPoint(px, py) === f};
+  return {x: px, y: py, hit: f.getRootNode().elementFromPoint(px, py) === f, scrolled};
 }"""
 
 # Whether the mouse arrives in a frame: armed before the move, asked after it, in a world the page has no part in.
@@ -3444,7 +3458,8 @@ class Session:
                 around = await owner.evaluate(_FRAME_POINT_JS, [pt["x"], pt["y"]])
             finally:
                 await _quietly(owner.dispose(), None)
-            pt = {**pt, "x": around["x"], "y": around["y"], "hit": pt["hit"] and around["hit"]}
+            pt = {**pt, "x": around["x"], "y": around["y"], "hit": pt["hit"] and around["hit"],
+                  "scrolled": pt["scrolled"] or around["scrolled"]}
             frame = frame.parent_frame
         return pt
 

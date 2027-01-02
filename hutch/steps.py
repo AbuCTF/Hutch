@@ -532,7 +532,7 @@ class Run:
         self._followed_tab = session._followed_tab
         self._typed = []
         self._used = []       # snapshots in which this step found its elements
-        self._named_targets = {}  # ref -> selector and nearby text for this step's approval
+        self._named_targets = {}  # ref -> selector and nearby text for this step's rechecks
 
     # --- the page ---
 
@@ -610,8 +610,7 @@ class Run:
                     raise StepError(f"none of the {len(alike)} elements that match {reader.describe(alike[0]).split(' ', 1)[1]} "
                                     f"is with {_quote(target.beside)}, or it is with more than one of them")
             if len(found) == 1:
-                if self.before is not None:
-                    self._named_targets[found[0].ref] = (target, labels.get(found[0].ref))
+                self._named_targets[found[0].ref] = (target, labels.get(found[0].ref))
                 return found[0]
             if len(found) > 1:
                 shown = "\n".join("  " + reader.describe(n) for n in found[:8])
@@ -967,29 +966,46 @@ class Run:
 
     async def _press_it(self, step, tab, node):
         """Clicks an element that lies free, once ``before`` agreed to just that."""
-        spot = await self._uncovered(tab, node.ref)
+        spot = await self._uncovered(tab, node)
         if self.before is not None:
             await self.ask(step, node, does="click")
-            spot = await self._uncovered(tab, node.ref)
+            spot = await self._uncovered(tab, node)
             inside = await self.s._on(tab, self.s._at(node.ref), _INSIDE_JS)
             if inside:
                 raise StepError(f"a click on it would press {json.dumps(inside, ensure_ascii=False)} inside it; name that instead")
         self.s._expire_file_chooser(tab)
         await self.s._click(tab, node.ref, spot)
 
-    async def _uncovered(self, tab, ref):
+    async def _uncovered(self, tab, node):
         """Waits a moment for what lies over an element to pass, then says what it is. Returns where to click."""
         deadline = self.now() + 1.5
+        ref, generation = node.ref, self.s._dom_generation.get(tab)
+        checked = node.role != "element"  # a bare ref has no promised name
         while True:
             spot = await self.s._click_point(tab, self.s._at(ref))
-            if spot["hit"] or not spot["clickable"]:
+            if checked and spot.get("scrolled"):
+                if self.now() >= deadline:
+                    raise StepError("the control kept moving while scrolling. Look again before clicking.")
+                await self._stir(0.15)
+            elif spot["hit"] or not spot["clickable"]:
                 return spot
-            cover = await self.s._on(tab, self.s._at(ref), _COVER_JS)
-            if not cover:
-                return spot
-            if self.now() > deadline:
-                raise StepError(f"it is covered by {cover}")
-            await asyncio.sleep(0.15)
+            else:
+                cover = await self.s._on(tab, self.s._at(ref), _COVER_JS)
+                if not cover:
+                    return spot
+                if self.now() > deadline:
+                    raise StepError(f"it is covered by {cover}")
+                await asyncio.sleep(0.15)
+            if checked:
+                # Scrolling or waiting for a cover can recycle the row while
+                # preserving the button. Re-check before getting its new point.
+                self.s._require_active()
+                if tab is not self.s._shown_page() or generation is not self.s._dom_generation.get(tab):
+                    raise _TargetChanged("the page changed before the click. Look again.")
+                again = await self._again(node)
+                if again is None or (again.role, again.name) != (node.role, node.name):
+                    during = "scrolling" if spot.get("scrolled") else "waiting for the cover to clear"
+                    raise StepError(f"the control or record changed while {during}. Look again before clicking.")
 
     async def _doubleclick(self, step):
         ref = await self._ref(step, "click")

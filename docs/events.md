@@ -465,6 +465,14 @@ the row alone is fine. Reusing its button for a new record stops the
 action when the matching label changes. The comparison adds no page
 text to the callback or step report.
 
+Hutch leaves the scroll position alone when the button's centre is already
+reachable. If a named `click` has to scroll the button into view or wait
+for an overlay to clear, it checks the control again before clicking.
+This applies to a name, a ref with an expected name and an `in` qualifier,
+even without a review callback. If the control changed, inspect the new
+list. The report is `uncertain` because scrolling itself can run page code.
+This check cannot prevent changes triggered by the pointer event itself.
+
 On a failed approval recheck, inspect the current record and request a
 fresh decision. The report remains conservative (`uncertain`, `step_error`).
 A bare ref cannot express record identity. For consequential writes,
