@@ -136,7 +136,6 @@ _DOCUMENT_JS = f"(e, given) => ({_NAME_JS})(given)"
 
 _ANNOTATE_JS = """items => {
   const root = document.createElement("div");
-  root.id = "__hutch_annotations";
   root.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647";
   const colors = ["#e5484d", "#3e63dd", "#30a46c", "#f76b15", "#8e4ec6", "#0090ff", "#d6409f"];
   items.forEach((b, i) => {
@@ -150,7 +149,7 @@ _ANNOTATE_JS = """items => {
       "color:#fff;font:bold 11px/14px monospace;padding:0 3px;border-radius:2px";
     root.append(box, tag);
   });
-  document.documentElement.append(root);
+  return root;
 }"""
 
 
@@ -4005,11 +4004,14 @@ class Session:
     async def _shoot(self, page, kwargs, mask_secrets):
         if not mask_secrets:
             return await page.screenshot(**kwargs)
-        await self._mask_secrets(page)
         try:
+            await self._mask_secrets(page)
             return await page.screenshot(**kwargs)
         finally:
-            await self._unmask_secrets(page)
+            # A cancellation can arrive after only some frames were masked.
+            cleanup = asyncio.create_task(self._unmask_secrets(page))
+            await drain(cleanup)
+            cleanup.result()
 
     async def screenshot(self, *, full_page=False, path=None, mask_secrets=True):
         kwargs = {"full_page": full_page, "scale": "css"}  # a place in the picture is that place for a click, on any screen
@@ -4241,15 +4243,20 @@ class Session:
         size = await page.evaluate("[innerWidth, innerHeight]")
         items = [b for b in _snapshot.boxes(snap)
                  if b["x"] < size[0] and b["y"] < size[1] and b["x"] + b["w"] > 0 and b["y"] + b["h"] > 0]
-        await page.evaluate(_ANNOTATE_JS, items)
-        if mask_secrets:
-            await self._mask_secrets(page)
+        # Acquire the detached node first. A cancelled append can still reach
+        # the renderer, and an ID lookup could remove a page-owned replacement.
+        overlay = await page.evaluate_handle(_ANNOTATE_JS, items)
         try:
-            image = await page.screenshot(path=path, scale="css")
+            await overlay.evaluate("root => document.documentElement.append(root)")
+            image = await self._shoot(page, {"path": path, "scale": "css"}, mask_secrets)
         finally:
-            if mask_secrets:
-                await self._unmask_secrets(page)
-            await page.evaluate("document.getElementById('__hutch_annotations')?.remove()")
+            try:
+                remove = asyncio.create_task(asyncio.wait_for(overlay.evaluate("root => root.remove()"),
+                                                              _FRAME_EVAL_TIMEOUT))
+                await drain(remove)
+            finally:
+                await self._release_wait_result(overlay)
+        remove.result()
         legend = "\n".join(f'{b["ref"]} {b["role"]} "{b["name"]}"'.replace(' ""', "") for b in items)
         return image, legend
 

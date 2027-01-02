@@ -890,6 +890,12 @@ from the accessibility snapshot. Frame borders, transforms and layout
 changes between observation and capture can still shift the labels.
 Use a fresh element ref for an action.
 
+Hutch removes the exact overlay it attached, even if the page has its
+own element called `__hutch_annotations`. A cancelled capture waits for
+cleanup of the overlay and any partially applied field masks. A closed
+or unresponsive renderer can prevent cleanup. Check the page before
+continuing if capture failed.
+
 `Session.screenshot()` captures only the selected drivable tab. If no tab is
 available it raises the detached-page error. If capture loses its target,
 the driver error propagates and Hutch does not retry on a replacement or
