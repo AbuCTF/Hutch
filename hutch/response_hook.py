@@ -119,16 +119,23 @@ class ResponseHook:
     def accepts(self, response):
         return _resource_type(response) in _RESOURCE_TYPES
 
+    def prepare_body(self):
+        """Decline and count an eligible response before a costly body read."""
+        if not self._accepting:
+            return False
+        if self._queue.full():
+            self.dropped += 1
+            return False
+        return True
+
     def observe(self, response, body=_MISSING):
         if not self._accepting or not self.accepts(response):
             return False
         value = _body(response) if body is _MISSING else body
-        if callable(value) or value is None:
+        if callable(value) or not isinstance(value, (bytes, str)) or not self.prepare_body():
             return False
         if isinstance(value, bytes):
             value = value.decode("utf-8", errors="replace")
-        if not isinstance(value, str):
-            return False
         value, _ = _utf8_prefix(value, BODY_MAX)
         status = getattr(response, "status", None)
         status = int(status) if status is not None else None
@@ -136,12 +143,11 @@ class ResponseHook:
             self._queue.put_nowait((value, status))
         except asyncio.QueueFull:
             self.dropped += 1
-            self._log_once("enqueue-drop", "response hook enqueue-drop: dropped=%d", self.dropped)
             return False
         return True
 
     async def observe_response(self, response):
-        if not self._accepting or not self.accepts(response):
+        if not self._accepting or not self.accepts(response) or not self.prepare_body():
             return False
         body = response.body()
         if asyncio.iscoroutine(body):
@@ -174,15 +180,19 @@ class ResponseHook:
             while True:
                 body, status = await self._queue.get()
                 try:
-                    await self._post(client, body, status)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    self._log_once(
-                        "worker-exception",
-                        "response hook worker-exception: %s",
-                        type(exc).__name__,
-                    )
+                    try:
+                        await self._post(client, body, status)
+                    except Exception as exc:
+                        self._log_once(
+                            "worker-exception",
+                            "response hook worker-exception: %s",
+                            type(exc).__name__,
+                        )
+                    if self.dropped and "enqueue-drop" not in self._logged:
+                        self._logged.add("enqueue-drop")
+                        await asyncio.to_thread(
+                            self._logger.warning, "response hook enqueue-drop: dropped=%d", self.dropped,
+                        )
                 finally:
                     self._queue.task_done()
 

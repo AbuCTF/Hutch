@@ -162,3 +162,97 @@ async def test_missing_token_disables_cleanly(tmp_path, caplog):
 
     assert server.calls == []
     assert sum("token-missing" in record.message for record in caplog.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_full_hook_counts_drops_without_reading_or_copying(tmp_path):
+    class Text(str):
+        def encode(self, *args, **kwargs):
+            pytest.fail("encoded a body for a full queue")
+
+    class Data(bytes):
+        def decode(self, *args, **kwargs):
+            pytest.fail("decoded a body for a full queue")
+
+    class Pending:
+        resource_type = "fetch"
+
+        async def body(self):
+            pytest.fail("read a body for a full queue")
+
+    async with StubServer() as server:
+        hook = ResponseHook("program-1", server.url, token_file(tmp_path), queue_size=1)
+        hook.start()
+        try:
+            assert hook.observe(FakeResponse("xhr", "one"))
+            assert not hook.observe(FakeResponse("fetch", Text("two")))
+            assert not hook.observe(FakeResponse("xhr", Data(b"three")))
+            assert not await hook.observe_response(Pending())
+            assert not hook.observe(FakeResponse("image", "ignored"))
+            assert hook.dropped == 3
+        finally:
+            await hook.stop(drain_timeout=2)
+    assert [call["json"]["body"] for call in server.calls] == ["one"]
+
+
+@pytest.mark.asyncio
+async def test_drop_warning_is_coalesced_outside_the_producer(tmp_path):
+    calls = []
+    producing = True
+
+    class Logger:
+        def warning(self, message, *args):
+            calls.append((producing, message % args))
+
+    async with StubServer() as server:
+        hook = ResponseHook("program-1", server.url, token_file(tmp_path), queue_size=1, logger=Logger())
+        hook.start()
+        try:
+            assert hook.observe(FakeResponse("xhr", "one"))
+            for _ in range(1000):
+                assert not hook.observe(FakeResponse("xhr", "private text"))
+            assert hook.dropped == 1000
+            assert not calls
+        finally:
+            producing = False
+            await hook.stop(drain_timeout=2)
+    assert len(calls) == 1 and not calls[0][0]
+    assert "enqueue-drop" in calls[0][1] and "private text" not in calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_capacity_can_change_while_reading_the_response(tmp_path):
+    async with StubServer() as server:
+        hook = ResponseHook("program-1", server.url, token_file(tmp_path), queue_size=1)
+
+        class Response:
+            resource_type = "fetch"
+
+            async def body(self):
+                assert hook.observe(FakeResponse("xhr", "first"))
+                return "later"
+
+        assert hook.start()
+        try:
+            assert not await hook.observe_response(Response())
+            assert hook.dropped == 1
+        finally:
+            await hook.stop(drain_timeout=2)
+    assert [call["json"]["body"] for call in server.calls] == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_failed_post_still_reports_overflow_once(tmp_path, caplog):
+    async def failed(*args):
+        raise OSError("fixture unavailable")
+
+    hook = ResponseHook("program-1", "http://127.0.0.1:1/unused", token_file(tmp_path), queue_size=1)
+    hook._post = failed
+    assert hook.start()
+    try:
+        assert hook.observe(FakeResponse("document", "first"))
+        assert not hook.observe(FakeResponse("document", "second"))
+    finally:
+        await hook.stop(drain_timeout=2)
+    assert sum("enqueue-drop" in record.message for record in caplog.records) == 1
+    assert sum("worker-exception" in record.message for record in caplog.records) == 1

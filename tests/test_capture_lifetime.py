@@ -110,3 +110,33 @@ async def test_clear_during_response_does_not_publish_old_capture(stage):
     await ctx._on_finished(current)
     assert delivered == ctx.network.all() and len(delivered) == 1
     observer.observe.assert_called_once_with(delivered[0], "document")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget", [0, 8192])
+async def test_full_observer_does_not_request_extra_bodies(tmp_path, budget):
+    from hutch.response_hook import ResponseHook
+
+    # Fill the queue synchronously, before the worker takes its first item.
+    path = tmp_path / "marker"
+    path.write_text("fixture")
+    observer = ResponseHook("local", "http://127.0.0.1:1/unused", str(path), queue_size=1)
+    observer._post = AsyncMock()
+    ctx = Context(body_budget=budget)
+    ctx.set_response_observer(observer)
+    assert observer.start()
+    try:
+        request, response = _exchange()
+        assert observer.observe(response, "accepted")
+        ctx._on_request(request)
+        await ctx._on_response(response)
+        assert observer.dropped == 1
+        if budget:
+            response.body.assert_awaited_once()
+            assert ctx._answered[request].response_body == "document"
+        else:
+            response.body.assert_not_awaited()
+            assert ctx._answered[request].response_body is None
+    finally:
+        await observer.stop(drain_timeout=2)
+    observer._post.assert_awaited_once()

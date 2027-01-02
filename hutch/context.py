@@ -375,6 +375,10 @@ class Context:
             declared = int(response.headers.get("content-length", 0))
             observer = self._response_observer
             observe = observer is not None and observer.accepts(entry)
+            if observe:
+                prepare = getattr(observer, "prepare_body", None)
+                if callable(prepare):
+                    observe = prepare()
             if observe or (self._capture_bodies() and declared <= cap):
                 try:
                     raw = await response.body()

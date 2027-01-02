@@ -233,6 +233,14 @@ its final timing arrives. An explicit response observer can still
 request the body. Treat captured data as private and keep application
 receipts separately.
 
+The opt-in response hook has a separate bounded queue. When it fills,
+Hutch counts each dropped response and skips any body read needed only
+by the hook. Normal capture still follows its own budget. Capacity is
+checked again after an asynchronous read. The worker reports overflow
+once, after a delivery attempt, so the producer never waits for the
+warning to be written. A forced exit can precede that warning. Delivery
+is best effort. Do not use the hook to confirm writes.
+
 ## Waiting for one network event
 
 `wait_for_request(url_glob, timeout=30000)` and
