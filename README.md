@@ -284,6 +284,10 @@ Python callers can [pause at copy and cut shortcuts](docs/events.md#copy-and-cut
 to capture an application-owned value before another step runs.
 
 `click "Delete" in "INV-12"` picks the one of many that shares a row, a card or a section with those words.
+Use a visible record identifier on lists that reuse buttons as you scroll.
+With `before=callback`, Hutch checks that the selector still identifies the
+same control and nearby text after review. If the row changed, read the
+current list and request a new decision.
 
 `news` shows only what is new on a page since the last `news`, also when that was yesterday or another program. `read
 [...document.links].map(a => a.href)` answers with what the JavaScript gives, and Chrome's own engine stops it at the

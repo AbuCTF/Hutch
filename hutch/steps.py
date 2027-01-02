@@ -529,6 +529,7 @@ class Run:
         self._followed_tab = session._followed_tab
         self._typed = []
         self._used = []       # snapshots in which this step found its elements
+        self._named_targets = {}  # ref -> selector and nearby text for this step's approval
 
     # --- the page ---
 
@@ -598,12 +599,16 @@ class Run:
                     return reader.Node("element", "", target.ref)
                 raise StepError(f"{target.ref} is no longer on the page")
             found = reader.match(page, target.name, target.role)
+            labels = {}
             if target.beside and found:
-                alike, found = found, reader.beside(self._raw[2], page, found, target.beside)
+                alike = found
+                found, labels = reader.beside_labels(self._raw[2], page, alike, target.beside)
                 if not found and self.now() >= deadline:
                     raise StepError(f"none of the {len(alike)} elements that match {reader.describe(alike[0]).split(' ', 1)[1]} "
                                     f"is with {_quote(target.beside)}, or it is with more than one of them")
             if len(found) == 1:
+                if self.before is not None:
+                    self._named_targets[found[0].ref] = (target, labels.get(found[0].ref))
                 return found[0]
             if len(found) > 1:
                 shown = "\n".join("  " + reader.describe(n) for n in found[:8])
@@ -641,11 +646,11 @@ class Run:
     @staticmethod
     def _candidates(target, page, raw):
         if target.ref:
-            return [n for n in reader.controls(page) if n.ref == target.ref]
+            return [n for n in reader.controls(page) if n.ref == target.ref], {}
         matches = reader.match(page, target.name, target.role)
         if target.beside and matches:
-            matches = reader.beside(raw, page, matches, target.beside)
-        return matches
+            return reader.beside_labels(raw, page, matches, target.beside)
+        return matches, {}
 
     async def _after_edit(self, step, tab):
         """An input handler can relabel, replace or duplicate a later control."""
@@ -665,15 +670,17 @@ class Run:
         for target in (step.target, step.to):
             if target is None:
                 continue
-            new = self._candidates(target, current, self._raw[2])
+            new, labels = self._candidates(target, current, self._raw[2])
             for view in views:
-                old = self._candidates(target, *view)
+                old, prior = self._candidates(target, *view)
                 if len(old) != 1:
                     continue
-                if len(new) != 1 or (old[0].ref, old[0].role, old[0].name) != (new[0].ref, new[0].role, new[0].name):
+                if (len(new) != 1 or labels != prior
+                        or (old[0].ref, old[0].role, old[0].name) != (new[0].ref, new[0].role, new[0].name)):
                     raise _ElementChanged
 
     async def step(self, step, last):
+        self._named_targets.clear()
         tab = self._batch_page(allow_popup=True)
         # A tab number can change meaning even while the current tab stays put.
         selection = self._tab_choice(step, tab) if step.verb == "tab" and step.args else None
@@ -813,6 +820,13 @@ class Run:
     async def _again(self, node):
         """The same element in a fresh look at the page. Chrome's tree gives a renamed element a new ref."""
         page = await self.page(fresh=True)
+        if node.ref in self._named_targets:
+            # A virtualized row can reuse the exact button for a different record.
+            target, label = self._named_targets[node.ref]
+            matches, labels = self._candidates(target, page, self._raw[2])
+            if len(matches) != 1 or matches[0].ref != node.ref or labels.get(node.ref) != label:
+                return None
+            return matches[0]
         found = next((n for n in reader.controls(page) if n.ref == node.ref), None)
         if found is None and node.role == "element" and not await self.s.missing_refs([node.ref]):
             return node

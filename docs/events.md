@@ -446,6 +446,21 @@ review the destination and start a new batch. This check cannot detect
 changes confined to application code, such as a new click handler behind
 an identical button.
 
+For a virtualized list, prefer `click "Save" in "R-12"` when the identifier
+is visible. With `before=callback`, Hutch checks a name-based selector
+against the fresh tree after approval. The match must still be unique
+and have the original ref. For an `in` qualifier, Hutch also compares
+the actual matching label, including the rest of a partially matched
+label. This comparison also applies across edits in a batch. Reordering
+the row alone is fine. Reusing its button for a new record stops the
+action when the matching label changes. The comparison adds no page
+text to the callback or step report.
+
+On a failed approval recheck, inspect the current record and request a
+fresh decision. The report remains conservative (`uncertain`, `step_error`).
+A bare ref cannot express record identity. For consequential writes,
+validate the record and revision in the application too.
+
 With `before=callback`, Hutch checks the native submit button and effective
 form action, method, encoding, target and validation setting around the
 approval. This includes the default submitter for Enter and button-specific

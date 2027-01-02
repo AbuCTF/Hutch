@@ -421,21 +421,28 @@ def match(page, name, role=None):
 def beside(snapshot, page, nodes, text):
     """Those of ``nodes`` that ``text`` is next to: in a row, a card or a section with it that holds no other of them,
     or under a heading with it."""
+    return beside_labels(snapshot, page, nodes, text)[0]
+
+
+def beside_labels(snapshot, page, nodes, text):
+    """Return the matches and the actual nearby text that identified each ref."""
     refs, wanted = {n.ref for n in nodes}, " ".join(text.split()).casefold()
     root = tree(snapshot)
     for same in (lambda t: t == wanted, lambda t: re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", t), lambda t: wanted in t):
-        found = set()
+        found = {}
 
         def walk(node):
             if node.ref in refs:
-                return False, {node.ref}
-            told = any(same(" ".join(t.split()).casefold()) for t in (node.name, node.text) if t)
+                return None, {node.ref}
+            labels = (" ".join(t.split()) for t in (node.name, node.text) if t)
+            told = next((t for t in labels if same(t.casefold())), None)
             inside = set()
             for kid in node.kids:
                 kid_told, kid_inside = walk(kid)
                 told, inside = told or kid_told, inside | kid_inside
             if told and len(inside) == 1:
-                found.update(inside)
+                # The innermost match is more specific than a section summary.
+                found.setdefault(next(iter(inside)), told)
             return told, inside
 
         walk(root)
@@ -443,12 +450,12 @@ def beside(snapshot, page, nodes, text):
             under = None
             for line in page:
                 if line.role == "heading":
-                    under = line
-                if under and same(" ".join(under.text.strip("# ").split()).casefold()):
-                    found |= {n.ref for n in line.refs if n.ref in refs}
+                    under = " ".join(line.text.strip("# ").split())
+                if under and same(under.casefold()):
+                    found.update((n.ref, under) for n in line.refs if n.ref in refs)
         if found:
-            return [n for n in nodes if n.ref in found]
-    return []
+            return [n for n in nodes if n.ref in found], found
+    return [], {}
 
 
 def named(snapshot, ref):
