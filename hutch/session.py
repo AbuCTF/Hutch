@@ -4009,19 +4009,24 @@ class Session:
         if lock is None:
             lock = self._capture_locks[page] = asyncio.Lock()
         generation, url = self._dom_generation.get(page), page.url
-        async with lock:
+
+        def check():
             if (self._active_page() is not page or page.url != url
                     or self._dom_generation.get(page) is not generation):
-                raise NotReady("Screenshot target changed while waiting. Select the intended tab and check the page.")
-            if annotate:
-                return await self._annotated_capture(page, kwargs, mask_secrets)
-            return await self._capture_image(page, kwargs, mask_secrets)
+                raise NotReady("Screenshot target changed before capture. Select the intended tab and check the page.")
 
-    async def _capture_image(self, page, kwargs, mask_secrets):
+        async with lock:
+            check()
+            if annotate:
+                return await self._annotated_capture(page, kwargs, mask_secrets, check)
+            return await self._capture_image(page, kwargs, mask_secrets, check)
+
+    async def _capture_image(self, page, kwargs, mask_secrets, check):
         if not mask_secrets:
             return await page.screenshot(**kwargs)
         try:
             await self._mask_secrets(page)
+            check()
             return await page.screenshot(**kwargs)
         finally:
             # A cancellation can arrive after only some frames were masked.
@@ -4257,17 +4262,21 @@ class Session:
         page = self._require_page()
         return await self._shoot(page, {"path": path, "scale": "css"}, mask_secrets, annotate=True)
 
-    async def _annotated_capture(self, page, kwargs, mask_secrets):
+    async def _annotated_capture(self, page, kwargs, mask_secrets, check):
         snap = await self._aria(page, boxes=True)
+        check()
         size = await page.evaluate("[innerWidth, innerHeight]")
+        check()
         items = [b for b in _snapshot.boxes(snap)
                  if b["x"] < size[0] and b["y"] < size[1] and b["x"] + b["w"] > 0 and b["y"] + b["h"] > 0]
         # Acquire the detached node first. A cancelled append can still reach
         # the renderer, and an ID lookup could remove a page-owned replacement.
         overlay = await page.evaluate_handle(_ANNOTATE_JS, items)
         try:
+            check()
             await overlay.evaluate("root => document.documentElement.append(root)")
-            image = await self._capture_image(page, kwargs, mask_secrets)
+            check()
+            image = await self._capture_image(page, kwargs, mask_secrets, check)
         finally:
             try:
                 remove = asyncio.create_task(asyncio.wait_for(overlay.evaluate("root => root.remove()"),

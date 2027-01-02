@@ -22,6 +22,67 @@ def fixture(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["viewport", "append", "mask", "focus"])
+async def test_changed_target_during_capture_preparation_never_dispatches(tmp_path, stage):
+    s, page = fixture(tmp_path)
+    overlay = page.evaluate_handle.return_value
+    page.screenshot = AsyncMock(return_value=b"unexpected")
+
+    def change(*args):
+        if stage == "focus":
+            s._active_page.return_value = Mock()
+        else:
+            s._dom_generation[page] = object()
+        return [800, 600]
+
+    if stage == "viewport":
+        page.evaluate.side_effect = change
+    elif stage == "append":
+        overlay.evaluate.side_effect = lambda script: change() if "append" in script else None
+    else:
+        s._mask_secrets.side_effect = change
+    with pytest.raises(NotReady, match="changed"):
+        if stage == "mask":
+            await s.screenshot()
+        else:
+            await s.annotated_screenshot(mask_secrets=stage != "append")
+    page.screenshot.assert_not_awaited()
+    if stage == "viewport":
+        page.evaluate_handle.assert_not_awaited()
+    if stage in ("append", "focus"):
+        overlay.dispose.assert_awaited_once()
+    if stage in ("mask", "focus"):
+        s._unmask_secrets.assert_awaited_once_with(page)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver", ["playwright", "patchright"])
+async def test_annotation_cannot_follow_navigation_between_tree_and_image(tmp_path, driver, monkeypatch):
+    async with Pool(base_dir=str(tmp_path)) as pool:
+        s = await pool.create("navigation", headless=True, private=True, driver=driver)
+        page = s._require_page()
+        await page.goto("data:text/html,<button>First</button>")
+        read = s._aria
+        path = tmp_path / "existing.png"
+        path.write_bytes(b"original")
+
+        async def navigate(tab, **kwargs):
+            tree = await read(tab, **kwargs)
+            await tab.goto("data:text/html,<button>Next</button>")
+            return tree
+
+        with monkeypatch.context() as patch:
+            patch.setattr(s, "_aria", navigate)
+            with pytest.raises(NotReady, match="changed"):
+                await s.annotated_screenshot(path=path)
+        assert path.read_bytes() == b"original"
+        assert await page.locator("html > div").count() == 0
+        image, legend = await s.annotated_screenshot(path=path)
+        assert path.read_bytes() == image
+        assert "Next" in legend and "First" not in legend
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("annotated_first", [True, False])
 async def test_capture_waits_through_unmask_and_releases_on_cancel(tmp_path, annotated_first):
     s, page = fixture(tmp_path)
