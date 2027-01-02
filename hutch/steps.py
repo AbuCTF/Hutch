@@ -37,7 +37,7 @@ type TARGET "text" [enter] (replaces the text; dates as 2027-03-01)
 replace TARGET "old words" "new words" (changes only that part)
 select TARGET "option" | check TARGET | uncheck TARGET
 press Enter | press TARGET Control+a (a key has no quotes)
-scroll [up] [2] | scroll until "text"
+scroll [up] [2] | scroll [up] [TARGET] until "text"
 drag TARGET to TARGET | upload TARGET "/path"
 wait "text" [seconds] | wait gone "text"
 dialog accept ["text"] (before the step that opens it; confirm and prompt are dismissed otherwise)
@@ -58,6 +58,31 @@ _VERBS = frozenset({"open", "back", "forward", "reload", "look", "find", "news",
 _ALSO = {"set": "type", "key": "press", "toggle": "check"}   # understood as well, for agents that know them from programs
 _READS = frozenset({"look", "find", "news", "read", "dialog"})
 _EDITS = frozenset({"type", "replace", "select", "check", "uncheck"})
+
+# A wheel affects the scrollable ancestor beneath the pointer. Keep the shortest
+# visible window and the positions of its ancestors across same-origin frames.
+_SCROLL_PORT_JS = """() => {
+    const offsets = [];
+    let height = innerHeight;
+    for (let root = document; root;) {
+        if (root.nodeType === 9) {
+            const win = root.defaultView;
+            height = Math.min(height, win.innerHeight);
+            offsets.push(win.scrollY, (root.scrollingElement || root.documentElement).scrollHeight);
+        }
+        const path = root.querySelectorAll(':hover');
+        for (const el of path) {
+            if (el.clientHeight > 0 && el.scrollHeight > el.clientHeight &&
+                ['scroll', 'auto', 'overlay'].includes(getComputedStyle(el).overflowY)) {
+                height = Math.min(height, el.clientHeight);
+                offsets.push(el.scrollTop, el.scrollHeight);
+            }
+        }
+        const leaf = path[path.length - 1];
+        root = leaf?.shadowRoot || (leaf?.localName === 'iframe' && leaf.contentDocument);
+    }
+    return [Math.max(1, height), offsets];
+}"""
 
 _KIND_JS = """e => ({tag: e.tagName, type: (e.type || '').toLowerCase(),
     suggests: e.getAttribute('role') === 'combobox' || e.type === 'search' || !!e.getAttribute('aria-autocomplete')
@@ -819,9 +844,9 @@ class Run:
         finally:
             self.s._approval_task = None
 
-    async def _again(self, node):
-        """The same element in a fresh look at the page. Chrome's tree gives a renamed element a new ref."""
-        page = await self.page(fresh=True)
+    async def _again(self, node, *, fresh=True):
+        """Look for the same element. A caller that just read the page can reuse that view."""
+        page = await self.page(fresh=fresh)
         if node.ref in self._named_targets:
             # A virtualized row can reuse the exact button for a different record.
             target, label = self._named_targets[node.ref]
@@ -1216,25 +1241,56 @@ class Run:
     async def _scroll(self, step):
         sign, screens, until = step.args
         tab = self.s._require_page()
+        generation = self.s._dom_generation.get(tab)
+
+        def current():
+            if (tab.is_closed() or tab is not self.s._active_page()
+                    or generation is not self.s._dom_generation.get(tab)):
+                raise _TargetChanged("the page changed while scrolling. Look again before continuing.")
+
+        anchor = None
         if step.target is not None:
-            await tab.hover(self.s._at(await self._ref(step)), timeout=5000)
+            self.s._guard_action_host(tab)
+            anchor = await self.resolve(step.target)
+            await self.ask(step, anchor)
+            current()
+            await tab.hover(self.s._at(anchor.ref), timeout=5000)
         else:
             await self.ask(step)
-        width, height = await tab.evaluate("[innerWidth, innerHeight]")
-        if step.target is None:
-            await tab.mouse.move(width / 2, height / 2)
+        if step.target is None or until is None:
+            width, height = await tab.evaluate("[innerWidth, innerHeight]")
+            if step.target is None:
+                current()
+                await tab.mouse.move(width / 2, height / 2)
         if until is None:
+            current()
             await tab.mouse.wheel(0, sign * height * 0.9 * screens)
             return _CLICKED
+
         still, last, deadline = 0, None, self.now() + 40
-        while not await self._holds(until):
-            size = (len(self._raw[2]), await tab.evaluate("[scrollX, scrollY, document.documentElement.scrollHeight]"))
-            still = still + 1 if size == last else 0
-            last = size
-            if (still >= 3 and not self.s.context.busy()) or self.now() > deadline:
-                raise StepError(f'"{until}" did not come up; this is as far as the page scrolls')
-            await tab.mouse.wheel(0, sign * height * 2.5)
-            await asyncio.sleep(0.15 if not still else 0.35)
+        while True:
+            current()
+            found = await self._holds(until)
+            if anchor is not None:
+                again = await self._again(anchor, fresh=False)
+                if again is None or (anchor.role != "element" and (again.role, again.name) != (anchor.role, anchor.name)):
+                    raise _TargetChanged("the scroll target changed. Look again before continuing.")
+            current()
+            if found:
+                break
+            port = await tab.evaluate(_SCROLL_PORT_JS)
+            current()
+            # Recycled rows often have identical heights and text lengths.
+            state = self._raw[2], port
+            still = still + 1 if state == last else 0
+            last = state
+            if self.now() >= deadline:
+                raise StepError(f'"{until}" did not come up within the scroll time limit')
+            if still >= 3 and (self.s.context is None or not self.s.context.busy()):
+                raise StepError(f'"{until}" did not come up; scrolling stopped making progress')
+            # Overlap successive windows so recycled rows have a chance to appear.
+            await tab.mouse.wheel(0, sign * port[0] * 0.8)
+            await self._stir(0.15 if not still else 0.35)
         self.said.append(reader.find(self._page, until)[0])
         self._shown()
         return None

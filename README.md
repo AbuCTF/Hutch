@@ -284,7 +284,9 @@ Python callers can [pause at copy and cut shortcuts](docs/events.md#copy-and-cut
 to capture an application-owned value before another step runs.
 
 `click "Delete" in "INV-12"` picks the one of many that shares a row, a card or a section with those words.
-Use a visible record identifier on lists that reuse buttons as you scroll.
+In a list that reuses rows, try `scroll region "Entries" until "INV-12"`
+and then `click "Save" in "INV-12"`. The search checks overlapping views
+of the panel. Use a visible record identifier for the click.
 Use the complete identifier if it contains digits. `INV-12` won't match
 `INV-120`. Text and headings inside a row, list item or article stay within it.
 With `before=callback`, Hutch checks that the selector still identifies the

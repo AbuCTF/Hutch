@@ -465,6 +465,22 @@ the row alone is fine. Reusing its button for a new record stops the
 action when the matching label changes. The comparison adds no page
 text to the callback or step report.
 
+For a list that only renders a few records at a time, try
+`scroll region "Entries" until "R-12"`. Add `up` after `scroll` to go
+backwards. Without a target, the pointer starts at the viewport centre.
+Hutch checks the page text between overlapping wheel movements. It measures
+scrollable panels under the pointer, including open shadow roots and
+same-origin frames. A search stops on loss of progress or after a 40 s
+search budget, subject to the batch deadline. A change to the page or
+the selected panel during the search stops the batch with
+`uncertain` and `target_changed`. Read the page again before continuing.
+
+The text check, like `wait`, matches a substring anywhere on the page.
+Use the full record identifier on the subsequent action. Custom wheel
+handlers, closed shadow roots, cross-origin frames and delayed rendering
+can still skip items. An unsuccessful search cannot establish that a
+record is absent.
+
 Hutch leaves the scroll position alone when the button's centre is already
 reachable. If a named `click` has to scroll the button into view or wait
 for an overlay to clear, it checks the control again before clicking.
